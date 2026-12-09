@@ -1,0 +1,36 @@
+# KestremDM Launch & Distribution Checklist
+
+## 1. Store & Package Manager Submissions
+- **Homebrew Cask:** Hosted at `https://github.com/lightcode4/homebrew-tap` (`brew install --cask lightcode4/tap/kestremdm`).
+- **Windows Winget:** Submit `packaging/winget/LightCode4.KestremDM.yaml` via PR to `https://github.com/microsoft/winget-pkgs`.
+- **Chrome Web Store:** Upload `kestremdm-extension.zip` from GitHub Releases at `https://chrome.google.com/webstore/devconsole`.
+- **Firefox Add-ons (AMO):** Upload `kestremdm-extension.zip` at `https://addons.mozilla.org/developers/`.
+
+## 2. Optional Code Signing Secrets (GitHub Repo → Settings → Secrets)
+Add these secrets to enable zero-warning signed installers automatically in `.github/workflows/release.yml`:
+- **macOS:** `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`
+- **Windows:** `TAURI_SIGNING_PRIVATE_KEY` (or Azure Trusted Signing / SignPath)
+
+---
+
+## 3. Ready-to-Post Launch Copy
+
+### Hacker News (Show HN)
+**Title:** `Show HN: KestremDM – An 8.5 MB Rust + Tauri download manager with work-stealing`
+
+**Body:**
+> Hi HN! I built **KestremDM** because most download managers are either Windows-only, stuck in 2005 UIs, ad-ridden, or ship 250 MB Electron bundles just to sit in the menubar.
+>
+> KestremDM is built with a pure Rust async engine (`tokio` + `reqwest` + SQLite) and a Tauri v2 frontend (~8.5 MB `.dmg` installer, ~22 MB idle RAM):
+> - **Dynamic work-stealing:** When fast segments finish early, they bisect the slowest remaining active chunk in place so a single slow connection never bottlenecks the download.
+> - **Multi-mirror + auto SHA-256:** Pull segments across mirrors simultaneously and auto-discover `<url>.sha256` sidecars.
+> - **Auto Call Mode:** Automatically caps throughput to 15 MB/s when Zoom, FaceTime, Discord, Teams, or Webex is active, then ramps back to 100% when the call ends.
+> - **Unified workflows:** HTTP, YouTube/HLS streams (`yt-dlp` + `ffmpeg`), Magnet/BitTorrent, Batch Pattern Expander (`img_[001-100].png`), Webpage Site Grabber, RSS Auto-Downloader, Manifest V3 browser extension, and a headless NAS daemon (`kestrem --daemon`).
+>
+> Repo: https://github.com/lightcode4/kestremdm
+> Landing page: https://lightcode4.github.io/kestremdm/
+>
+> Would love feedback on the work-stealing engine, UI density, or features you miss from IDM/JDownloader/aria2!
+
+### Reddit (`r/rust`, `r/macapps`, `r/software`)
+**Title:** `I built KestremDM — a fast, open-source Rust + Tauri v2 download manager with dynamic work-stealing, Auto Call Mode, and an 8.5 MB installer`
