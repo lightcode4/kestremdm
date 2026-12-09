@@ -66,9 +66,13 @@ impl SegmentState {
 pub struct DownloadTask {
     pub id: String,
     pub url: String,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
     pub filename: String,
     pub host: String,
     pub destination: PathBuf,
+    #[serde(default)]
+    pub file_exists: bool,
     pub total_bytes: Option<u64>,
     pub downloaded_bytes: u64,
     pub speed_bps: u64,
@@ -94,6 +98,8 @@ pub struct DownloadTask {
 #[serde(rename_all = "camelCase")]
 pub struct AddDownloadRequest {
     pub url: String,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
     pub destination_dir: Option<PathBuf>,
     pub filename: Option<String>,
     pub segments: Option<usize>,
@@ -171,6 +177,8 @@ pub struct TelemetrySnapshot {
     pub active_sockets: usize,
     pub speed_limit_bps: Option<u64>,
     pub call_mode: bool,
+    pub auto_call_mode: bool,
+    pub detected_call_app: Option<String>,
     pub bridge_port: u16,
     pub bridge_token: String,
     pub sidecars: SidecarStatus,

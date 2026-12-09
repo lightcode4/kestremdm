@@ -195,11 +195,37 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
     None
 }
 
-/// Worker loop: downloads its initial segment, then dynamically steals work from the slowest
-/// remaining segment until all ranges are complete.
+/// Attempt to auto-discover an official SHA-256 checksum sidecar (`<url>.sha256`) with a fast timeout.
+pub async fn probe_auto_sha256(client: &Client, raw_url: &str) -> Option<String> {
+    let sha_url = format!("{raw_url}.sha256");
+    let resp = client
+        .get(&sha_url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    parse_sha256_token(&body)
+}
+
+pub fn parse_sha256_token(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let clean = token.trim();
+        if clean.len() == 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(clean.to_lowercase());
+        }
+    }
+    None
+}
+
+/// Worker loop: downloads its initial segment (round-robin across primary + mirror URLs),
+/// then dynamically steals work from the slowest remaining segment until all ranges are complete.
 pub async fn run_segment_worker(
     client: Client,
-    url: String,
+    urls: Vec<String>,
     dest_path: &Path,
     initial_index: usize,
     segments_state: Arc<RwLock<Vec<SegmentState>>>,
@@ -209,11 +235,13 @@ pub async fn run_segment_worker(
     use_range: bool,
 ) -> Result<(), String> {
     let mut current_index = initial_index;
+    let url_count = urls.len().max(1);
 
     loop {
+        let url = urls[current_index % url_count].clone();
         download_segment(
             client.clone(),
-            url.clone(),
+            url,
             dest_path,
             current_index,
             segments_state.clone(),

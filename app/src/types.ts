@@ -41,9 +41,11 @@ export interface QueueConfig {
 export interface DownloadTask {
   id: string;
   url: string;
+  mirrors: string[];
   filename: string;
   host: string;
   destination: string;
+  fileExists: boolean;
   totalBytes: number | null;
   downloadedBytes: number;
   speedBps: number;
@@ -90,6 +92,8 @@ export interface TelemetrySnapshot {
   activeSockets: number;
   speedLimitBps: number | null;
   callMode: boolean;
+  autoCallMode: boolean;
+  detectedCallApp: string | null;
   bridgePort: number;
   bridgeToken: string;
   sidecars: SidecarStatus;

@@ -155,6 +155,20 @@ async fn set_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), 
 }
 
 #[tauri::command]
+async fn set_auto_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state.engine.set_auto_call_mode(enabled);
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_duplicate(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Option<DownloadTask>, String> {
+    Ok(state.engine.check_duplicate(&url).await)
+}
+
+#[tauri::command]
 async fn get_rules(state: State<'_, AppState>) -> Result<Vec<RoutingRule>, String> {
     Ok(state.engine.get_rules().await)
 }
@@ -340,6 +354,8 @@ pub fn run() {
             open_file,
             pause_all,
             set_call_mode,
+            set_auto_call_mode,
+            check_duplicate,
             get_rules,
             save_rules,
             get_queue_config,

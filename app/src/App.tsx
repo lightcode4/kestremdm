@@ -46,6 +46,8 @@ const EMPTY_SNAPSHOT: TelemetrySnapshot = {
   activeSockets: 0,
   speedLimitBps: null,
   callMode: false,
+  autoCallMode: false,
+  detectedCallApp: null,
   bridgePort: 9420,
   bridgeToken: '',
   sidecars: { ytDlpAvailable: false, ffmpegAvailable: false, torrentBackend: null },
@@ -69,12 +71,18 @@ export default function App() {
   const [showAdd, setShowAdd] = useState(false);
   const [addMode, setAddMode] = useState<'single' | 'batch'>('single');
   const [newUrl, setNewUrl] = useState('');
+  const [mirrorsText, setMirrorsText] = useState('');
+  const [duplicateTask, setDuplicateTask] = useState<DownloadTask | null>(null);
   const [batchText, setBatchText] = useState('');
   const [batchPreview, setBatchPreview] = useState<string[]>([]);
   const [newSegments, setNewSegments] = useState(16);
   const [streamProbe, setStreamProbe] = useState<StreamProbeResult | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState<string | null>(null);
   const [probingStream, setProbingStream] = useState(false);
+
+  // Command Palette (Cmd+K)
+  const [showPalette, setShowPalette] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState('');
 
   // Rules & Queue modal state
   const [showSettings, setShowSettings] = useState(false);
@@ -109,8 +117,33 @@ export default function App() {
       }
     };
     window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteQuery('');
+        setShowPalette((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setShowPalette(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('paste', onPaste);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
+
+  // Check duplicate URLs in real time inside Add URL modal
+  useEffect(() => {
+    const trimmed = newUrl.trim();
+    if (!showAdd || !trimmed.startsWith('http')) {
+      setDuplicateTask(null);
+      return;
+    }
+    invoke<DownloadTask | null>('check_duplicate', { url: trimmed })
+      .then((dup) => setDuplicateTask(dup))
+      .catch(() => setDuplicateTask(null));
+  }, [newUrl, showAdd]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -220,9 +253,14 @@ export default function App() {
         setShowAdd(false);
       } else {
         if (!newUrl.trim()) return;
+        const mirrors = mirrorsText
+          .split('\n')
+          .map((s) => s.trim())
+          .filter((s) => s.startsWith('http://') || s.startsWith('https://'));
         const task = await invoke<DownloadTask>('add_download', {
           req: {
             url: newUrl.trim(),
+            mirrors,
             segments: newSegments,
             filename: streamProbe ? `${streamProbe.title}.mp4` : undefined,
             formatId: selectedFormatId ?? undefined,
@@ -231,6 +269,8 @@ export default function App() {
         });
         setSelectedId(task.id);
         setNewUrl('');
+        setMirrorsText('');
+        setDuplicateTask(null);
         setStreamProbe(null);
         setSelectedFormatId(null);
         setShowAdd(false);
@@ -254,6 +294,10 @@ export default function App() {
 
   async function toggleCallMode() {
     await invoke('set_call_mode', { enabled: !snapshot.callMode }).catch(() => {});
+  }
+
+  async function toggleAutoCallMode() {
+    await invoke('set_auto_call_mode', { enabled: !snapshot.autoCallMode }).catch(() => {});
   }
 
   async function toggleTask(task: DownloadTask) {
@@ -347,10 +391,33 @@ export default function App() {
 
         <div className="flex items-center gap-2 text-xs">
           <button
+            onClick={() => {
+              setPaletteQuery('');
+              setShowPalette(true);
+            }}
+            className="px-2 py-1 rounded border border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-cyan-400 hover:text-zinc-200 font-mono cursor-pointer"
+            title="Open Command Palette & Time Machine Search"
+          >
+            ⌘K
+          </button>
+          <button
             onClick={openSettings}
             className="px-2.5 py-1 rounded border border-zinc-800 bg-zinc-900 hover:border-cyan-400 font-mono cursor-pointer"
           >
             RULES & QUEUE
+          </button>
+          <button
+            onClick={toggleAutoCallMode}
+            title="Automatically throttle when Zoom, Meet, Discord, or FaceTime is active"
+            className={`px-2.5 py-1 rounded border font-mono cursor-pointer transition ${
+              snapshot.autoCallMode
+                ? snapshot.detectedCallApp
+                  ? 'border-amber-400 text-amber-400 bg-amber-400/15'
+                  : 'border-emerald-400/70 text-emerald-400 bg-emerald-400/10'
+                : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-emerald-400'
+            }`}
+          >
+            AUTO CALL {snapshot.detectedCallApp ? `(${snapshot.detectedCallApp})` : snapshot.autoCallMode ? 'ON' : 'OFF'}
           </button>
           <button
             onClick={toggleCallMode}
@@ -663,8 +730,27 @@ export default function App() {
               </div>
 
               <div className="border border-zinc-800 rounded p-3 bg-zinc-950 font-mono text-xs space-y-1.5">
-                <div className="text-zinc-500">DESTINATION</div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-500">DESTINATION</span>
+                  {selected.status === 'completed' && (
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                        selected.fileExists
+                          ? 'border-emerald-400/50 text-emerald-400'
+                          : 'border-rose-400/50 text-rose-400'
+                      }`}
+                    >
+                      {selected.fileExists ? 'ON DISK' : 'MOVED / DELETED'}
+                    </span>
+                  )}
+                </div>
                 <div className="break-all text-zinc-300">{selected.destination}</div>
+                {selected.mirrors && selected.mirrors.length > 0 && (
+                  <>
+                    <div className="text-zinc-500 pt-1">MIRROR POOL</div>
+                    <div className="text-cyan-400">{selected.mirrors.length + 1} active sources</div>
+                  </>
+                )}
                 {selected.matchedRuleId && (
                   <>
                     <div className="text-zinc-500 pt-1">ROUTING RULE</div>
@@ -787,6 +873,13 @@ export default function App() {
                   )}
                 </div>
 
+                {duplicateTask && (
+                  <div className="border border-amber-400/50 bg-amber-400/10 rounded px-3 py-2 text-xs font-mono text-amber-300">
+                    Duplicate detected: already in queue as "{duplicateTask.filename}" (
+                    {duplicateTask.status.toUpperCase()}).
+                  </div>
+                )}
+
                 {streamProbe ? (
                   <div className="space-y-2 border border-zinc-800 rounded p-3 bg-zinc-950">
                     <div className="text-xs font-medium text-zinc-200 truncate">
@@ -810,18 +903,27 @@ export default function App() {
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-center justify-between text-xs font-mono">
-                    <span className="text-zinc-400">SEGMENTS (AUTO WORK-STEAL)</span>
-                    <select
-                      value={newSegments}
-                      onChange={(e) => setNewSegments(Number(e.target.value))}
-                      className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
-                    >
-                      <option value={4}>4</option>
-                      <option value={8}>8</option>
-                      <option value={16}>16</option>
-                      <option value={32}>32</option>
-                    </select>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span className="text-zinc-400">SEGMENTS (AUTO WORK-STEAL)</span>
+                      <select
+                        value={newSegments}
+                        onChange={(e) => setNewSegments(Number(e.target.value))}
+                        className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
+                      >
+                        <option value={4}>4</option>
+                        <option value={8}>8</option>
+                        <option value={16}>16</option>
+                        <option value={32}>32</option>
+                      </select>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={mirrorsText}
+                      onChange={(e) => setMirrorsText(e.target.value)}
+                      placeholder="Optional mirror URLs (one per line) for multi-mirror acceleration..."
+                      className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px] focus:outline-none focus:border-cyan-400"
+                    />
                   </div>
                 )}
               </>
@@ -960,6 +1062,94 @@ export default function App() {
               >
                 Save Changes
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Command Palette (Cmd+K) & Time Machine Search */}
+      {showPalette && (
+        <div
+          onClick={() => setShowPalette(false)}
+          className="fixed inset-0 bg-black/70 flex items-start justify-center pt-20 p-4 z-50"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-zinc-900 border border-zinc-700 rounded-lg w-full max-w-lg overflow-hidden shadow-2xl"
+          >
+            <input
+              autoFocus
+              value={paletteQuery}
+              onChange={(e) => setPaletteQuery(e.target.value)}
+              placeholder="Search downloads (filename, host, SHA-256) or run a command..."
+              className="w-full bg-zinc-950 border-b border-zinc-800 px-4 py-3 font-mono text-xs focus:outline-none"
+            />
+            <div className="max-h-72 overflow-y-auto divide-y divide-zinc-800/70 text-xs font-mono">
+              <div className="p-2 flex flex-wrap gap-1.5 bg-zinc-950/60">
+                <button
+                  onClick={() => {
+                    setShowPalette(false);
+                    setShowAdd(true);
+                  }}
+                  className="px-2.5 py-1 rounded border border-zinc-800 hover:border-cyan-400 cursor-pointer"
+                >
+                  + Add URL
+                </button>
+                <button
+                  onClick={() => {
+                    toggleCallMode();
+                    setShowPalette(false);
+                  }}
+                  className="px-2.5 py-1 rounded border border-zinc-800 hover:border-amber-400 cursor-pointer"
+                >
+                  Toggle Call Mode
+                </button>
+                <button
+                  onClick={() => {
+                    toggleAutoCallMode();
+                    setShowPalette(false);
+                  }}
+                  className="px-2.5 py-1 rounded border border-zinc-800 hover:border-emerald-400 cursor-pointer"
+                >
+                  Toggle Auto Call
+                </button>
+                <button
+                  onClick={() => {
+                    setShowPalette(false);
+                    openSettings();
+                  }}
+                  className="px-2.5 py-1 rounded border border-zinc-800 hover:border-cyan-400 cursor-pointer"
+                >
+                  Rules & Queue
+                </button>
+              </div>
+              {snapshot.downloads
+                .filter((d) => {
+                  const q = paletteQuery.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    d.filename.toLowerCase().includes(q) ||
+                    d.host.toLowerCase().includes(q) ||
+                    d.url.toLowerCase().includes(q) ||
+                    (d.sha256 ?? '').toLowerCase().includes(q)
+                  );
+                })
+                .slice(0, 12)
+                .map((d) => (
+                  <button
+                    key={d.id}
+                    onClick={() => {
+                      setSelectedId(d.id);
+                      setShowPalette(false);
+                    }}
+                    className="w-full px-4 py-2.5 text-left hover:bg-zinc-800/70 flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-zinc-100 truncate">{d.filename}</div>
+                      <div className="text-[11px] text-zinc-500 truncate">{d.host}</div>
+                    </div>
+                    <span className="text-[11px] text-cyan-400 shrink-0 uppercase">{d.status}</span>
+                  </button>
+                ))}
             </div>
           </div>
         </div>

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
+use vortex_engine::bridge::spawn_daemon_server;
 use vortex_engine::models::{AddDownloadRequest, DownloadStatus};
 use vortex_engine::DownloadEngine;
 
@@ -8,8 +9,43 @@ use vortex_engine::DownloadEngine;
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage: kestrem <url> [segments] [output_dir]");
+        eprintln!("Usage:");
+        eprintln!("  kestrem <url> [segments] [output_dir]");
+        eprintln!("  kestrem --daemon [--port 9421] [--bind 0.0.0.0]");
         std::process::exit(1);
+    }
+
+    if args[0] == "--daemon" {
+        let mut port: u16 = 9421;
+        let mut bind = "0.0.0.0".to_string();
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--port" && i + 1 < args.len() {
+                port = args[i + 1].parse().unwrap_or(9421);
+                i += 2;
+            } else if args[i] == "--bind" && i + 1 < args.len() {
+                bind = args[i + 1].clone();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+
+        let data_dir = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("kestremdm");
+        let db_path = data_dir.join("kestremdm.sqlite");
+        let engine = DownloadEngine::new(Some(db_path), None)
+            .expect("Failed to initialize KestremDM daemon");
+        let snap = engine.snapshot().await;
+        spawn_daemon_server(engine.clone(), bind.clone(), port, snap.bridge_token.clone());
+
+        println!("KestremDM Headless Daemon listening on http://{bind}:{port}");
+        println!("Remote Web Console: http://127.0.0.1:{port}/");
+        println!("Auth Token (X-Kestrem-Token): {}", snap.bridge_token);
+        let _ = tokio::signal::ctrl_c().await;
+        println!("\nShutting down KestremDM daemon...");
+        return;
     }
 
     let url = args[0].clone();
@@ -23,6 +59,7 @@ async fn main() {
     let task = match engine
         .add_download(AddDownloadRequest {
             url,
+            mirrors: Vec::new(),
             destination_dir,
             filename: None,
             segments: Some(segments),

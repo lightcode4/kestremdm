@@ -11,3 +11,4 @@ path = "src/main.rs"
 [dependencies]
 vortex-engine = { path = "../engine" }
 tokio.workspace = true
+dirs.workspace = true

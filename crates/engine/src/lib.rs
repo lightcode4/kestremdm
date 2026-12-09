@@ -1,3 +1,4 @@
+pub mod autocall;
 pub mod batch;
 pub mod bridge;
 pub mod hash;
@@ -16,7 +17,7 @@ use models::{
 };
 use reqwest::Client;
 use rules::{default_rules, match_rule, run_post_pipeline, RoutingRule};
-use segment::{build_header_map, plan_segments, probe_url, run_segment_worker};
+use segment::{build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +45,8 @@ pub struct DownloadEngine {
     queue_config: Arc<RwLock<QueueConfig>>,
     limiter: BandwidthLimiter,
     call_mode: Arc<AtomicBool>,
+    auto_call_mode: Arc<AtomicBool>,
+    detected_call_app: Arc<RwLock<Option<String>>>,
     default_dir: PathBuf,
     bridge_port: u16,
     bridge_token: String,
@@ -99,6 +102,8 @@ impl DownloadEngine {
             queue_config: Arc::new(RwLock::new(QueueConfig::default())),
             limiter: BandwidthLimiter::new(None),
             call_mode: Arc::new(AtomicBool::new(false)),
+            auto_call_mode: Arc::new(AtomicBool::new(false)),
+            detected_call_app: Arc::new(RwLock::new(None)),
             default_dir,
             bridge_port: bridge::DEFAULT_BRIDGE_PORT,
             bridge_token,
@@ -115,6 +120,25 @@ impl DownloadEngine {
 
     pub fn start_background_loops(&self) {
         self.spawn_telemetry_and_scheduler_loop();
+        self.spawn_auto_call_monitor();
+    }
+
+    pub fn set_auto_call_mode(&self, enabled: bool) {
+        self.auto_call_mode.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            let eng = self.clone();
+            tokio::spawn(async move {
+                *eng.detected_call_app.write().await = None;
+            });
+        }
+    }
+
+    pub async fn check_duplicate(&self, url: &str) -> Option<DownloadTask> {
+        let guard = self.tasks.read().await;
+        guard
+            .values()
+            .find(|t| t.url == url && t.status != DownloadStatus::Failed)
+            .cloned()
     }
 
     pub fn start_extension_bridge(&self) {
@@ -178,6 +202,7 @@ impl DownloadEngine {
             let res = self
                 .add_download(AddDownloadRequest {
                     url,
+                    mirrors: Vec::new(),
                     destination_dir: None,
                     filename: None,
                     segments,
@@ -200,7 +225,8 @@ impl DownloadEngine {
         let mut active_downloads = 0;
         let mut active_sockets = 0;
 
-        for d in &downloads {
+        for d in &mut downloads {
+            d.file_exists = d.destination.exists();
             if d.status == DownloadStatus::Active {
                 active_downloads += 1;
                 total_speed_bps += d.speed_bps;
@@ -214,6 +240,8 @@ impl DownloadEngine {
             active_sockets,
             speed_limit_bps: self.limiter.limit_bps(),
             call_mode: self.call_mode.load(Ordering::Relaxed),
+            auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
+            detected_call_app: self.detected_call_app.read().await.clone(),
             bridge_port: self.bridge_port,
             bridge_token: self.bridge_token.clone(),
             sidecars: self.sidecars.clone(),
@@ -257,9 +285,11 @@ impl DownloadEngine {
             DownloadTask {
                 id: Uuid::new_v4().to_string(),
                 url: req.url,
+                mirrors: Vec::new(),
                 filename,
                 host,
                 destination: dir,
+                file_exists: false,
                 total_bytes,
                 downloaded_bytes: 0,
                 speed_bps: 0,
@@ -306,9 +336,11 @@ impl DownloadEngine {
             DownloadTask {
                 id: Uuid::new_v4().to_string(),
                 url: req.url,
+                mirrors: Vec::new(),
                 filename,
                 host,
                 destination: dir,
+                file_exists: false,
                 total_bytes: None,
                 downloaded_bytes: 0,
                 speed_bps: 0,
@@ -364,12 +396,19 @@ impl DownloadEngine {
                 }],
             };
 
+            let expected_sha256 = match req.expected_sha256 {
+                Some(h) => Some(h),
+                None => probe_auto_sha256(&self.client, &req.url).await,
+            };
+
             DownloadTask {
                 id: Uuid::new_v4().to_string(),
                 url: req.url,
+                mirrors: req.mirrors,
                 filename,
                 host: probe.host,
                 destination,
+                file_exists: false,
                 total_bytes: probe.total_bytes,
                 downloaded_bytes: 0,
                 speed_bps: 0,
@@ -383,7 +422,7 @@ impl DownloadEngine {
                 pipeline_note: None,
                 peers: None,
                 sha256: None,
-                expected_sha256: req.expected_sha256,
+                expected_sha256,
                 error: None,
                 created_at: now,
                 updated_at: now,
@@ -708,17 +747,25 @@ impl DownloadEngine {
             }
         });
 
+        let mut url_pool = vec![task.url.clone()];
+        url_pool.extend(
+            task.mirrors
+                .iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty()),
+        );
+
         let mut handles = Vec::new();
         for i in 0..task.segments.len() {
             let client = self.client.clone();
-            let url = task.url.clone();
+            let urls = url_pool.clone();
             let dest = task.destination.clone();
             let segs = shared_segs.clone();
             let hdrs = extra_headers.clone();
             let limiter = self.limiter.clone();
             let tok = cancel.clone();
             handles.push(tokio::spawn(async move {
-                run_segment_worker(client, url, &dest, i, segs, hdrs, limiter, tok, use_range).await
+                run_segment_worker(client, urls, &dest, i, segs, hdrs, limiter, tok, use_range).await
             }));
         }
 
@@ -823,6 +870,36 @@ impl DownloadEngine {
             t.updated_at = Utc::now();
             let _ = self.store.upsert(t);
         }
+    }
+
+    fn spawn_auto_call_monitor(&self) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(5));
+            let mut auto_engaged = false;
+            loop {
+                ticker.tick().await;
+                if !engine.auto_call_mode.load(Ordering::Relaxed) {
+                    if auto_engaged {
+                        engine.set_call_mode(false);
+                        auto_engaged = false;
+                    }
+                    continue;
+                }
+                let detected = tokio::task::spawn_blocking(autocall::detect_active_call_app)
+                    .await
+                    .ok()
+                    .flatten();
+                *engine.detected_call_app.write().await = detected.clone();
+                if detected.is_some() && !engine.call_mode.load(Ordering::Relaxed) {
+                    engine.set_call_mode(true);
+                    auto_engaged = true;
+                } else if detected.is_none() && auto_engaged {
+                    engine.set_call_mode(false);
+                    auto_engaged = false;
+                }
+            }
+        });
     }
 
     fn spawn_telemetry_and_scheduler_loop(&self) {
@@ -975,6 +1052,15 @@ mod tests {
             .expect("should parse aria2 progress");
         assert_eq!(prog.peers, 12);
         assert_eq!(prog.speed_bps, 5 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_auto_sha256_parser() {
+        let sample = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ubuntu.iso\n";
+        assert_eq!(
+            crate::segment::parse_sha256_token(sample).as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
     }
 
     #[tokio::test]
