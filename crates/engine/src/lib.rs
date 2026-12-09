@@ -1,0 +1,989 @@
+pub mod batch;
+pub mod bridge;
+pub mod hash;
+pub mod models;
+pub mod rules;
+pub mod segment;
+pub mod store;
+pub mod stream;
+pub mod throttle;
+pub mod torrent;
+
+use chrono::{Local, Timelike, Utc};
+use models::{
+    AddDownloadRequest, DownloadKind, DownloadStatus, DownloadTask, QueueConfig, SegmentState,
+    SidecarStatus, StreamProbeResult, TelemetrySnapshot, UrlProbeResult,
+};
+use reqwest::Client;
+use rules::{default_rules, match_rule, run_post_pipeline, RoutingRule};
+use segment::{build_header_map, plan_segments, probe_url, run_segment_worker};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use store::DownloadStore;
+use stream::{detect_sidecars, download_stream, is_stream_url, probe_stream};
+use throttle::BandwidthLimiter;
+use tokio::fs::OpenOptions;
+use tokio::sync::{broadcast, Notify, RwLock};
+use tokio::time::{interval, Duration};
+use tokio_util::sync::CancellationToken;
+use torrent::{download_torrent, is_torrent_or_magnet, parse_magnet};
+use uuid::Uuid;
+
+const CALL_MODE_CAP_BPS: u64 = 15 * 1024 * 1024; // 15 MB/s
+
+#[derive(Clone)]
+pub struct DownloadEngine {
+    client: Client,
+    store: DownloadStore,
+    tasks: Arc<RwLock<HashMap<String, DownloadTask>>>,
+    tokens: Arc<RwLock<HashMap<String, CancellationToken>>>,
+    rules: Arc<RwLock<Vec<RoutingRule>>>,
+    rules_path: Option<PathBuf>,
+    queue_config: Arc<RwLock<QueueConfig>>,
+    limiter: BandwidthLimiter,
+    call_mode: Arc<AtomicBool>,
+    default_dir: PathBuf,
+    bridge_port: u16,
+    bridge_token: String,
+    sidecars: SidecarStatus,
+    schedule_notify: Arc<Notify>,
+    telemetry_tx: broadcast::Sender<TelemetrySnapshot>,
+}
+
+impl DownloadEngine {
+    pub fn new(db_path: Option<PathBuf>, default_dir: Option<PathBuf>) -> Result<Self, String> {
+        let store = match db_path.as_ref() {
+            Some(p) => DownloadStore::open(p).map_err(|e| format!("DB open failed: {e}"))?,
+            None => DownloadStore::open_in_memory().map_err(|e| format!("DB open failed: {e}"))?,
+        };
+
+        let bridge_token = load_or_create_token(db_path.as_ref());
+        let default_dir = default_dir
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let rules_path = db_path.as_ref().map(|p| p.with_file_name("rules.json"));
+        let loaded_rules = rules_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<Vec<RoutingRule>>(&s).ok())
+            .unwrap_or_else(|| default_rules(&default_dir));
+
+        let existing = store.load_all().unwrap_or_default();
+        let mut map = HashMap::new();
+        for mut task in existing {
+            if task.status == DownloadStatus::Active || task.status == DownloadStatus::Verifying {
+                task.status = DownloadStatus::Paused;
+                task.speed_bps = 0;
+            }
+            map.insert(task.id.clone(), task);
+        }
+
+        let client = Client::builder()
+            .user_agent("KestremDM/0.1 (Rust; Multi-Segment Engine)")
+            .pool_max_idle_per_host(32)
+            .build()
+            .map_err(|e| format!("HTTP client init failed: {e}"))?;
+
+        let (telemetry_tx, _) = broadcast::channel(64);
+
+        let engine = Self {
+            client,
+            store,
+            tasks: Arc::new(RwLock::new(map)),
+            tokens: Arc::new(RwLock::new(HashMap::new())),
+            rules: Arc::new(RwLock::new(loaded_rules)),
+            rules_path,
+            queue_config: Arc::new(RwLock::new(QueueConfig::default())),
+            limiter: BandwidthLimiter::new(None),
+            call_mode: Arc::new(AtomicBool::new(false)),
+            default_dir,
+            bridge_port: bridge::DEFAULT_BRIDGE_PORT,
+            bridge_token,
+            sidecars: detect_sidecars(),
+            schedule_notify: Arc::new(Notify::new()),
+            telemetry_tx,
+        };
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            engine.start_background_loops();
+        }
+        Ok(engine)
+    }
+
+    pub fn start_background_loops(&self) {
+        self.spawn_telemetry_and_scheduler_loop();
+    }
+
+    pub fn start_extension_bridge(&self) {
+        bridge::spawn_extension_bridge(
+            self.clone(),
+            self.bridge_port,
+            self.bridge_token.clone(),
+        );
+    }
+
+    pub fn subscribe_telemetry(&self) -> broadcast::Receiver<TelemetrySnapshot> {
+        self.telemetry_tx.subscribe()
+    }
+
+    pub async fn probe(&self, url: &str) -> Result<UrlProbeResult, String> {
+        probe_url(&self.client, url, &HashMap::new()).await
+    }
+
+    pub async fn probe_stream(&self, url: &str) -> Result<StreamProbeResult, String> {
+        probe_stream(url).await
+    }
+
+    pub fn sidecar_status(&self) -> SidecarStatus {
+        self.sidecars.clone()
+    }
+
+    pub async fn get_rules(&self) -> Vec<RoutingRule> {
+        self.rules.read().await.clone()
+    }
+
+    pub async fn save_rules(&self, new_rules: Vec<RoutingRule>) -> Result<(), String> {
+        if let Some(p) = &self.rules_path {
+            if let Ok(json) = serde_json::to_string_pretty(&new_rules) {
+                let _ = std::fs::write(p, json);
+            }
+        }
+        *self.rules.write().await = new_rules;
+        Ok(())
+    }
+
+    pub async fn get_queue_config(&self) -> QueueConfig {
+        self.queue_config.read().await.clone()
+    }
+
+    pub async fn set_queue_config(&self, cfg: QueueConfig) {
+        *self.queue_config.write().await = cfg;
+        self.dispatch_queued().await;
+    }
+
+    pub fn expand_batch(&self, input: &str) -> Vec<String> {
+        batch::expand_batch_input(input)
+    }
+
+    pub async fn add_batch_downloads(
+        &self,
+        urls: Vec<String>,
+        segments: Option<usize>,
+    ) -> Vec<Result<DownloadTask, String>> {
+        let mut results = Vec::with_capacity(urls.len());
+        for url in urls {
+            let res = self
+                .add_download(AddDownloadRequest {
+                    url,
+                    destination_dir: None,
+                    filename: None,
+                    segments,
+                    expected_sha256: None,
+                    headers: HashMap::new(),
+                    format_id: None,
+                })
+                .await;
+            results.push(res);
+        }
+        results
+    }
+
+    pub async fn snapshot(&self) -> TelemetrySnapshot {
+        let guard = self.tasks.read().await;
+        let mut downloads: Vec<DownloadTask> = guard.values().cloned().collect();
+        downloads.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+
+        let mut total_speed_bps = 0;
+        let mut active_downloads = 0;
+        let mut active_sockets = 0;
+
+        for d in &downloads {
+            if d.status == DownloadStatus::Active {
+                active_downloads += 1;
+                total_speed_bps += d.speed_bps;
+                active_sockets += d.segments.iter().filter(|s| !s.completed).count().max(1);
+            }
+        }
+
+        TelemetrySnapshot {
+            total_speed_bps,
+            active_downloads,
+            active_sockets,
+            speed_limit_bps: self.limiter.limit_bps(),
+            call_mode: self.call_mode.load(Ordering::Relaxed),
+            bridge_port: self.bridge_port,
+            bridge_token: self.bridge_token.clone(),
+            sidecars: self.sidecars.clone(),
+            queue_config: self.queue_config.read().await.clone(),
+            rules: self.rules.read().await.clone(),
+            downloads,
+        }
+    }
+
+    pub fn set_call_mode(&self, enabled: bool) {
+        self.call_mode.store(enabled, Ordering::Relaxed);
+        if enabled {
+            self.limiter.set_limit_bps(Some(CALL_MODE_CAP_BPS));
+        } else {
+            self.limiter.set_limit_bps(None);
+        }
+    }
+
+    pub fn set_speed_limit_bps(&self, limit_bps: Option<u64>) {
+        self.call_mode.store(false, Ordering::Relaxed);
+        self.limiter.set_limit_bps(limit_bps);
+    }
+
+    pub async fn add_download(&self, req: AddDownloadRequest) -> Result<DownloadTask, String> {
+        let rules_snapshot = self.rules.read().await.clone();
+        let now = Utc::now();
+
+        let task = if is_torrent_or_magnet(&req.url) {
+            let (filename, total_bytes, host) = if req.url.starts_with("magnet:?") {
+                let meta = parse_magnet(&req.url)?;
+                (meta.display_name, meta.exact_length, "BitTorrent DHT".to_string())
+            } else {
+                ("download.torrent".to_string(), None, "BitTorrent".to_string())
+            };
+            let dir = req
+                .destination_dir
+                .clone()
+                .unwrap_or_else(|| self.default_dir.join("Torrents"));
+            let _ = std::fs::create_dir_all(&dir);
+
+            DownloadTask {
+                id: Uuid::new_v4().to_string(),
+                url: req.url,
+                filename,
+                host,
+                destination: dir,
+                total_bytes,
+                downloaded_bytes: 0,
+                speed_bps: 0,
+                resumable: true,
+                status: DownloadStatus::Queued,
+                kind: DownloadKind::Torrent,
+                segments: (0..8)
+                    .map(|i| SegmentState {
+                        index: i,
+                        start_byte: 0,
+                        end_byte: 0,
+                        downloaded_bytes: 0,
+                        speed_bps: 0,
+                        completed: false,
+                        retries: 0,
+                        stolen: false,
+                    })
+                    .collect(),
+                headers: req.headers,
+                format_id: None,
+                matched_rule_id: None,
+                pipeline_note: None,
+                peers: Some(0),
+                sha256: None,
+                expected_sha256: req.expected_sha256,
+                error: None,
+                created_at: now,
+                updated_at: now,
+            }
+        } else if req.format_id.is_some() || is_stream_url(&req.url) {
+            let host = url::Url::parse(&req.url)
+                .ok()
+                .and_then(|u| u.host_str().map(String::from))
+                .unwrap_or_else(|| "stream".to_string());
+            let filename = req.filename.unwrap_or_else(|| format!("{host}_stream.mp4"));
+            let matched = match_rule(&req.url, &filename, &rules_snapshot);
+            let dir = req
+                .destination_dir
+                .clone()
+                .or_else(|| matched.map(|r| r.destination_dir.clone()))
+                .unwrap_or_else(|| self.default_dir.clone());
+            let _ = std::fs::create_dir_all(&dir);
+
+            DownloadTask {
+                id: Uuid::new_v4().to_string(),
+                url: req.url,
+                filename,
+                host,
+                destination: dir,
+                total_bytes: None,
+                downloaded_bytes: 0,
+                speed_bps: 0,
+                resumable: true,
+                status: DownloadStatus::Queued,
+                kind: DownloadKind::Stream,
+                segments: vec![SegmentState {
+                    index: 0,
+                    start_byte: 0,
+                    end_byte: 0,
+                    downloaded_bytes: 0,
+                    speed_bps: 0,
+                    completed: false,
+                    retries: 0,
+                    stolen: false,
+                }],
+                headers: req.headers,
+                format_id: req.format_id,
+                matched_rule_id: matched.map(|r| r.id.clone()),
+                pipeline_note: None,
+                peers: None,
+                sha256: None,
+                expected_sha256: req.expected_sha256,
+                error: None,
+                created_at: now,
+                updated_at: now,
+            }
+        } else {
+            let probe = probe_url(&self.client, &req.url, &req.headers).await?;
+            let filename = req.filename.unwrap_or(probe.filename);
+            let matched = match_rule(&req.url, &filename, &rules_snapshot);
+            let dir = req
+                .destination_dir
+                .clone()
+                .or_else(|| matched.map(|r| r.destination_dir.clone()))
+                .unwrap_or_else(|| self.default_dir.clone());
+            let _ = std::fs::create_dir_all(&dir);
+            let destination = dir.join(&filename);
+            let requested_segs = req.segments.unwrap_or(16);
+
+            let segments = match (probe.total_bytes, probe.resumable) {
+                (Some(total), true) => plan_segments(total, requested_segs),
+                (Some(total), false) => plan_segments(total, 1),
+                (None, _) => vec![SegmentState {
+                    index: 0,
+                    start_byte: 0,
+                    end_byte: 0,
+                    downloaded_bytes: 0,
+                    speed_bps: 0,
+                    completed: false,
+                    retries: 0,
+                    stolen: false,
+                }],
+            };
+
+            DownloadTask {
+                id: Uuid::new_v4().to_string(),
+                url: req.url,
+                filename,
+                host: probe.host,
+                destination,
+                total_bytes: probe.total_bytes,
+                downloaded_bytes: 0,
+                speed_bps: 0,
+                resumable: probe.resumable,
+                status: DownloadStatus::Queued,
+                kind: DownloadKind::Http,
+                segments,
+                headers: req.headers,
+                format_id: None,
+                matched_rule_id: matched.map(|r| r.id.clone()),
+                pipeline_note: None,
+                peers: None,
+                sha256: None,
+                expected_sha256: req.expected_sha256,
+                error: None,
+                created_at: now,
+                updated_at: now,
+            }
+        };
+
+        {
+            let mut guard = self.tasks.write().await;
+            guard.insert(task.id.clone(), task.clone());
+        }
+        let _ = self.store.upsert(&task);
+
+        self.dispatch_queued().await;
+        Ok(task)
+    }
+
+    pub async fn pause(&self, id: &str) -> Result<(), String> {
+        if let Some(tok) = self.tokens.write().await.remove(id) {
+            tok.cancel();
+        }
+        let mut guard = self.tasks.write().await;
+        if let Some(task) = guard.get_mut(id) {
+            if task.status == DownloadStatus::Active || task.status == DownloadStatus::Queued {
+                task.status = DownloadStatus::Paused;
+                task.speed_bps = 0;
+                task.updated_at = Utc::now();
+                let _ = self.store.upsert(task);
+            }
+        }
+        drop(guard);
+        self.dispatch_queued().await;
+        Ok(())
+    }
+
+    pub async fn resume(&self, id: &str) -> Result<(), String> {
+        {
+            let mut guard = self.tasks.write().await;
+            if let Some(task) = guard.get_mut(id) {
+                if task.status == DownloadStatus::Paused || task.status == DownloadStatus::Failed {
+                    task.status = DownloadStatus::Queued;
+                    task.error = None;
+                    task.updated_at = Utc::now();
+                }
+            }
+        }
+        self.dispatch_queued().await;
+        Ok(())
+    }
+
+    pub async fn pause_all(&self) {
+        let ids: Vec<String> = self.tasks.read().await.keys().cloned().collect();
+        for id in ids {
+            let _ = self.pause(&id).await;
+        }
+    }
+
+    pub async fn remove(&self, id: &str) -> Result<(), String> {
+        let _ = self.pause(id).await;
+        self.tasks.write().await.remove(id);
+        let _ = self.store.delete(id);
+        Ok(())
+    }
+
+    /// Replace an expired signed URL (e.g. HTTP 403/410) while keeping all downloaded segment
+    /// byte offsets intact, then immediately queue/resume the transfer.
+    pub async fn refresh_url(&self, id: &str, new_url: String) -> Result<(), String> {
+        let _ = self.pause(id).await;
+        let parsed = url::Url::parse(&new_url).map_err(|e| format!("Invalid URL: {e}"))?;
+        let new_host = parsed.host_str().unwrap_or("unknown").to_string();
+
+        {
+            let mut guard = self.tasks.write().await;
+            let task = guard.get_mut(id).ok_or_else(|| "Task not found".to_string())?;
+            task.url = new_url;
+            task.host = new_host;
+            task.error = None;
+            task.status = DownloadStatus::Queued;
+            for seg in &mut task.segments {
+                seg.retries = 0;
+            }
+            task.updated_at = Utc::now();
+            let _ = self.store.upsert(task);
+        }
+
+        self.schedule_notify.notify_one();
+        Ok(())
+    }
+
+    async fn dispatch_queued(&self) {
+        let cfg = self.queue_config.read().await.clone();
+        if !within_schedule(&cfg) {
+            return;
+        }
+
+        let to_start: Vec<String> = {
+            let guard = self.tasks.read().await;
+            let mut active_total = 0usize;
+            let mut active_per_host: HashMap<String, usize> = HashMap::new();
+            for t in guard.values() {
+                if t.status == DownloadStatus::Active {
+                    active_total += 1;
+                    *active_per_host.entry(t.host.clone()).or_insert(0) += 1;
+                }
+            }
+
+            let mut queued: Vec<&DownloadTask> = guard
+                .values()
+                .filter(|t| t.status == DownloadStatus::Queued)
+                .collect();
+            queued.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+
+            let mut ids = Vec::new();
+            for t in queued {
+                if active_total >= cfg.max_concurrent_downloads.max(1) {
+                    break;
+                }
+                let host_count = active_per_host.get(&t.host).copied().unwrap_or(0);
+                if host_count >= cfg.max_per_host.max(1) {
+                    continue;
+                }
+                active_total += 1;
+                *active_per_host.entry(t.host.clone()).or_insert(0) += 1;
+                ids.push(t.id.clone());
+            }
+            ids
+        };
+
+        for id in to_start {
+            let _ = self.start_task(&id).await;
+        }
+    }
+
+    async fn start_task(&self, id: &str) -> Result<(), String> {
+        let task = {
+            let mut guard = self.tasks.write().await;
+            let t = guard.get_mut(id).ok_or_else(|| "Task not found".to_string())?;
+            if t.status == DownloadStatus::Completed || t.status == DownloadStatus::Active {
+                return Ok(());
+            }
+            t.status = DownloadStatus::Active;
+            t.error = None;
+            t.updated_at = Utc::now();
+            t.clone()
+        };
+
+        let cancel = CancellationToken::new();
+        self.tokens
+            .write()
+            .await
+            .insert(task.id.clone(), cancel.clone());
+
+        let engine = self.clone();
+        tokio::spawn(async move {
+            match task.kind {
+                DownloadKind::Http => engine.run_http_task(task, cancel).await,
+                DownloadKind::Stream => engine.run_stream_task(task, cancel).await,
+                DownloadKind::Torrent => engine.run_torrent_task(task, cancel).await,
+            }
+            engine.schedule_notify.notify_one();
+        });
+
+        Ok(())
+    }
+
+    async fn run_torrent_task(&self, task: DownloadTask, cancel: CancellationToken) {
+        let tasks_ref = self.tasks.clone();
+        let task_id = task.id.clone();
+
+        let res = download_torrent(&task.url, &task.destination, cancel.clone(), |p| {
+            if let Ok(mut guard) = tasks_ref.try_write() {
+                if let Some(t) = guard.get_mut(&task_id) {
+                    t.downloaded_bytes = p.downloaded_bytes;
+                    t.total_bytes = p.total_bytes.or(t.total_bytes);
+                    t.speed_bps = p.speed_bps;
+                    t.peers = Some(p.peers);
+                    // Map overall piece progress across the 8 visual piece buckets
+                    if let Some(total) = t.total_bytes.filter(|&v| v > 0) {
+                        let ratio = (p.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0);
+                        let buckets = t.segments.len().max(1);
+                        let filled = (ratio * buckets as f64) as usize;
+                        for (idx, seg) in t.segments.iter_mut().enumerate() {
+                            seg.start_byte = 0;
+                            seg.end_byte = 99;
+                            seg.downloaded_bytes = if idx < filled {
+                                100
+                            } else if idx == filled {
+                                ((ratio * buckets as f64 - filled as f64) * 100.0) as u64
+                            } else {
+                                0
+                            };
+                            seg.completed = idx < filled;
+                            seg.speed_bps = if idx == filled { p.speed_bps } else { 0 };
+                        }
+                    }
+                    t.updated_at = Utc::now();
+                }
+            }
+        })
+        .await;
+
+        self.tokens.write().await.remove(&task.id);
+        let mut guard = self.tasks.write().await;
+        if let Some(t) = guard.get_mut(&task.id) {
+            t.speed_bps = 0;
+            if cancel.is_cancelled() {
+                t.status = DownloadStatus::Paused;
+            } else {
+                match res {
+                    Ok(()) => {
+                        t.status = DownloadStatus::Completed;
+                        for seg in &mut t.segments {
+                            seg.completed = true;
+                            seg.speed_bps = 0;
+                        }
+                    }
+                    Err(e) => {
+                        t.status = DownloadStatus::Failed;
+                        t.error = Some(e);
+                    }
+                }
+            }
+            t.updated_at = Utc::now();
+            let _ = self.store.upsert(t);
+        }
+    }
+
+    async fn run_stream_task(&self, task: DownloadTask, cancel: CancellationToken) {
+        let tasks_ref = self.tasks.clone();
+        let task_id = task.id.clone();
+
+        let res = download_stream(
+            &task.url,
+            &task.destination,
+            task.format_id.as_deref(),
+            cancel.clone(),
+            |p| {
+                if let Ok(mut guard) = tasks_ref.try_write() {
+                    if let Some(t) = guard.get_mut(&task_id) {
+                        t.downloaded_bytes = p.downloaded_bytes;
+                        t.total_bytes = p.total_bytes.or(t.total_bytes);
+                        t.speed_bps = p.speed_bps;
+                        if let Some(seg) = t.segments.first_mut() {
+                            seg.downloaded_bytes = p.downloaded_bytes;
+                            seg.end_byte = p.total_bytes.unwrap_or(p.downloaded_bytes).saturating_sub(1);
+                            seg.speed_bps = p.speed_bps;
+                        }
+                        t.updated_at = Utc::now();
+                    }
+                }
+            },
+        )
+        .await;
+
+        self.tokens.write().await.remove(&task.id);
+        let mut guard = self.tasks.write().await;
+        if let Some(t) = guard.get_mut(&task.id) {
+            t.speed_bps = 0;
+            if cancel.is_cancelled() {
+                t.status = DownloadStatus::Paused;
+            } else {
+                match res {
+                    Ok(_) => {
+                        t.status = DownloadStatus::Completed;
+                        if let Some(seg) = t.segments.first_mut() {
+                            seg.completed = true;
+                            seg.speed_bps = 0;
+                        }
+                    }
+                    Err(e) => {
+                        t.status = DownloadStatus::Failed;
+                        t.error = Some(e);
+                    }
+                }
+            }
+            t.updated_at = Utc::now();
+            let _ = self.store.upsert(t);
+        }
+    }
+
+    async fn run_http_task(&self, task: DownloadTask, cancel: CancellationToken) {
+        if let Some(total) = task.total_bytes {
+            if let Ok(file) = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&task.destination)
+                .await
+            {
+                let _ = file.set_len(total).await;
+            }
+        }
+
+        let shared_segs = Arc::new(RwLock::new(task.segments.clone()));
+        let use_range = task.resumable && task.total_bytes.is_some();
+        let extra_headers = build_header_map(&task.headers);
+
+        let sync_cancel = cancel.clone();
+        let sync_segs = shared_segs.clone();
+        let sync_tasks = self.tasks.clone();
+        let sync_store = self.store.clone();
+        let task_id = task.id.clone();
+
+        let sync_handle = tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_millis(300));
+            loop {
+                tokio::select! {
+                    _ = sync_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let segs = sync_segs.read().await.clone();
+                        let downloaded: u64 = segs.iter().map(|s| s.downloaded_bytes).sum();
+                        let speed: u64 = segs.iter().map(|s| s.speed_bps).sum();
+                        let mut guard = sync_tasks.write().await;
+                        if let Some(t) = guard.get_mut(&task_id) {
+                            t.segments = segs;
+                            t.downloaded_bytes = downloaded;
+                            t.speed_bps = speed;
+                            t.updated_at = Utc::now();
+                            let _ = sync_store.upsert(t);
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut handles = Vec::new();
+        for i in 0..task.segments.len() {
+            let client = self.client.clone();
+            let url = task.url.clone();
+            let dest = task.destination.clone();
+            let segs = shared_segs.clone();
+            let hdrs = extra_headers.clone();
+            let limiter = self.limiter.clone();
+            let tok = cancel.clone();
+            handles.push(tokio::spawn(async move {
+                run_segment_worker(client, url, &dest, i, segs, hdrs, limiter, tok, use_range).await
+            }));
+        }
+
+        let mut first_err: Option<String> = None;
+        for h in handles {
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("Worker panicked: {e}"));
+                    }
+                }
+            }
+        }
+
+        sync_handle.abort();
+        self.tokens.write().await.remove(&task.id);
+
+        let final_segs = shared_segs.read().await.clone();
+        let downloaded: u64 = final_segs.iter().map(|s| s.downloaded_bytes).sum();
+
+        if cancel.is_cancelled() {
+            let mut guard = self.tasks.write().await;
+            if let Some(t) = guard.get_mut(&task.id) {
+                t.segments = final_segs;
+                t.downloaded_bytes = downloaded;
+                t.speed_bps = 0;
+                t.status = DownloadStatus::Paused;
+                t.updated_at = Utc::now();
+                let _ = self.store.upsert(t);
+            }
+            return;
+        }
+
+        if let Some(err) = first_err {
+            let mut guard = self.tasks.write().await;
+            if let Some(t) = guard.get_mut(&task.id) {
+                t.segments = final_segs;
+                t.downloaded_bytes = downloaded;
+                t.speed_bps = 0;
+                t.status = DownloadStatus::Failed;
+                t.error = Some(err);
+                t.updated_at = Utc::now();
+                let _ = self.store.upsert(t);
+            }
+            return;
+        }
+
+        {
+            let mut guard = self.tasks.write().await;
+            if let Some(t) = guard.get_mut(&task.id) {
+                t.status = DownloadStatus::Verifying;
+                t.speed_bps = 0;
+                t.segments = final_segs.clone();
+                t.downloaded_bytes = downloaded;
+            }
+        }
+
+        let computed = hash::compute_sha256(&task.destination).await.ok();
+
+        // Run matched routing rule post-download pipeline (extract / hook)
+        let mut pipeline_note = None;
+        let mut pipeline_err = None;
+        if let Some(rule_id) = &task.matched_rule_id {
+            let matched_rule = self
+                .rules
+                .read()
+                .await
+                .iter()
+                .find(|r| &r.id == rule_id)
+                .cloned();
+            if let Some(rule) = matched_rule {
+                match run_post_pipeline(&rule, &task.destination, &task.url, computed.as_deref()).await {
+                    Ok(note) => pipeline_note = note,
+                    Err(e) => pipeline_err = Some(e),
+                }
+            }
+        }
+
+        let mut guard = self.tasks.write().await;
+        if let Some(t) = guard.get_mut(&task.id) {
+            t.sha256 = computed.clone();
+            t.pipeline_note = pipeline_note;
+            if let (Some(exp), Some(got)) = (&t.expected_sha256, &computed) {
+                if !exp.eq_ignore_ascii_case(got) {
+                    t.status = DownloadStatus::Failed;
+                    t.error = Some(format!("SHA-256 mismatch: expected {exp}, got {got}"));
+                } else {
+                    t.status = DownloadStatus::Completed;
+                }
+            } else if let Some(perr) = pipeline_err {
+                t.status = DownloadStatus::Completed;
+                t.error = Some(perr);
+            } else {
+                t.status = DownloadStatus::Completed;
+            }
+            t.updated_at = Utc::now();
+            let _ = self.store.upsert(t);
+        }
+    }
+
+    fn spawn_telemetry_and_scheduler_loop(&self) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_millis(500));
+            loop {
+                tokio::select! {
+                    _ = engine.schedule_notify.notified() => {
+                        engine.dispatch_queued().await;
+                    }
+                    _ = ticker.tick() => {
+                        engine.dispatch_queued().await;
+                        if engine.telemetry_tx.receiver_count() > 0 {
+                            let snap = engine.snapshot().await;
+                            let _ = engine.telemetry_tx.send(snap);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn within_schedule(cfg: &QueueConfig) -> bool {
+    match (cfg.schedule_start_hour, cfg.schedule_end_hour) {
+        (Some(start), Some(end)) => {
+            let h = Local::now().hour() as u8;
+            if start <= end {
+                h >= start && h < end
+            } else {
+                h >= start || h < end
+            }
+        }
+        _ => true,
+    }
+}
+
+fn load_or_create_token(db_path: Option<&PathBuf>) -> String {
+    if let Some(p) = db_path {
+        let tok_path = p.with_file_name("bridge.token");
+        if let Ok(existing) = std::fs::read_to_string(&tok_path) {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let generated = format!("ks_{}", Uuid::new_v4().simple());
+        if let Some(parent) = tok_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&tok_path, &generated);
+        return generated;
+    }
+    format!("ks_{}", Uuid::new_v4().simple())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::expand_batch_input;
+    use crate::segment::try_steal_segment;
+    use crate::stream::parse_progress_line;
+    use crate::torrent::parse_aria2_progress;
+
+    #[test]
+    fn test_plan_segments_splits_evenly() {
+        let segs = plan_segments(16 * 1024 * 1024, 8);
+        assert_eq!(segs.len(), 8);
+        assert_eq!(segs[0].start_byte, 0);
+        assert_eq!(segs[7].end_byte, 16 * 1024 * 1024 - 1);
+        let total: u64 = segs.iter().map(|s| s.total_bytes()).sum();
+        assert_eq!(total, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_plan_segments_respects_min_size() {
+        let segs = plan_segments(100 * 1024, 16);
+        assert_eq!(segs.len(), 1);
+    }
+
+    #[test]
+    fn test_work_stealing_bisects_largest_remaining_with_zero_gaps() {
+        let total = 10 * 1024 * 1024;
+        let mut segs = plan_segments(total, 2);
+        segs[0].downloaded_bytes = segs[0].total_bytes();
+        segs[0].completed = true;
+        segs[1].downloaded_bytes = 1024 * 1024;
+
+        let stolen_idx = try_steal_segment(&mut segs).expect("should steal from seg 1");
+        assert_eq!(stolen_idx, 2);
+        assert!(segs[2].stolen);
+        assert_eq!(segs[1].end_byte + 1, segs[2].start_byte);
+        assert_eq!(segs[2].end_byte, total - 1);
+
+        let covered: u64 = segs.iter().map(|s| s.total_bytes()).sum();
+        assert_eq!(covered, total);
+    }
+
+    #[test]
+    fn test_stream_url_detection_and_progress_parser() {
+        assert!(is_stream_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(is_stream_url("https://cdn.example.com/live/master.m3u8"));
+        assert!(!is_stream_url("https://releases.ubuntu.com/26.04/ubuntu.iso"));
+
+        let p = parse_progress_line("VORTEX|5242880|10485760|NA|1048576.5")
+            .expect("should parse progress");
+        assert_eq!(p.downloaded_bytes, 5242880);
+        assert_eq!(p.total_bytes, Some(10485760));
+        assert_eq!(p.speed_bps, 1048576);
+    }
+
+    #[test]
+    fn test_batch_pattern_expander() {
+        let urls = expand_batch_input(
+            "Check out https://cdn.example.com/img_[001-003].png and https://site.io/part_[a-c].bin",
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example.com/img_001.png",
+                "https://cdn.example.com/img_002.png",
+                "https://cdn.example.com/img_003.png",
+                "https://site.io/part_a.bin",
+                "https://site.io/part_b.bin",
+                "https://site.io/part_c.bin",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_routing_rules_matching() {
+        let rules = default_rules(std::path::Path::new("/tmp/Downloads"));
+        let r = match_rule("https://blender.org/blender.dmg", "blender.dmg", &rules)
+            .expect("should match installer rule");
+        assert_eq!(r.id, "installers");
+        assert_eq!(r.destination_dir, PathBuf::from("/tmp/Downloads/Installers"));
+    }
+
+    #[test]
+    fn test_magnet_and_aria2_parser() {
+        let meta = parse_magnet(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu+26.04&xl=2147483648",
+        )
+        .expect("should parse magnet");
+        assert_eq!(meta.display_name, "Ubuntu 26.04");
+        assert_eq!(meta.exact_length, Some(2147483648));
+
+        let prog = parse_aria2_progress("[#a1b2c3 10MiB/100MiB(10%) CN:12 SD:4 DL:5MiB]")
+            .expect("should parse aria2 progress");
+        assert_eq!(prog.peers, 12);
+        assert_eq!(prog.speed_bps, 5 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn test_engine_store_and_call_mode() {
+        let engine = DownloadEngine::new(None, None).expect("engine init");
+        assert!(!engine.snapshot().await.call_mode);
+        engine.set_call_mode(true);
+        let snap = engine.snapshot().await;
+        assert!(snap.call_mode);
+        assert_eq!(snap.speed_limit_bps, Some(CALL_MODE_CAP_BPS));
+    }
+}

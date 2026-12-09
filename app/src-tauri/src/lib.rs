@@ -1,0 +1,352 @@
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State};
+use vortex_engine::models::{
+    AddDownloadRequest, DownloadTask, QueueConfig, SidecarStatus, StreamProbeResult,
+    TelemetrySnapshot, UrlProbeResult,
+};
+use vortex_engine::rules::RoutingRule;
+use vortex_engine::DownloadEngine;
+
+struct AppState {
+    engine: DownloadEngine,
+}
+
+#[tauri::command]
+async fn get_snapshot(state: State<'_, AppState>) -> Result<TelemetrySnapshot, String> {
+    Ok(state.engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn probe_url(state: State<'_, AppState>, url: String) -> Result<UrlProbeResult, String> {
+    state.engine.probe(&url).await
+}
+
+#[tauri::command]
+async fn probe_stream(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<StreamProbeResult, String> {
+    state.engine.probe_stream(&url).await
+}
+
+#[tauri::command]
+fn get_sidecar_status(state: State<'_, AppState>) -> SidecarStatus {
+    state.engine.sidecar_status()
+}
+
+#[tauri::command]
+async fn add_download(
+    state: State<'_, AppState>,
+    req: AddDownloadRequest,
+) -> Result<DownloadTask, String> {
+    state.engine.add_download(req).await
+}
+
+#[tauri::command]
+async fn pause_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.engine.pause(&id).await
+}
+
+#[tauri::command]
+async fn resume_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.engine.resume(&id).await
+}
+
+#[tauri::command]
+async fn remove_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.engine.remove(&id).await
+}
+
+#[tauri::command]
+async fn refresh_download_url(
+    state: State<'_, AppState>,
+    id: String,
+    new_url: String,
+) -> Result<(), String> {
+    state.engine.refresh_url(&id, new_url).await
+}
+
+#[tauri::command]
+fn reveal_in_folder(path: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &path])
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {e}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .args(["/select,", &path])
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::path::Path::new(&path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(path);
+        std::process::Command::new("xdg-open")
+            .arg(&parent)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path])
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+    }
+    Ok(())
+}
+
+fn send_completion_notification(filename: &str) {
+    let safe_name = filename.replace('"', "'");
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification \"{safe_name}\" with title \"KestremDM — Download Complete\""
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args(["KestremDM — Download Complete", &safe_name])
+            .spawn();
+    }
+}
+
+#[tauri::command]
+async fn pause_all(state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.pause_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state.engine.set_call_mode(enabled);
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_rules(state: State<'_, AppState>) -> Result<Vec<RoutingRule>, String> {
+    Ok(state.engine.get_rules().await)
+}
+
+#[tauri::command]
+async fn save_rules(state: State<'_, AppState>, rules: Vec<RoutingRule>) -> Result<(), String> {
+    state.engine.save_rules(rules).await
+}
+
+#[tauri::command]
+async fn get_queue_config(state: State<'_, AppState>) -> Result<QueueConfig, String> {
+    Ok(state.engine.get_queue_config().await)
+}
+
+#[tauri::command]
+async fn set_queue_config(state: State<'_, AppState>, config: QueueConfig) -> Result<(), String> {
+    state.engine.set_queue_config(config).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn expand_batch(state: State<'_, AppState>, input: String) -> Vec<String> {
+    state.engine.expand_batch(&input)
+}
+
+#[tauri::command]
+async fn add_batch_downloads(
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+    segments: Option<usize>,
+) -> Result<usize, String> {
+    let results = state.engine.add_batch_downloads(urls, segments).await;
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    Ok(ok_count)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let data_dir = dirs::data_local_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("kestremdm");
+    let db_path = data_dir.join("kestremdm.sqlite");
+
+    let engine =
+        DownloadEngine::new(Some(db_path), None).expect("Failed to initialize KestremDM engine");
+
+    let setup_engine = engine.clone();
+
+    tauri::Builder::default()
+        .manage(AppState { engine })
+        .setup(move |app| {
+            // 1. Start engine scheduler/telemetry loop + localhost browser-extension bridge (:9420)
+            let bg_engine = setup_engine.clone();
+            tauri::async_runtime::spawn(async move {
+                bg_engine.start_background_loops();
+                bg_engine.start_extension_bridge();
+            });
+
+            // 2. Build native Menubar / System Tray icon + menu
+            let show_i = MenuItem::with_id(app, "show", "Show KestremDM", true, None::<&str>)?;
+            let call_i = MenuItem::with_id(
+                app,
+                "call_mode",
+                "Toggle Call Mode (15 MB/s Cap)",
+                true,
+                None::<&str>,
+            )?;
+            let pause_i =
+                MenuItem::with_id(app, "pause_all", "Pause All Downloads", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit KestremDM", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &call_i, &pause_i, &quit_i])?;
+
+            let menu_engine = setup_engine.clone();
+            let mut tray_builder = TrayIconBuilder::with_id("kestremdm-tray")
+                .menu(&menu)
+                .tooltip("KestremDM — Idle")
+                .on_menu_event(move |app_handle, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "call_mode" => {
+                        let eng = menu_engine.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let current = eng.snapshot().await.call_mode;
+                            eng.set_call_mode(!current);
+                        });
+                    }
+                    "pause_all" => {
+                        let eng = menu_engine.clone();
+                        tauri::async_runtime::spawn(async move {
+                            eng.pause_all().await;
+                        });
+                    }
+                    "quit" => {
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app_handle = tray.app_handle();
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            if win.is_visible().unwrap_or(false) {
+                                let _ = win.hide();
+                            } else {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let tray = tray_builder.build(app)?;
+
+            // 3. Stream live telemetry to React UI + update Tray tooltip/title + OS completion alerts
+            let handle = app.handle().clone();
+            let mut rx = setup_engine.subscribe_telemetry();
+            tauri::async_runtime::spawn(async move {
+                let mut completed_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut initialized = false;
+                while let Ok(snapshot) = rx.recv().await {
+                    let _ = handle.emit("telemetry:update", &snapshot);
+
+                    for d in &snapshot.downloads {
+                        if d.status == vortex_engine::models::DownloadStatus::Completed {
+                            if initialized && !completed_ids.contains(&d.id) {
+                                send_completion_notification(&d.filename);
+                            }
+                            completed_ids.insert(d.id.clone());
+                        }
+                    }
+                    initialized = true;
+
+                    let mb_s = snapshot.total_speed_bps as f64 / (1024.0 * 1024.0);
+                    let tip = if snapshot.active_downloads > 0 {
+                        format!(
+                            "KestremDM — {:.1} MB/s ({} active{})",
+                            mb_s,
+                            snapshot.active_downloads,
+                            if snapshot.call_mode { " · CALL MODE" } else { "" }
+                        )
+                    } else {
+                        "KestremDM — Idle".to_string()
+                    };
+                    let _ = tray.set_tooltip(Some(&tip));
+                    #[cfg(target_os = "macos")]
+                    {
+                        let title = if snapshot.active_downloads > 0 {
+                            format!("{:.1} MB/s", mb_s)
+                        } else {
+                            String::new()
+                        };
+                        let _ = tray.set_title(Some(&title));
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            probe_url,
+            probe_stream,
+            get_sidecar_status,
+            add_download,
+            pause_download,
+            resume_download,
+            remove_download,
+            refresh_download_url,
+            reveal_in_folder,
+            open_file,
+            pause_all,
+            set_call_mode,
+            get_rules,
+            save_rules,
+            get_queue_config,
+            set_queue_config,
+            expand_batch,
+            add_batch_downloads
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running VortexDM");
+}

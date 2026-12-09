@@ -1,0 +1,180 @@
+use crate::rules::RoutingRule;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadStatus {
+    Queued,
+    Active,
+    Paused,
+    Verifying,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadKind {
+    #[default]
+    Http,
+    Stream,
+    Torrent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentState {
+    pub index: usize,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub downloaded_bytes: u64,
+    pub speed_bps: u64,
+    pub completed: bool,
+    pub retries: u32,
+    #[serde(default)]
+    pub stolen: bool,
+}
+
+impl SegmentState {
+    pub fn total_bytes(&self) -> u64 {
+        if self.end_byte >= self.start_byte {
+            self.end_byte - self.start_byte + 1
+        } else {
+            0
+        }
+    }
+
+    pub fn remaining_bytes(&self) -> u64 {
+        self.total_bytes().saturating_sub(self.downloaded_bytes)
+    }
+
+    pub fn progress_pct(&self) -> f64 {
+        let total = self.total_bytes();
+        if total == 0 {
+            if self.completed { 100.0 } else { 0.0 }
+        } else {
+            ((self.downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadTask {
+    pub id: String,
+    pub url: String,
+    pub filename: String,
+    pub host: String,
+    pub destination: PathBuf,
+    pub total_bytes: Option<u64>,
+    pub downloaded_bytes: u64,
+    pub speed_bps: u64,
+    pub resumable: bool,
+    pub status: DownloadStatus,
+    #[serde(default)]
+    pub kind: DownloadKind,
+    pub segments: Vec<SegmentState>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    pub format_id: Option<String>,
+    pub matched_rule_id: Option<String>,
+    pub pipeline_note: Option<String>,
+    pub peers: Option<usize>,
+    pub sha256: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddDownloadRequest {
+    pub url: String,
+    pub destination_dir: Option<PathBuf>,
+    pub filename: Option<String>,
+    pub segments: Option<usize>,
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    pub format_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueConfig {
+    pub max_concurrent_downloads: usize,
+    pub max_per_host: usize,
+    pub schedule_start_hour: Option<u8>,
+    pub schedule_end_hour: Option<u8>,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_downloads: 4,
+            max_per_host: 2,
+            schedule_start_hour: None,
+            schedule_end_hour: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlProbeResult {
+    pub url: String,
+    pub filename: String,
+    pub host: String,
+    pub total_bytes: Option<u64>,
+    pub resumable: bool,
+    pub content_type: Option<String>,
+    pub is_stream: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamFormat {
+    pub format_id: String,
+    pub label: String,
+    pub ext: String,
+    pub resolution: Option<String>,
+    pub filesize_approx: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamProbeResult {
+    pub url: String,
+    pub title: String,
+    pub host: String,
+    pub duration_secs: Option<u64>,
+    pub formats: Vec<StreamFormat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarStatus {
+    pub yt_dlp_available: bool,
+    pub ffmpeg_available: bool,
+    pub torrent_backend: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySnapshot {
+    pub total_speed_bps: u64,
+    pub active_downloads: usize,
+    pub active_sockets: usize,
+    pub speed_limit_bps: Option<u64>,
+    pub call_mode: bool,
+    pub bridge_port: u16,
+    pub bridge_token: String,
+    pub sidecars: SidecarStatus,
+    pub queue_config: QueueConfig,
+    pub rules: Vec<RoutingRule>,
+    pub downloads: Vec<DownloadTask>,
+}

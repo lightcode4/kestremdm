@@ -1,0 +1,15 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Node / Frontend
+app/node_modules/
+app/dist/
+
+# OS & Local Runtime Data
+.DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+bridge.token
+rules.json

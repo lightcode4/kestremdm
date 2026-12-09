@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>VortexDM Companion</title>
+    <style>
+      body {
+        width: 300px;
+        margin: 0;
+        padding: 12px;
+        background: #09090b;
+        color: #f4f4f5;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+      }
+      .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+      .badge { padding: 2px 6px; border-radius: 4px; border: 1px solid #27272a; font-size: 11px; }
+      .ok { color: #34d399; border-color: #065f46; }
+      .err { color: #fb7185; border-color: #881337; }
+      input[type="text"] {
+        width: 100%;
+        box-sizing: border-box;
+        background: #18181b;
+        border: 1px solid #27272a;
+        border-radius: 4px;
+        color: #f4f4f5;
+        padding: 6px 8px;
+        font-family: inherit;
+        font-size: 11px;
+        margin: 6px 0 10px;
+      }
+      button {
+        width: 100%;
+        background: #22d3ee;
+        color: #09090b;
+        border: none;
+        border-radius: 4px;
+        padding: 7px;
+        font-weight: 700;
+        cursor: pointer;
+        font-family: inherit;
+      }
+      button:hover { background: #67e8f9; }
+      .muted { color: #a1a1aa; font-size: 11px; }
+    </style>
+  </head>
+  <body>
+    <div class="row">
+      <strong>KestremDM Bridge</strong>
+      <span id="statusBadge" class="badge err">OFFLINE</span>
+    </div>
+
+    <div class="row">
+      <label for="interceptToggle">Auto-intercept downloads</label>
+      <input id="interceptToggle" type="checkbox" checked />
+    </div>
+
+    <div>
+      <div class="muted">PAIRING TOKEN (copy from KestremDM sidebar)</div>
+      <input id="tokenInput" type="text" placeholder="ks_..." />
+    </div>
+
+    <button id="sendTabBtn">Send Current Tab URL to KestremDM</button>
+    <div id="feedback" class="muted" style="margin-top: 8px;"></div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,13 @@
+[package]
+name = "vortex-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kestrem"
+path = "src/main.rs"
+
+[dependencies]
+vortex-engine = { path = "../engine" }
+tokio.workspace = true

@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "KestremDM Companion",
+  "version": "0.1.0",
+  "description": "Intercept browser downloads and forward authenticated links directly to KestremDM.",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "permissions": ["downloads", "cookies", "storage", "activeTab"],
+  "host_permissions": ["http://127.0.0.1:9420/*", "<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "KestremDM Companion",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png"
+    }
+  }
+}

@@ -1,0 +1,99 @@
+export type DownloadStatus =
+  | 'queued'
+  | 'active'
+  | 'paused'
+  | 'verifying'
+  | 'completed'
+  | 'failed';
+
+export type DownloadKind = 'http' | 'stream' | 'torrent';
+
+export interface SegmentState {
+  index: number;
+  startByte: number;
+  endByte: number;
+  downloadedBytes: number;
+  speedBps: number;
+  completed: boolean;
+  retries: number;
+  stolen: boolean;
+}
+
+export interface RoutingRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  domainContains: string | null;
+  extensions: string[];
+  destinationDir: string;
+  autoExtract: boolean;
+  trashArchive: boolean;
+  postCommand: string | null;
+}
+
+export interface QueueConfig {
+  maxConcurrentDownloads: number;
+  maxPerHost: number;
+  scheduleStartHour: number | null;
+  scheduleEndHour: number | null;
+}
+
+export interface DownloadTask {
+  id: string;
+  url: string;
+  filename: string;
+  host: string;
+  destination: string;
+  totalBytes: number | null;
+  downloadedBytes: number;
+  speedBps: number;
+  resumable: boolean;
+  status: DownloadStatus;
+  kind: DownloadKind;
+  segments: SegmentState[];
+  formatId: string | null;
+  matchedRuleId: string | null;
+  pipelineNote: string | null;
+  peers: number | null;
+  sha256: string | null;
+  expectedSha256: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StreamFormat {
+  formatId: string;
+  label: string;
+  ext: string;
+  resolution: string | null;
+  filesizeApprox: number | null;
+}
+
+export interface StreamProbeResult {
+  url: string;
+  title: string;
+  host: string;
+  durationSecs: number | null;
+  formats: StreamFormat[];
+}
+
+export interface SidecarStatus {
+  ytDlpAvailable: boolean;
+  ffmpegAvailable: boolean;
+  torrentBackend: string | null;
+}
+
+export interface TelemetrySnapshot {
+  totalSpeedBps: number;
+  activeDownloads: number;
+  activeSockets: number;
+  speedLimitBps: number | null;
+  callMode: boolean;
+  bridgePort: number;
+  bridgeToken: string;
+  sidecars: SidecarStatus;
+  queueConfig: QueueConfig;
+  rules: RoutingRule[];
+  downloads: DownloadTask[];
+}

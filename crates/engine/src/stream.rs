@@ -1,0 +1,268 @@
+use crate::models::{SidecarStatus, StreamFormat, StreamProbeResult};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+const STREAM_HOSTS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "vimeo.com",
+    "twitch.tv",
+    "dailymotion.com",
+    "tiktok.com",
+    "twitter.com",
+    "x.com",
+    "soundcloud.com",
+];
+
+pub fn is_stream_url(raw_url: &str) -> bool {
+    let lower = raw_url.to_lowercase();
+    if lower.contains(".m3u8") || lower.contains(".mpd") {
+        return true;
+    }
+    if let Ok(parsed) = Url::parse(raw_url) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_lowercase();
+            return STREAM_HOSTS
+                .iter()
+                .any(|sh| h == *sh || h.ends_with(&format!(".{sh}")));
+        }
+    }
+    false
+}
+
+fn find_binary(name: &str) -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(format!("/opt/homebrew/bin/{name}")),
+        PathBuf::from(format!("/usr/local/bin/{name}")),
+        PathBuf::from(format!("/usr/bin/{name}")),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return Some(c);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let full = dir.join(name);
+            if full.exists() {
+                return Some(full);
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{name}.exe"));
+                if exe.exists() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_sidecars() -> SidecarStatus {
+    SidecarStatus {
+        yt_dlp_available: find_binary("yt-dlp").is_some(),
+        ffmpeg_available: find_binary("ffmpeg").is_some(),
+        torrent_backend: crate::torrent::find_torrent_backend().map(|(name, _)| name.to_string()),
+    }
+}
+
+pub async fn probe_stream(raw_url: &str) -> Result<StreamProbeResult, String> {
+    let yt_dlp = find_binary("yt-dlp").ok_or_else(|| {
+        "yt-dlp not found. Install it (e.g. `brew install yt-dlp ffmpeg`) to download streams."
+            .to_string()
+    })?;
+
+    let output = Command::new(yt_dlp)
+        .args(["--dump-single-json", "--no-playlist", "--no-warnings", raw_url])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to invoke yt-dlp: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("yt-dlp probe failed: {}", stderr.trim()));
+    }
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("Invalid yt-dlp JSON: {e}"))?;
+
+    let title = json["title"]
+        .as_str()
+        .unwrap_or("stream_video")
+        .to_string();
+    let duration_secs = json["duration"].as_u64();
+    let host = Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(String::from))
+        .unwrap_or_else(|| "stream".to_string());
+
+    let mut formats = vec![
+        StreamFormat {
+            format_id: "bestvideo+bestaudio/best".to_string(),
+            label: "Best Quality (Auto Remux)".to_string(),
+            ext: "mp4".to_string(),
+            resolution: Some("Best".to_string()),
+            filesize_approx: None,
+        },
+        StreamFormat {
+            format_id: "bestvideo[height<=1080]+bestaudio/best[height<=1080]".to_string(),
+            label: "1080p HD".to_string(),
+            ext: "mp4".to_string(),
+            resolution: Some("1080p".to_string()),
+            filesize_approx: None,
+        },
+        StreamFormat {
+            format_id: "bestvideo[height<=720]+bestaudio/best[height<=720]".to_string(),
+            label: "720p HD".to_string(),
+            ext: "mp4".to_string(),
+            resolution: Some("720p".to_string()),
+            filesize_approx: None,
+        },
+        StreamFormat {
+            format_id: "bestaudio/best".to_string(),
+            label: "Audio Only".to_string(),
+            ext: "m4a".to_string(),
+            resolution: Some("Audio".to_string()),
+            filesize_approx: None,
+        },
+    ];
+
+    // Also include top direct formats if present
+    if let Some(arr) = json["formats"].as_array() {
+        for f in arr.iter().rev().take(4) {
+            if let (Some(id), Some(ext)) = (f["format_id"].as_str(), f["ext"].as_str()) {
+                let res = f["resolution"].as_str().map(String::from);
+                let note = f["format_note"].as_str().unwrap_or(ext);
+                formats.push(StreamFormat {
+                    format_id: id.to_string(),
+                    label: format!("{note} ({ext})"),
+                    ext: ext.to_string(),
+                    resolution: res,
+                    filesize_approx: f["filesize"]
+                        .as_u64()
+                        .or_else(|| f["filesize_approx"].as_u64()),
+                });
+            }
+        }
+    }
+
+    Ok(StreamProbeResult {
+        url: raw_url.to_string(),
+        title,
+        host,
+        duration_secs,
+        formats,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StreamProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
+}
+
+/// Download a stream via `yt-dlp` (with `ffmpeg` remuxing when available) and report live progress.
+pub async fn download_stream<F>(
+    raw_url: &str,
+    dest_dir: &Path,
+    format_id: Option<&str>,
+    cancel: CancellationToken,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(StreamProgress),
+{
+    let yt_dlp = find_binary("yt-dlp").ok_or_else(|| {
+        "yt-dlp not found. Install it (e.g. `brew install yt-dlp ffmpeg`).".to_string()
+    })?;
+
+    let mut cmd = Command::new(yt_dlp);
+    let out_template = dest_dir.join("%(title)s.%(ext)s");
+    cmd.args([
+        "--newline",
+        "--no-playlist",
+        "--progress-template",
+        "download:VORTEX|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+        "-o",
+        &out_template.to_string_lossy(),
+    ]);
+
+    if let Some(fmt) = format_id {
+        cmd.args(["-f", fmt]);
+    }
+    if let Some(ffmpeg) = find_binary("ffmpeg") {
+        cmd.args(["--ffmpeg-location", &ffmpeg.to_string_lossy()]);
+        cmd.args(["--merge-output-format", "mp4"]);
+    }
+
+    cmd.arg(raw_url);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn yt-dlp: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture yt-dlp stdout".to_string())?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                return Ok(dest_dir.to_path_buf());
+            }
+            line = reader.next_line() => {
+                match line {
+                    Ok(Some(l)) => {
+                        if let Some(p) = parse_progress_line(&l) {
+                            on_progress(p);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("yt-dlp wait failed: {e}"))?;
+
+    if !status.success() {
+        return Err(format!("yt-dlp exited with status {status}"));
+    }
+
+    Ok(dest_dir.to_path_buf())
+}
+
+pub fn parse_progress_line(line: &str) -> Option<StreamProgress> {
+    let rest = line.trim().strip_prefix("VORTEX|")?;
+    let parts: Vec<&str> = rest.split('|').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let downloaded_bytes = parts[0].parse::<f64>().ok().map(|v| v as u64).unwrap_or(0);
+    let total_bytes = parts[1]
+        .parse::<f64>()
+        .ok()
+        .or_else(|| parts[2].parse::<f64>().ok())
+        .map(|v| v as u64);
+    let speed_bps = parts[3].parse::<f64>().ok().map(|v| v as u64).unwrap_or(0);
+
+    Some(StreamProgress {
+        downloaded_bytes,
+        total_bytes,
+        speed_bps,
+    })
+}

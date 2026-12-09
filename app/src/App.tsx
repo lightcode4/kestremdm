@@ -1,0 +1,969 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import type {
+  DownloadStatus,
+  DownloadTask,
+  QueueConfig,
+  RoutingRule,
+  StreamFormat,
+  StreamProbeResult,
+  TelemetrySnapshot,
+} from './types';
+
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(1024));
+  return `${(bytes / Math.pow(1024, i)).toFixed(i >= 2 ? 2 : 0)} ${units[i]}`;
+}
+
+function formatSpeed(bps: number): string {
+  return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
+function progressPct(task: DownloadTask): number {
+  if (task.status === 'completed') return 100;
+  if (!task.totalBytes || task.totalBytes === 0) return 0;
+  return Math.min(100, (task.downloadedBytes / task.totalBytes) * 100);
+}
+
+function looksLikeStream(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('youtube.com') ||
+    lower.includes('youtu.be') ||
+    lower.includes('vimeo.com') ||
+    lower.includes('twitch.tv') ||
+    lower.includes('.m3u8') ||
+    lower.includes('.mpd')
+  );
+}
+
+const EMPTY_SNAPSHOT: TelemetrySnapshot = {
+  totalSpeedBps: 0,
+  activeDownloads: 0,
+  activeSockets: 0,
+  speedLimitBps: null,
+  callMode: false,
+  bridgePort: 9420,
+  bridgeToken: '',
+  sidecars: { ytDlpAvailable: false, ffmpegAvailable: false, torrentBackend: null },
+  queueConfig: {
+    maxConcurrentDownloads: 4,
+    maxPerHost: 2,
+    scheduleStartHour: null,
+    scheduleEndHour: null,
+  },
+  rules: [],
+  downloads: [],
+};
+
+export default function App() {
+  const [snapshot, setSnapshot] = useState<TelemetrySnapshot>(EMPTY_SNAPSHOT);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [filter, setFilter] = useState<'all' | DownloadStatus>('all');
+  const [query, setQuery] = useState('');
+
+  // Add / Batch modal state
+  const [showAdd, setShowAdd] = useState(false);
+  const [addMode, setAddMode] = useState<'single' | 'batch'>('single');
+  const [newUrl, setNewUrl] = useState('');
+  const [batchText, setBatchText] = useState('');
+  const [batchPreview, setBatchPreview] = useState<string[]>([]);
+  const [newSegments, setNewSegments] = useState(16);
+  const [streamProbe, setStreamProbe] = useState<StreamProbeResult | null>(null);
+  const [selectedFormatId, setSelectedFormatId] = useState<string | null>(null);
+  const [probingStream, setProbingStream] = useState(false);
+
+  // Rules & Queue modal state
+  const [showSettings, setShowSettings] = useState(false);
+  const [editRules, setEditRules] = useState<RoutingRule[]>([]);
+  const [editQueue, setEditQueue] = useState<QueueConfig>(EMPTY_SNAPSHOT.queueConfig);
+
+  const [copiedToken, setCopiedToken] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [refreshUrlInput, setRefreshUrlInput] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [history, setHistory] = useState<number[]>(() => new Array(60).fill(0));
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Global Cmd/Ctrl+V paste & drag-and-drop URL capture
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const text = e.clipboardData?.getData('text')?.trim();
+      if (!text) return;
+      if (text.includes('http://') || text.includes('https://') || text.includes('magnet:?')) {
+        e.preventDefault();
+        setErrorMsg(null);
+        setShowAdd(true);
+        if (text.includes('\n') || text.includes('[')) {
+          setAddMode('batch');
+          handleExpandBatch(text);
+        } else {
+          setAddMode('single');
+          setNewUrl(text);
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+
+    invoke<TelemetrySnapshot>('get_snapshot')
+      .then((snap) => {
+        setSnapshot(snap);
+        if (snap.downloads.length > 0) setSelectedId(snap.downloads[0].id);
+      })
+      .catch(() => {});
+
+    listen<TelemetrySnapshot>('telemetry:update', (event) => {
+      const snap = event.payload;
+      setSnapshot(snap);
+      setHistory((prev) => [...prev.slice(1), snap.totalSpeedBps / (1024 * 1024)]);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = rect.width * dpr;
+    canvas.height = rect.height * dpr;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    const w = rect.width;
+    const h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const maxVal = Math.max(20, ...history) * 1.15;
+    const step = w / (history.length - 1);
+    const stroke = snapshot.callMode ? '#f59e0b' : '#22d3ee';
+
+    ctx.beginPath();
+    history.forEach((v, i) => {
+      const x = i * step;
+      const y = h - (v / maxVal) * (h - 8) - 4;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }, [history, snapshot.callMode]);
+
+  const filteredDownloads = useMemo(() => {
+    return snapshot.downloads.filter((d) => {
+      if (filter !== 'all' && d.status !== filter) return false;
+      if (query && !d.filename.toLowerCase().includes(query.toLowerCase())) return false;
+      return true;
+    });
+  }, [snapshot.downloads, filter, query]);
+
+  const selected = useMemo(
+    () => snapshot.downloads.find((d) => d.id === selectedId) ?? snapshot.downloads[0] ?? null,
+    [snapshot.downloads, selectedId]
+  );
+
+  async function handleProbeStream() {
+    if (!newUrl.trim()) return;
+    setErrorMsg(null);
+    setProbingStream(true);
+    try {
+      const result = await invoke<StreamProbeResult>('probe_stream', { url: newUrl.trim() });
+      setStreamProbe(result);
+      if (result.formats.length > 0) setSelectedFormatId(result.formats[0].formatId);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setProbingStream(false);
+    }
+  }
+
+  async function handleExpandBatch(text: string) {
+    setBatchText(text);
+    try {
+      const expanded = await invoke<string[]>('expand_batch', { input: text });
+      setBatchPreview(expanded);
+    } catch {
+      setBatchPreview([]);
+    }
+  }
+
+  async function handleSubmitAdd() {
+    setErrorMsg(null);
+    try {
+      if (addMode === 'batch') {
+        if (batchPreview.length === 0) return;
+        await invoke<number>('add_batch_downloads', {
+          urls: batchPreview,
+          segments: newSegments,
+        });
+        setBatchText('');
+        setBatchPreview([]);
+        setShowAdd(false);
+      } else {
+        if (!newUrl.trim()) return;
+        const task = await invoke<DownloadTask>('add_download', {
+          req: {
+            url: newUrl.trim(),
+            segments: newSegments,
+            filename: streamProbe ? `${streamProbe.title}.mp4` : undefined,
+            formatId: selectedFormatId ?? undefined,
+            headers: {},
+          },
+        });
+        setSelectedId(task.id);
+        setNewUrl('');
+        setStreamProbe(null);
+        setSelectedFormatId(null);
+        setShowAdd(false);
+      }
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  }
+
+  function openSettings() {
+    setEditRules(snapshot.rules.map((r) => ({ ...r })));
+    setEditQueue({ ...snapshot.queueConfig });
+    setShowSettings(true);
+  }
+
+  async function handleSaveSettings() {
+    await invoke('save_rules', { rules: editRules }).catch(() => {});
+    await invoke('set_queue_config', { config: editQueue }).catch(() => {});
+    setShowSettings(false);
+  }
+
+  async function toggleCallMode() {
+    await invoke('set_call_mode', { enabled: !snapshot.callMode }).catch(() => {});
+  }
+
+  async function toggleTask(task: DownloadTask) {
+    if (task.status === 'active') {
+      await invoke('pause_download', { id: task.id }).catch(() => {});
+    } else if (task.status === 'paused' || task.status === 'failed') {
+      await invoke('resume_download', { id: task.id }).catch(() => {});
+    }
+  }
+
+  function copyBridgeToken() {
+    if (!snapshot.bridgeToken) return;
+    navigator.clipboard.writeText(snapshot.bridgeToken).then(() => {
+      setCopiedToken(true);
+      setTimeout(() => setCopiedToken(false), 1800);
+    });
+  }
+
+  async function removeTask(id: string) {
+    await invoke('remove_download', { id }).catch(() => {});
+  }
+
+  async function revealFile(path: string) {
+    await invoke('reveal_in_folder', { path }).catch(() => {});
+  }
+
+  async function openDownloadedFile(path: string) {
+    await invoke('open_file', { path }).catch(() => {});
+  }
+
+  async function handleRefreshUrl(id: string) {
+    if (!refreshUrlInput.trim()) return;
+    await invoke('refresh_download_url', { id, newUrl: refreshUrlInput.trim() }).catch(() => {});
+    setRefreshUrlInput('');
+  }
+
+  function handleDrop(e: React.DragEvent) {
+    e.preventDefault();
+    setDragging(false);
+    const text =
+      e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain') || '';
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setErrorMsg(null);
+    setShowAdd(true);
+    if (trimmed.includes('\n') || trimmed.includes('[')) {
+      setAddMode('batch');
+      handleExpandBatch(trimmed);
+    } else {
+      setAddMode('single');
+      setNewUrl(trimmed);
+    }
+  }
+
+  return (
+    <div
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={handleDrop}
+      className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100 select-none relative"
+    >
+      {dragging && (
+        <div className="fixed inset-0 bg-zinc-950/85 border-2 border-dashed border-cyan-400 z-50 flex items-center justify-center pointer-events-none">
+          <div className="font-mono text-sm text-cyan-300 bg-zinc-900 px-6 py-4 rounded-lg border border-cyan-400/50">
+            Drop URL, Magnet Link, or Batch List to Download in KestremDM
+          </div>
+        </div>
+      )}
+      {/* Header */}
+      <header className="border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <img
+            src="/kestrel-icon.png"
+            alt="KestremDM"
+            className="h-6 w-6 rounded-md border border-zinc-700/80"
+          />
+          <span className="font-semibold text-sm tracking-tight">KestremDM</span>
+          <span className="font-mono text-xs px-1.5 py-0.5 rounded border border-zinc-800 text-zinc-400">
+            TELEMETRY PRO
+          </span>
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter queue..."
+            className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1 text-xs w-48 focus:outline-none focus:border-cyan-400"
+          />
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          <button
+            onClick={openSettings}
+            className="px-2.5 py-1 rounded border border-zinc-800 bg-zinc-900 hover:border-cyan-400 font-mono cursor-pointer"
+          >
+            RULES & QUEUE
+          </button>
+          <button
+            onClick={toggleCallMode}
+            className={`px-2.5 py-1 rounded border font-mono cursor-pointer transition ${
+              snapshot.callMode
+                ? 'border-amber-400 text-amber-400 bg-amber-400/10'
+                : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-amber-400'
+            }`}
+          >
+            CALL MODE {snapshot.callMode ? 'ON' : 'OFF'}
+          </button>
+          <button
+            onClick={() => invoke('pause_all').catch(() => {})}
+            className="px-2.5 py-1 rounded border border-zinc-800 bg-zinc-900 hover:border-cyan-400 font-mono cursor-pointer"
+          >
+            PAUSE ALL
+          </button>
+          <button
+            onClick={() => {
+              setStreamProbe(null);
+              setSelectedFormatId(null);
+              setErrorMsg(null);
+              setShowAdd(true);
+            }}
+            className="px-3 py-1 rounded bg-cyan-400 text-zinc-950 font-semibold hover:bg-cyan-300 cursor-pointer"
+          >
+            + Add URL / Batch
+          </button>
+        </div>
+      </header>
+
+      {/* Telemetry Strip */}
+      <section className="border-b border-zinc-800 bg-zinc-900/40 px-4 py-3 grid grid-cols-12 gap-4 items-center">
+        <div className="col-span-4 grid grid-cols-3 gap-2.5">
+          <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950">
+            <div className="text-[11px] font-mono text-zinc-400">DOWNSTREAM</div>
+            <div className="text-base font-mono font-semibold tabular-nums text-cyan-400 mt-0.5">
+              {formatSpeed(snapshot.totalSpeedBps)}
+            </div>
+          </div>
+          <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950">
+            <div className="text-[11px] font-mono text-zinc-400">SOCKETS</div>
+            <div className="text-base font-mono font-semibold tabular-nums mt-0.5">
+              {snapshot.activeSockets}
+            </div>
+          </div>
+          <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950">
+            <div className="text-[11px] font-mono text-zinc-400">SLOTS</div>
+            <div className="text-base font-mono font-semibold tabular-nums text-emerald-400 mt-0.5">
+              {snapshot.activeDownloads}/{snapshot.queueConfig.maxConcurrentDownloads}
+            </div>
+          </div>
+        </div>
+        <div className="col-span-8 h-14 rounded border border-zinc-800 bg-zinc-950 overflow-hidden">
+          <canvas ref={canvasRef} className="w-full h-full block" />
+        </div>
+      </section>
+
+      {/* Main 3-Pane Workspace */}
+      <div className="flex-1 grid grid-cols-12 min-h-0">
+        {/* Sidebar */}
+        <aside className="col-span-2 border-r border-zinc-800 bg-zinc-900/40 p-3 flex flex-col justify-between gap-4">
+          <nav className="space-y-1 text-xs">
+            {(['all', 'active', 'queued', 'paused', 'completed', 'failed'] as const).map(
+              (status) => (
+                <button
+                  key={status}
+                  onClick={() => setFilter(status)}
+                  className={`w-full text-left px-2.5 py-1.5 rounded font-mono uppercase cursor-pointer ${
+                    filter === status
+                      ? 'bg-zinc-800 text-cyan-400 font-semibold'
+                      : 'text-zinc-400 hover:bg-zinc-900'
+                  }`}
+                >
+                  {status}
+                </button>
+              )
+            )}
+          </nav>
+
+          <div className="border-t border-zinc-800 pt-3 font-mono text-[11px] text-zinc-500 space-y-1.5">
+            <div className="flex justify-between">
+              <span>WORK-STEAL</span>
+              <span className="text-amber-400">AUTO</span>
+            </div>
+            <div className="flex justify-between">
+              <span>yt-dlp</span>
+              <span
+                className={snapshot.sidecars.ytDlpAvailable ? 'text-emerald-400' : 'text-zinc-600'}
+              >
+                {snapshot.sidecars.ytDlpAvailable ? 'READY' : 'MISSING'}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span>TORRENT</span>
+              <span
+                className={snapshot.sidecars.torrentBackend ? 'text-emerald-400' : 'text-zinc-600'}
+              >
+                {snapshot.sidecars.torrentBackend ?? 'MISSING'}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span>EXT BRIDGE</span>
+              <span className="text-emerald-400">:{snapshot.bridgePort}</span>
+            </div>
+            {snapshot.bridgeToken && (
+              <button
+                onClick={copyBridgeToken}
+                className="w-full mt-1 py-1 rounded border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-cyan-400 cursor-pointer"
+              >
+                {copiedToken ? '✓ Token Copied' : 'Copy Ext Token'}
+              </button>
+            )}
+          </div>
+        </aside>
+
+        {/* Queue */}
+        <main className="col-span-6 border-r border-zinc-800 divide-y divide-zinc-800/80 overflow-y-auto">
+          {filteredDownloads.length === 0 ? (
+            <div className="p-10 text-center font-mono text-xs text-zinc-500">
+              No downloads yet. Click <span className="text-cyan-400">+ Add URL / Batch</span> to
+              add HTTP files, YouTube/HLS streams, or Magnet links.
+            </div>
+          ) : (
+            filteredDownloads.map((d) => {
+              const pct = progressPct(d);
+              const badgeStyle =
+                d.kind === 'torrent'
+                  ? 'border-emerald-400/60 text-emerald-400'
+                  : d.kind === 'stream'
+                    ? 'border-amber-400/60 text-amber-400'
+                    : 'border-cyan-400/50 text-cyan-400';
+
+              return (
+                <div
+                  key={d.id}
+                  onClick={() => setSelectedId(d.id)}
+                  className={`px-4 py-3 cursor-pointer border-l-2 transition ${
+                    selected?.id === d.id
+                      ? 'bg-zinc-900/80 border-l-cyan-400'
+                      : 'border-l-transparent hover:bg-zinc-900/40'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-xs font-medium truncate">{d.filename}</span>
+                      <span
+                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded border shrink-0 uppercase ${badgeStyle}`}
+                      >
+                        {d.kind === 'torrent' ? 'BT' : d.kind}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-xs tabular-nums text-cyan-400">
+                        {d.status === 'active' ? formatSpeed(d.speedBps) : d.status.toUpperCase()}
+                      </span>
+                      {d.status !== 'completed' ? (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleTask(d);
+                          }}
+                          title={d.status === 'active' ? 'Pause' : 'Resume'}
+                          className="px-2 py-0.5 rounded border border-zinc-700 bg-zinc-950 font-mono text-[11px] hover:border-cyan-400 cursor-pointer"
+                        >
+                          {d.status === 'active' ? '❚❚' : '▶'}
+                        </button>
+                      ) : (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            revealFile(d.destination);
+                          }}
+                          title="Reveal in Finder / Explorer"
+                          className="px-2 py-0.5 rounded border border-zinc-700 bg-zinc-950 font-mono text-[11px] hover:border-emerald-400 text-emerald-400 cursor-pointer"
+                        >
+                          OPEN DIR
+                        </button>
+                      )}
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeTask(d.id);
+                        }}
+                        title="Remove from queue"
+                        className="px-1.5 py-0.5 rounded border border-zinc-800 bg-zinc-950 font-mono text-[11px] text-zinc-500 hover:border-rose-400 hover:text-rose-400 cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Segmented Bar */}
+                  <div className="flex gap-[2px] mb-1.5">
+                    {d.segments.map((s) => {
+                      const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
+                      const sp = s.completed
+                        ? 100
+                        : total > 0
+                          ? Math.min(100, (s.downloadedBytes / total) * 100)
+                          : 0;
+                      return (
+                        <div
+                          key={s.index}
+                          className="flex-1 h-2 bg-zinc-900 rounded-[1px] overflow-hidden border border-zinc-800"
+                        >
+                          <div
+                            className={`h-full ${
+                              s.completed
+                                ? 'bg-emerald-400'
+                                : s.stolen
+                                  ? 'bg-amber-400'
+                                  : 'bg-cyan-400'
+                            }`}
+                            style={{ width: `${sp}%` }}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex justify-between font-mono text-[11px] text-zinc-400 tabular-nums">
+                    <span>
+                      {d.host}
+                      {d.peers !== null ? ` · ${d.peers} peers` : ` · ${d.segments.length} segs`}
+                      {d.segments.some((s) => s.stolen)
+                        ? ` (${d.segments.filter((s) => s.stolen).length} stolen)`
+                        : ''}
+                    </span>
+                    <span>
+                      {formatBytes(d.downloadedBytes)} /{' '}
+                      {d.totalBytes ? formatBytes(d.totalBytes) : '?'} ({pct.toFixed(1)}%)
+                    </span>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </main>
+
+        {/* Right Segment Inspector */}
+        <aside className="col-span-4 bg-zinc-900/30 p-4 overflow-y-auto">
+          {!selected ? (
+            <div className="font-mono text-xs text-zinc-500">
+              Select a download to inspect live segment telemetry.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="border-b border-zinc-800 pb-3">
+                <div className="text-[11px] font-mono text-zinc-400 uppercase">
+                  Segment Inspector
+                </div>
+                <div className="text-sm font-semibold break-all mt-1">{selected.filename}</div>
+                <div className="text-xs font-mono text-zinc-400 mt-1">{selected.host}</div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400 uppercase mb-2">
+                  <span>
+                    {selected.kind === 'torrent' ? 'Piece Map' : 'Chunk Heatmap'} (
+                    {selected.segments.length})
+                  </span>
+                  <span className="text-amber-400">■ Work-Stolen</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {selected.segments.map((s) => {
+                    const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
+                    const sp = s.completed
+                      ? 100
+                      : total > 0
+                        ? Math.min(100, (s.downloadedBytes / total) * 100)
+                        : 0;
+                    return (
+                      <div
+                        key={s.index}
+                        className="border border-zinc-800 rounded p-1.5 bg-zinc-950 font-mono text-[11px] tabular-nums"
+                      >
+                        <div className="flex justify-between mb-1">
+                          <span className="text-zinc-500">
+                            #{String(s.index + 1).padStart(2, '0')}
+                          </span>
+                          <span
+                            className={
+                              s.completed
+                                ? 'text-emerald-400'
+                                : s.stolen
+                                  ? 'text-amber-400'
+                                  : 'text-cyan-400'
+                            }
+                          >
+                            {s.completed ? 'OK' : `${(s.speedBps / (1024 * 1024)).toFixed(1)}M`}
+                          </span>
+                        </div>
+                        <div className="h-1.5 bg-zinc-900 rounded overflow-hidden">
+                          <div
+                            className={`h-full ${
+                              s.completed
+                                ? 'bg-emerald-400'
+                                : s.stolen
+                                  ? 'bg-amber-400'
+                                  : 'bg-cyan-400'
+                            }`}
+                            style={{ width: `${sp}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="border border-zinc-800 rounded p-3 bg-zinc-950 font-mono text-xs space-y-1.5">
+                <div className="text-zinc-500">DESTINATION</div>
+                <div className="break-all text-zinc-300">{selected.destination}</div>
+                {selected.matchedRuleId && (
+                  <>
+                    <div className="text-zinc-500 pt-1">ROUTING RULE</div>
+                    <div className="text-cyan-400">
+                      {selected.matchedRuleId}
+                      {selected.pipelineNote ? ` · ${selected.pipelineNote}` : ''}
+                    </div>
+                  </>
+                )}
+                <div className="text-zinc-500 pt-1">SHA-256</div>
+                <div className="break-all text-emerald-400">
+                  {selected.sha256 ?? (selected.kind === 'http' ? 'Pending...' : 'N/A')}
+                </div>
+                {selected.error && (
+                  <div className="text-rose-400 pt-1">ERROR: {selected.error}</div>
+                )}
+
+                <div className="flex gap-2 pt-2">
+                  {selected.status === 'completed' && (
+                    <>
+                      <button
+                        onClick={() => openDownloadedFile(selected.destination)}
+                        className="flex-1 py-1.5 rounded bg-cyan-400 text-zinc-950 font-semibold hover:bg-cyan-300 cursor-pointer"
+                      >
+                        Open File
+                      </button>
+                      <button
+                        onClick={() => revealFile(selected.destination)}
+                        className="flex-1 py-1.5 rounded border border-zinc-700 text-zinc-200 hover:border-cyan-400 cursor-pointer"
+                      >
+                        Reveal Folder
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {(selected.status === 'failed' || selected.status === 'paused') && (
+                  <div className="pt-2 border-t border-zinc-800 space-y-1.5">
+                    <div className="text-[11px] text-amber-400">
+                      EXPIRED LINK? PASTE FRESH URL TO RESUME
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        value={refreshUrlInput}
+                        onChange={(e) => setRefreshUrlInput(e.target.value)}
+                        placeholder="https://fresh-signed-url..."
+                        className="flex-1 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-[11px] focus:outline-none focus:border-amber-400"
+                      />
+                      <button
+                        onClick={() => handleRefreshUrl(selected.id)}
+                        className="px-2.5 py-1 rounded bg-amber-400 text-zinc-950 font-semibold text-[11px] cursor-pointer"
+                      >
+                        Resume
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </aside>
+      </div>
+
+      {/* Add URL / Batch Modal */}
+      {showAdd && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-lg w-full max-w-lg p-4 space-y-3">
+            <div className="flex justify-between items-center border-b border-zinc-800 pb-2">
+              <div className="flex gap-2 text-xs font-mono">
+                <button
+                  onClick={() => setAddMode('single')}
+                  className={`px-2.5 py-1 rounded cursor-pointer ${
+                    addMode === 'single'
+                      ? 'bg-cyan-400 text-zinc-950 font-bold'
+                      : 'text-zinc-400 hover:bg-zinc-800'
+                  }`}
+                >
+                  SINGLE URL / MAGNET
+                </button>
+                <button
+                  onClick={() => setAddMode('batch')}
+                  className={`px-2.5 py-1 rounded cursor-pointer ${
+                    addMode === 'batch'
+                      ? 'bg-cyan-400 text-zinc-950 font-bold'
+                      : 'text-zinc-400 hover:bg-zinc-800'
+                  }`}
+                >
+                  BATCH EXPANDER
+                </button>
+              </div>
+              <button
+                onClick={() => setShowAdd(false)}
+                className="font-mono text-xs text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              >
+                ESC
+              </button>
+            </div>
+
+            {addMode === 'single' ? (
+              <>
+                <div className="flex gap-2">
+                  <input
+                    value={newUrl}
+                    onChange={(e) => {
+                      setNewUrl(e.target.value);
+                      setStreamProbe(null);
+                      setSelectedFormatId(null);
+                    }}
+                    placeholder="https://... , YouTube/HLS URL, or magnet:?xt=..."
+                    className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-3 py-2 font-mono text-xs focus:outline-none focus:border-cyan-400"
+                  />
+                  {looksLikeStream(newUrl) && (
+                    <button
+                      onClick={handleProbeStream}
+                      disabled={probingStream}
+                      className="px-3 py-2 rounded border border-amber-400/70 text-amber-400 font-mono text-xs hover:bg-amber-400/10 cursor-pointer shrink-0"
+                    >
+                      {probingStream ? 'Probing...' : 'Probe Formats'}
+                    </button>
+                  )}
+                </div>
+
+                {streamProbe ? (
+                  <div className="space-y-2 border border-zinc-800 rounded p-3 bg-zinc-950">
+                    <div className="text-xs font-medium text-zinc-200 truncate">
+                      {streamProbe.title}
+                    </div>
+                    <div className="text-[11px] font-mono text-zinc-400">SELECT STREAM FORMAT</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {streamProbe.formats.map((fmt: StreamFormat) => (
+                        <button
+                          key={fmt.formatId}
+                          onClick={() => setSelectedFormatId(fmt.formatId)}
+                          className={`px-2.5 py-1 rounded border font-mono text-[11px] cursor-pointer transition ${
+                            selectedFormatId === fmt.formatId
+                              ? 'border-cyan-400 bg-cyan-400/15 text-cyan-300'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-600'
+                          }`}
+                        >
+                          {fmt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between text-xs font-mono">
+                    <span className="text-zinc-400">SEGMENTS (AUTO WORK-STEAL)</span>
+                    <select
+                      value={newSegments}
+                      onChange={(e) => setNewSegments(Number(e.target.value))}
+                      className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
+                    >
+                      <option value={4}>4</option>
+                      <option value={8}>8</option>
+                      <option value={16}>16</option>
+                      <option value={32}>32</option>
+                    </select>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="space-y-2">
+                <textarea
+                  rows={4}
+                  value={batchText}
+                  onChange={(e) => handleExpandBatch(e.target.value)}
+                  placeholder="Paste URLs or range patterns, e.g.&#10;https://cdn.example.com/img_[001-010].png"
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded p-2.5 font-mono text-xs focus:outline-none focus:border-cyan-400"
+                />
+                <div className="text-xs font-mono text-zinc-400">
+                  Expanded URLs: <span className="text-cyan-400">{batchPreview.length}</span>
+                </div>
+              </div>
+            )}
+
+            {errorMsg && <div className="text-xs font-mono text-rose-400">{errorMsg}</div>}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                onClick={() => setShowAdd(false)}
+                className="px-3 py-1.5 rounded border border-zinc-700 text-xs font-mono cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSubmitAdd}
+                className="px-3.5 py-1.5 rounded bg-cyan-400 text-zinc-950 text-xs font-semibold cursor-pointer"
+              >
+                {addMode === 'batch' ? `Queue ${batchPreview.length} URLs` : 'Start Download'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rules & Queue Settings Modal */}
+      {showSettings && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-lg w-full max-w-2xl p-4 space-y-4 max-h-[85vh] overflow-y-auto">
+            <div className="flex justify-between items-center border-b border-zinc-800 pb-2">
+              <span className="text-sm font-semibold">Auto-Routing Rules & Queue Scheduler</span>
+              <button
+                onClick={() => setShowSettings(false)}
+                className="font-mono text-xs text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              >
+                ESC
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs font-mono border border-zinc-800 rounded p-3 bg-zinc-950">
+              <label className="flex justify-between items-center gap-2">
+                <span className="text-zinc-400">MAX CONCURRENT</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={editQueue.maxConcurrentDownloads}
+                  onChange={(e) =>
+                    setEditQueue({ ...editQueue, maxConcurrentDownloads: Number(e.target.value) })
+                  }
+                  className="w-16 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-right"
+                />
+              </label>
+              <label className="flex justify-between items-center gap-2">
+                <span className="text-zinc-400">MAX PER HOST</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={editQueue.maxPerHost}
+                  onChange={(e) =>
+                    setEditQueue({ ...editQueue, maxPerHost: Number(e.target.value) })
+                  }
+                  className="w-16 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-right"
+                />
+              </label>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-[11px] font-mono text-zinc-400 uppercase">
+                Routing & Post-Download Pipelines
+              </div>
+              {editRules.map((rule, idx) => (
+                <div
+                  key={rule.id}
+                  className="border border-zinc-800 rounded p-2.5 bg-zinc-950 flex items-center justify-between gap-3 text-xs font-mono"
+                >
+                  <div className="min-w-0">
+                    <div className="text-zinc-200 font-semibold">{rule.name}</div>
+                    <div className="text-[11px] text-zinc-500 truncate">
+                      .{rule.extensions.join(', .')} → {rule.destinationDir}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0 text-[11px]">
+                    <label className="flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={rule.autoExtract}
+                        onChange={(e) => {
+                          const next = [...editRules];
+                          next[idx] = { ...rule, autoExtract: e.target.checked };
+                          setEditRules(next);
+                        }}
+                      />
+                      <span>Extract</span>
+                    </label>
+                    <label className="flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={rule.enabled}
+                        onChange={(e) => {
+                          const next = [...editRules];
+                          next[idx] = { ...rule, enabled: e.target.checked };
+                          setEditRules(next);
+                        }}
+                      />
+                      <span>On</span>
+                    </label>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                onClick={() => setShowSettings(false)}
+                className="px-3 py-1.5 rounded border border-zinc-700 text-xs font-mono cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSaveSettings}
+                className="px-3.5 py-1.5 rounded bg-cyan-400 text-zinc-950 text-xs font-semibold cursor-pointer"
+              >
+                Save Changes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

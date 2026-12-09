@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KestremDM — Telemetry Pro Download Manager</title>
+  <meta name="description" content="Cross-platform, Rust-powered Internet Download Manager with dynamic work-stealing, Call Mode throttling, smart routing pipelines, streams, and BitTorrent." />
+  <style>
+    :root { --bg: #09090b; --card: #111114; --border: #27272a; --cyan: #22d3ee; --amber: #f59e0b; --emerald: #34d399; --text: #f4f4f5; --muted: #a1a1aa; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; line-height: 1.6; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; }
+    .container { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+    header { border-bottom: 1px solid var(--border); padding: 18px 0; position: sticky; top: 0; background: rgba(9,9,11,0.85); backdrop-filter: blur(12px); z-index: 10; }
+    .nav { display: flex; justify-content: space-between; align-items: center; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; text-decoration: none; color: var(--text); }
+    .brand img { width: 30px; height: 30px; border-radius: 7px; border: 1px solid #3f3f46; }
+    .nav-links { display: flex; gap: 20px; align-items: center; font-size: 13px; }
+    .nav-links a { color: var(--muted); text-decoration: none; }
+    .nav-links a:hover { color: var(--text); }
+    .btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 18px; border-radius: 8px; font-weight: 600; font-size: 14px; text-decoration: none; transition: 0.15s; cursor: pointer; }
+    .btn-primary { background: var(--cyan); color: #09090b; }
+    .btn-primary:hover { background: #67e8f9; }
+    .btn-ghost { border: 1px solid var(--border); color: var(--text); background: var(--card); }
+    .btn-ghost:hover { border-color: var(--cyan); }
+    .hero { padding: 84px 0 64px; text-align: center; }
+    .pill { display: inline-block; padding: 4px 12px; border-radius: 999px; border: 1px solid rgba(34,211,238,0.35); background: rgba(34,211,238,0.08); color: var(--cyan); font-size: 12px; margin-bottom: 20px; }
+    h1 { font-size: clamp(36px, 5vw, 56px); font-weight: 800; letter-spacing: -0.03em; line-height: 1.1; margin-bottom: 18px; }
+    .grad { background: linear-gradient(90deg, var(--cyan), var(--emerald)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    .subtitle { color: var(--muted); font-size: 18px; max-width: 640px; margin: 0 auto 32px; }
+    .cta-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+    .meta-strip { display: flex; justify-content: center; gap: 28px; margin-top: 32px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; padding: 32px 0 72px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 22px; }
+    .card h3 { font-size: 15px; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }
+    .tag { font-size: 11px; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--border); color: var(--cyan); }
+    .tag-amber { color: var(--amber); border-color: rgba(245,158,11,0.4); }
+    .card p { color: var(--muted); font-size: 13.5px; }
+    .cli-box { background: #050507; border: 1px solid var(--border); border-radius: 10px; padding: 18px 22px; margin: 16px auto 64px; max-width: 720px; font-size: 13px; color: #d4d4d8; overflow-x: auto; }
+    footer { border-top: 1px solid var(--border); padding: 28px 0; text-align: center; color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <img src="./kestrem-icon.png" alt="KestremDM Icon" />
+        <span>KestremDM</span>
+      </a>
+      <div class="nav-links mono">
+        <a href="#features">Features</a>
+        <a href="#cli">CLI</a>
+        <a class="btn btn-primary" href="#download" style="padding: 6px 14px; font-size: 12px;">Download v0.1.0</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="pill mono">RUST CORE · TAURI v2 · ZERO ELECTRON BLOAT</div>
+      <h1>Download at <span class="grad">Telemetry Speed</span>.</h1>
+      <p class="subtitle">
+        A cross-platform Internet Download Manager built in Rust with dynamic work-stealing segments,
+        Call Mode throttling, smart routing pipelines, streams, and BitTorrent—in a ~15 MB native app.
+      </p>
+      <div id="download" class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/kestremdm/kestremdm/releases/latest">Download for macOS (.dmg)</a>
+        <a class="btn btn-ghost" href="https://github.com/kestremdm/kestremdm/releases/latest">Windows (.msi)</a>
+        <a class="btn btn-ghost" href="https://github.com/kestremdm/kestremdm/releases/latest">Linux (.AppImage)</a>
+        <a class="btn btn-ghost" href="https://github.com/kestremdm/kestremdm/releases/latest">Browser Extension</a>
+      </div>
+      <div class="meta-strip mono">
+        <span>~22 MB Idle RAM</span>
+        <span>•</span>
+        <span>Dynamic Work-Stealing</span>
+        <span>•</span>
+        <span>SHA-256 Auto-Verify</span>
+        <span>•</span>
+        <span>MIT Open Source</span>
+      </div>
+    </section>
+
+    <section id="features" class="grid">
+      <div class="card">
+        <h3>Dynamic Work-Stealing <span class="tag tag-amber mono">CORE</span></h3>
+        <p>Fast connections automatically bisect and finish the slowest remaining tail segments—eliminating single-connection bottlenecks with zero byte gaps.</p>
+      </div>
+      <div class="card">
+        <h3>Telemetry Pro UI <span class="tag mono">60 FPS</span></h3>
+        <p>Live 60-second throughput graph, 16-segment chunk heatmap, socket counters, global paste (⌘V), drag-and-drop capture, and native macOS/Windows tray controls.</p>
+      </div>
+      <div class="card">
+        <h3>Call Mode Auto-Throttle <span class="tag tag-amber mono">15 MB/s</span></h3>
+        <p>One-click token-bucket bandwidth cap right from the menubar or header so Zoom/Meet calls and gaming stay lag-free while big files keep moving.</p>
+      </div>
+      <div class="card">
+        <h3>Smart Routing & Pipelines <span class="tag mono">AUTO</span></h3>
+        <p>Route installers, ISOs, videos, and papers into folders automatically—then auto-extract archives, verify SHA-256, and run custom post-download hooks.</p>
+      </div>
+      <div class="card">
+        <h3>Streams & BitTorrent <span class="tag mono">UNIFIED</span></h3>
+        <p>Probe YouTube/HLS/DASH streams with clickable quality pills via <code>yt-dlp</code> + <code>ffmpeg</code>, and queue Magnet links with live piece maps.</p>
+      </div>
+      <div class="card">
+        <h3>Browser Bridge & Expired Links <span class="tag mono">MV3</span></h3>
+        <p>Authenticated localhost bridge forwards cookies & headers from Chrome/Brave/Arc. If a signed CDN link expires mid-download, paste a fresh URL and resume at the exact byte offset.</p>
+      </div>
+    </section>
+
+    <section id="cli">
+      <div class="cli-box mono">
+        <div style="color: #71717a; margin-bottom: 6px;"># Use the exact same Rust engine from your terminal</div>
+        <div><span style="color: #22d3ee;">$</span> kestrem https://ash-speed.hetzner.com/100MB.bin 16</div>
+        <div style="color: #34d399; margin-top: 6px;">[Active] 64.20 MB / 100.00 MB | 88.40 MB/s | 18 segs (2 stolen)</div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="mono">
+    <div class="container">KestremDM · Built with Rust, Tauri v2, React & SQLite</div>
+  </footer>
+</body>
+</html>
