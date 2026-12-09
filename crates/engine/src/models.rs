@@ -1,3 +1,4 @@
+use crate::rss::RssFeed;
 use crate::rules::RoutingRule;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -184,5 +185,6 @@ pub struct TelemetrySnapshot {
     pub sidecars: SidecarStatus,
     pub queue_config: QueueConfig,
     pub rules: Vec<RoutingRule>,
+    pub rss_feeds: Vec<RssFeed>,
     pub downloads: Vec<DownloadTask>,
 }

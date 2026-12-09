@@ -1,11 +1,14 @@
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
+use vortex_engine::grabber::GrabbedLink;
 use vortex_engine::models::{
     AddDownloadRequest, DownloadTask, QueueConfig, SidecarStatus, StreamProbeResult,
     TelemetrySnapshot, UrlProbeResult,
 };
+use vortex_engine::rss::RssFeed;
 use vortex_engine::rules::RoutingRule;
+use vortex_engine::updater::UpdateCheckResult;
 use vortex_engine::DownloadEngine;
 
 struct AppState {
@@ -205,6 +208,29 @@ async fn add_batch_downloads(
     Ok(ok_count)
 }
 
+#[tauri::command]
+async fn grab_page_links(
+    state: State<'_, AppState>,
+    page_url: String,
+) -> Result<Vec<GrabbedLink>, String> {
+    state.engine.grab_page_links(&page_url).await
+}
+
+#[tauri::command]
+async fn check_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    state.engine.check_update().await
+}
+
+#[tauri::command]
+async fn save_rss_feeds(state: State<'_, AppState>, feeds: Vec<RssFeed>) -> Result<(), String> {
+    state.engine.save_rss_feeds(feeds).await
+}
+
+#[tauri::command]
+async fn poll_rss_feeds(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.engine.poll_rss_feeds().await)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = dirs::data_local_dir()
@@ -361,7 +387,11 @@ pub fn run() {
             get_queue_config,
             set_queue_config,
             expand_batch,
-            add_batch_downloads
+            add_batch_downloads,
+            grab_page_links,
+            check_update,
+            save_rss_feeds,
+            poll_rss_feeds
         ])
         .run(tauri::generate_context!())
         .expect("error while running VortexDM");

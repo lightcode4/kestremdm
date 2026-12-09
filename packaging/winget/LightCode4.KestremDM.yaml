@@ -1,0 +1,15 @@
+PackageIdentifier: LightCode4.KestremDM
+PackageVersion: 0.3.0
+PackageLocale: en-US
+Publisher: LightCode4
+PublisherUrl: https://github.com/lightcode4
+PackageName: KestremDM
+PackageUrl: https://lightcode4.github.io/kestremdm/
+License: MIT
+ShortDescription: Cross-platform Telemetry Pro Internet Download Manager built in Rust and Tauri v2.
+Installers:
+  - Architecture: x64
+    InstallerType: msi
+    InstallerUrl: https://github.com/lightcode4/kestremdm/releases/download/v0.3.0/KestremDM_0.3.0_x64_en-US.msi
+ManifestType: singleton
+ManifestVersion: 1.6.0

@@ -31,6 +31,29 @@ export interface RoutingRule {
   postCommand: string | null;
 }
 
+export interface RssFeed {
+  id: string;
+  name: string;
+  url: string;
+  filterContains: string | null;
+  enabled: boolean;
+  lastChecked: string | null;
+}
+
+export interface GrabbedLink {
+  url: string;
+  filename: string;
+  extension: string;
+  category: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+}
+
 export interface QueueConfig {
   maxConcurrentDownloads: number;
   maxPerHost: number;
@@ -99,5 +122,6 @@ export interface TelemetrySnapshot {
   sidecars: SidecarStatus;
   queueConfig: QueueConfig;
   rules: RoutingRule[];
+  rssFeeds: RssFeed[];
   downloads: DownloadTask[];
 }

@@ -1,0 +1,10 @@
+services:
+  kestremdm:
+    build: .
+    container_name: kestremdm-daemon
+    restart: unless-stopped
+    ports:
+      - "9421:9421"
+    volumes:
+      - ./downloads:/root/Downloads
+      - ./data:/root/.local/share/kestremdm

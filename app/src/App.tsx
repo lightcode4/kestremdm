@@ -4,11 +4,14 @@ import { listen } from '@tauri-apps/api/event';
 import type {
   DownloadStatus,
   DownloadTask,
+  GrabbedLink,
   QueueConfig,
   RoutingRule,
+  RssFeed,
   StreamFormat,
   StreamProbeResult,
   TelemetrySnapshot,
+  UpdateCheckResult,
 } from './types';
 
 function formatBytes(bytes: number): string {
@@ -58,6 +61,7 @@ const EMPTY_SNAPSHOT: TelemetrySnapshot = {
     scheduleEndHour: null,
   },
   rules: [],
+  rssFeeds: [],
   downloads: [],
 };
 
@@ -67,27 +71,38 @@ export default function App() {
   const [filter, setFilter] = useState<'all' | DownloadStatus>('all');
   const [query, setQuery] = useState('');
 
-  // Add / Batch modal state
+  // Add / Batch / Grabber modal state
   const [showAdd, setShowAdd] = useState(false);
-  const [addMode, setAddMode] = useState<'single' | 'batch'>('single');
+  const [addMode, setAddMode] = useState<'single' | 'batch' | 'grabber'>('single');
   const [newUrl, setNewUrl] = useState('');
   const [mirrorsText, setMirrorsText] = useState('');
   const [duplicateTask, setDuplicateTask] = useState<DownloadTask | null>(null);
   const [batchText, setBatchText] = useState('');
   const [batchPreview, setBatchPreview] = useState<string[]>([]);
+  const [grabUrl, setGrabUrl] = useState('');
+  const [grabbedLinks, setGrabbedLinks] = useState<GrabbedLink[]>([]);
+  const [selectedGrabUrls, setSelectedGrabUrls] = useState<string[]>([]);
+  const [grabbing, setGrabbing] = useState(false);
   const [newSegments, setNewSegments] = useState(16);
   const [streamProbe, setStreamProbe] = useState<StreamProbeResult | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState<string | null>(null);
   const [probingStream, setProbingStream] = useState(false);
 
-  // Command Palette (Cmd+K)
+  // Command Palette (Cmd+K) & Smart Clipboard Watcher & Updater
   const [showPalette, setShowPalette] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState('');
+  const [watchClipboard, setWatchClipboard] = useState(false);
+  const [clipboardToastUrl, setClipboardToastUrl] = useState<string | null>(null);
+  const lastClipRef = useRef<string>('');
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
 
-  // Rules & Queue modal state
+  // Rules, Queue & RSS modal state
   const [showSettings, setShowSettings] = useState(false);
   const [editRules, setEditRules] = useState<RoutingRule[]>([]);
   const [editQueue, setEditQueue] = useState<QueueConfig>(EMPTY_SNAPSHOT.queueConfig);
+  const [editFeeds, setEditFeeds] = useState<RssFeed[]>([]);
+  const [newFeedUrl, setNewFeedUrl] = useState('');
+  const [newFeedFilter, setNewFeedFilter] = useState('');
 
   const [copiedToken, setCopiedToken] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -132,6 +147,44 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
+
+  // Check for newer GitHub release once on boot
+  useEffect(() => {
+    invoke<UpdateCheckResult>('check_update')
+      .then((res) => {
+        if (res.updateAvailable) setUpdateInfo(res);
+      })
+      .catch(() => {});
+  }, []);
+
+  // Opt-in Smart Clipboard Watcher
+  useEffect(() => {
+    if (!watchClipboard) return;
+    const checkClip = async () => {
+      try {
+        const text = (await navigator.clipboard.readText()).trim();
+        if (!text || text === lastClipRef.current) return;
+        const looksDownloadable =
+          text.startsWith('magnet:?') ||
+          looksLikeStream(text) ||
+          /^https?:\/\/\S+\.(zip|dmg|iso|exe|msi|pkg|tar\.gz|tgz|7z|pdf|mp4|mkv|mp3|deb|appimage)(\?.*)?$/i.test(
+            text
+          );
+        if (looksDownloadable) {
+          lastClipRef.current = text;
+          setClipboardToastUrl(text);
+        }
+      } catch {
+        // Clipboard permission unavailable when unfocused
+      }
+    };
+    const timer = setInterval(checkClip, 2500);
+    window.addEventListener('focus', checkClip);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', checkClip);
+    };
+  }, [watchClipboard]);
 
   // Check duplicate URLs in real time inside Add URL modal
   useEffect(() => {
@@ -239,10 +292,35 @@ export default function App() {
     }
   }
 
+  async function handleGrabPage() {
+    if (!grabUrl.trim()) return;
+    setErrorMsg(null);
+    setGrabbing(true);
+    try {
+      const links = await invoke<GrabbedLink[]>('grab_page_links', { pageUrl: grabUrl.trim() });
+      setGrabbedLinks(links);
+      setSelectedGrabUrls(links.map((l) => l.url));
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setGrabbing(false);
+    }
+  }
+
   async function handleSubmitAdd() {
     setErrorMsg(null);
     try {
-      if (addMode === 'batch') {
+      if (addMode === 'grabber') {
+        if (selectedGrabUrls.length === 0) return;
+        await invoke<number>('add_batch_downloads', {
+          urls: selectedGrabUrls,
+          segments: newSegments,
+        });
+        setGrabUrl('');
+        setGrabbedLinks([]);
+        setSelectedGrabUrls([]);
+        setShowAdd(false);
+      } else if (addMode === 'batch') {
         if (batchPreview.length === 0) return;
         await invoke<number>('add_batch_downloads', {
           urls: batchPreview,
@@ -283,13 +361,37 @@ export default function App() {
   function openSettings() {
     setEditRules(snapshot.rules.map((r) => ({ ...r })));
     setEditQueue({ ...snapshot.queueConfig });
+    setEditFeeds((snapshot.rssFeeds ?? []).map((f) => ({ ...f })));
     setShowSettings(true);
   }
 
   async function handleSaveSettings() {
     await invoke('save_rules', { rules: editRules }).catch(() => {});
     await invoke('set_queue_config', { config: editQueue }).catch(() => {});
+    await invoke('save_rss_feeds', { feeds: editFeeds }).catch(() => {});
     setShowSettings(false);
+  }
+
+  function handleAddRssFeed() {
+    const url = newFeedUrl.trim();
+    if (!url) return;
+    let name = 'RSS Feed';
+    try {
+      name = new URL(url).hostname;
+    } catch {}
+    setEditFeeds([
+      ...editFeeds,
+      {
+        id: `rss_${Date.now()}`,
+        name,
+        url,
+        filterContains: newFeedFilter.trim() || null,
+        enabled: true,
+        lastChecked: null,
+      },
+    ]);
+    setNewFeedUrl('');
+    setNewFeedFilter('');
   }
 
   async function toggleCallMode() {
@@ -381,6 +483,14 @@ export default function App() {
           <span className="font-mono text-xs px-1.5 py-0.5 rounded border border-zinc-800 text-zinc-400">
             TELEMETRY PRO
           </span>
+          {updateInfo?.updateAvailable && (
+            <button
+              onClick={() => openDownloadedFile(updateInfo.releaseUrl)}
+              className="font-mono text-[11px] px-2 py-0.5 rounded border border-emerald-400/70 bg-emerald-400/15 text-emerald-300 cursor-pointer"
+            >
+              Update v{updateInfo.latestVersion} ↗
+            </button>
+          )}
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -523,6 +633,16 @@ export default function App() {
               <span>EXT BRIDGE</span>
               <span className="text-emerald-400">:{snapshot.bridgePort}</span>
             </div>
+            <button
+              onClick={() => setWatchClipboard((v) => !v)}
+              className={`w-full py-1 rounded border cursor-pointer ${
+                watchClipboard
+                  ? 'border-cyan-400/70 bg-cyan-400/10 text-cyan-300'
+                  : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-cyan-400'
+              }`}
+            >
+              CLIPBOARD: {watchClipboard ? 'WATCHING' : 'OFF'}
+            </button>
             {snapshot.bridgeToken && (
               <button
                 onClick={copyBridgeToken}
@@ -840,6 +960,16 @@ export default function App() {
                 >
                   BATCH EXPANDER
                 </button>
+                <button
+                  onClick={() => setAddMode('grabber')}
+                  className={`px-2.5 py-1 rounded cursor-pointer ${
+                    addMode === 'grabber'
+                      ? 'bg-cyan-400 text-zinc-950 font-bold'
+                      : 'text-zinc-400 hover:bg-zinc-800'
+                  }`}
+                >
+                  SITE GRABBER
+                </button>
               </div>
               <button
                 onClick={() => setShowAdd(false)}
@@ -927,7 +1057,7 @@ export default function App() {
                   </div>
                 )}
               </>
-            ) : (
+            ) : addMode === 'batch' ? (
               <div className="space-y-2">
                 <textarea
                   rows={4}
@@ -938,6 +1068,59 @@ export default function App() {
                 />
                 <div className="text-xs font-mono text-zinc-400">
                   Expanded URLs: <span className="text-cyan-400">{batchPreview.length}</span>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex gap-2">
+                  <input
+                    value={grabUrl}
+                    onChange={(e) => setGrabUrl(e.target.value)}
+                    placeholder="https://example.com/downloads-page"
+                    className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-3 py-2 font-mono text-xs focus:outline-none focus:border-cyan-400"
+                  />
+                  <button
+                    onClick={handleGrabPage}
+                    disabled={grabbing}
+                    className="px-3 py-2 rounded border border-cyan-400/70 text-cyan-300 font-mono text-xs hover:bg-cyan-400/10 cursor-pointer shrink-0"
+                  >
+                    {grabbing ? 'Scanning...' : 'Scan Page'}
+                  </button>
+                </div>
+                <div className="max-h-44 overflow-y-auto border border-zinc-800 rounded bg-zinc-950 divide-y divide-zinc-800/70 text-xs font-mono">
+                  {grabbedLinks.length === 0 ? (
+                    <div className="p-3 text-zinc-500">
+                      Paste any webpage URL and click Scan Page to extract downloadable files.
+                    </div>
+                  ) : (
+                    grabbedLinks.map((link) => {
+                      const checked = selectedGrabUrls.includes(link.url);
+                      return (
+                        <label
+                          key={link.url}
+                          className="flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-zinc-900 cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedGrabUrls(
+                                  checked
+                                    ? selectedGrabUrls.filter((u) => u !== link.url)
+                                    : [...selectedGrabUrls, link.url]
+                                )
+                              }
+                            />
+                            <span className="truncate text-zinc-200">{link.filename}</span>
+                          </div>
+                          <span className="text-[10px] text-cyan-400 shrink-0">
+                            {link.category}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
                 </div>
               </div>
             )}
@@ -954,7 +1137,11 @@ export default function App() {
                 onClick={handleSubmitAdd}
                 className="px-3.5 py-1.5 rounded bg-cyan-400 text-zinc-950 text-xs font-semibold cursor-pointer"
               >
-                {addMode === 'batch' ? `Queue ${batchPreview.length} URLs` : 'Start Download'}
+                {addMode === 'batch'
+                  ? `Queue ${batchPreview.length} URLs`
+                  : addMode === 'grabber'
+                    ? `Queue ${selectedGrabUrls.length} Selected`
+                    : 'Start Download'}
               </button>
             </div>
           </div>
@@ -1049,6 +1236,70 @@ export default function App() {
               ))}
             </div>
 
+            <div className="space-y-2 border-t border-zinc-800 pt-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-mono text-zinc-400 uppercase">
+                  RSS Auto-Downloader Feeds
+                </span>
+                <button
+                  onClick={() => invoke('poll_rss_feeds').catch(() => {})}
+                  className="px-2 py-0.5 rounded border border-zinc-700 text-[11px] font-mono text-cyan-400 hover:border-cyan-400 cursor-pointer"
+                >
+                  Check Feeds Now
+                </button>
+              </div>
+              <div className="flex gap-2 text-xs font-mono">
+                <input
+                  value={newFeedUrl}
+                  onChange={(e) => setNewFeedUrl(e.target.value)}
+                  placeholder="https://example.com/feed.xml"
+                  className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5"
+                />
+                <input
+                  value={newFeedFilter}
+                  onChange={(e) => setNewFeedFilter(e.target.value)}
+                  placeholder="Keyword filter (opt)"
+                  className="w-36 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5"
+                />
+                <button
+                  onClick={handleAddRssFeed}
+                  className="px-3 py-1.5 rounded bg-zinc-800 text-cyan-300 hover:bg-zinc-700 cursor-pointer"
+                >
+                  + Add
+                </button>
+              </div>
+              {editFeeds.map((feed, idx) => (
+                <div
+                  key={feed.id}
+                  className="border border-zinc-800 rounded p-2 bg-zinc-950 flex items-center justify-between gap-2 text-xs font-mono"
+                >
+                  <div className="min-w-0">
+                    <div className="text-zinc-200 truncate">{feed.url}</div>
+                    {feed.filterContains && (
+                      <div className="text-[11px] text-amber-400">Filter: {feed.filterContains}</div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={feed.enabled}
+                      onChange={(e) => {
+                        const next = [...editFeeds];
+                        next[idx] = { ...feed, enabled: e.target.checked };
+                        setEditFeeds(next);
+                      }}
+                    />
+                    <button
+                      onClick={() => setEditFeeds(editFeeds.filter((f) => f.id !== feed.id))}
+                      className="text-zinc-500 hover:text-rose-400 cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
             <div className="flex justify-end gap-2 pt-1">
               <button
                 onClick={() => setShowSettings(false)}
@@ -1063,6 +1314,33 @@ export default function App() {
                 Save Changes
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Smart Clipboard Watcher Toast */}
+      {clipboardToastUrl && (
+        <div className="fixed bottom-4 right-4 bg-zinc-900 border border-cyan-400/70 rounded-lg p-3 shadow-2xl max-w-sm z-50 font-mono text-xs space-y-2">
+          <div className="text-cyan-400 font-semibold">Clipboard URL Detected</div>
+          <div className="text-zinc-300 truncate">{clipboardToastUrl}</div>
+          <div className="flex justify-end gap-2">
+            <button
+              onClick={() => setClipboardToastUrl(null)}
+              className="px-2.5 py-1 rounded border border-zinc-700 text-zinc-400 cursor-pointer"
+            >
+              Dismiss
+            </button>
+            <button
+              onClick={() => {
+                setNewUrl(clipboardToastUrl);
+                setAddMode('single');
+                setShowAdd(true);
+                setClipboardToastUrl(null);
+              }}
+              className="px-2.5 py-1 rounded bg-cyan-400 text-zinc-950 font-semibold cursor-pointer"
+            >
+              Download
+            </button>
           </div>
         </div>
       )}

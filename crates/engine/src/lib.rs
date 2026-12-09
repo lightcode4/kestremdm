@@ -1,22 +1,28 @@
 pub mod autocall;
 pub mod batch;
 pub mod bridge;
+pub mod grabber;
 pub mod hash;
 pub mod models;
+pub mod rss;
 pub mod rules;
 pub mod segment;
 pub mod store;
 pub mod stream;
 pub mod throttle;
 pub mod torrent;
+pub mod updater;
 
 use chrono::{Local, Timelike, Utc};
+use grabber::{grab_links_from_page, GrabbedLink};
 use models::{
     AddDownloadRequest, DownloadKind, DownloadStatus, DownloadTask, QueueConfig, SegmentState,
     SidecarStatus, StreamProbeResult, TelemetrySnapshot, UrlProbeResult,
 };
 use reqwest::Client;
+use rss::{fetch_feed_entries, RssFeed};
 use rules::{default_rules, match_rule, run_post_pipeline, RoutingRule};
+use updater::{check_for_update, UpdateCheckResult};
 use segment::{build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -42,6 +48,8 @@ pub struct DownloadEngine {
     tokens: Arc<RwLock<HashMap<String, CancellationToken>>>,
     rules: Arc<RwLock<Vec<RoutingRule>>>,
     rules_path: Option<PathBuf>,
+    rss_feeds: Arc<RwLock<Vec<RssFeed>>>,
+    rss_path: Option<PathBuf>,
     queue_config: Arc<RwLock<QueueConfig>>,
     limiter: BandwidthLimiter,
     call_mode: Arc<AtomicBool>,
@@ -74,6 +82,13 @@ impl DownloadEngine {
             .and_then(|s| serde_json::from_str::<Vec<RoutingRule>>(&s).ok())
             .unwrap_or_else(|| default_rules(&default_dir));
 
+        let rss_path = db_path.as_ref().map(|p| p.with_file_name("rss.json"));
+        let loaded_rss = rss_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<Vec<RssFeed>>(&s).ok())
+            .unwrap_or_default();
+
         let existing = store.load_all().unwrap_or_default();
         let mut map = HashMap::new();
         for mut task in existing {
@@ -99,6 +114,8 @@ impl DownloadEngine {
             tokens: Arc::new(RwLock::new(HashMap::new())),
             rules: Arc::new(RwLock::new(loaded_rules)),
             rules_path,
+            rss_feeds: Arc::new(RwLock::new(loaded_rss)),
+            rss_path,
             queue_config: Arc::new(RwLock::new(QueueConfig::default())),
             limiter: BandwidthLimiter::new(None),
             call_mode: Arc::new(AtomicBool::new(false)),
@@ -121,6 +138,88 @@ impl DownloadEngine {
     pub fn start_background_loops(&self) {
         self.spawn_telemetry_and_scheduler_loop();
         self.spawn_auto_call_monitor();
+        self.spawn_rss_poller();
+    }
+
+    pub async fn grab_page_links(&self, page_url: &str) -> Result<Vec<GrabbedLink>, String> {
+        grab_links_from_page(&self.client, page_url).await
+    }
+
+    pub async fn check_update(&self) -> Result<UpdateCheckResult, String> {
+        check_for_update(&self.client).await
+    }
+
+    pub async fn get_rss_feeds(&self) -> Vec<RssFeed> {
+        self.rss_feeds.read().await.clone()
+    }
+
+    pub async fn save_rss_feeds(&self, feeds: Vec<RssFeed>) -> Result<(), String> {
+        if let Some(p) = &self.rss_path {
+            if let Ok(json) = serde_json::to_string_pretty(&feeds) {
+                let _ = std::fs::write(p, json);
+            }
+        }
+        *self.rss_feeds.write().await = feeds;
+        Ok(())
+    }
+
+    pub async fn poll_rss_feeds(&self) -> usize {
+        let feeds = self.rss_feeds.read().await.clone();
+        let mut queued_count = 0;
+        let mut updated_feeds = feeds.clone();
+
+        for (idx, feed) in feeds.iter().enumerate() {
+            if !feed.enabled {
+                continue;
+            }
+            if let Ok(entries) = fetch_feed_entries(&self.client, &feed.url).await {
+                for entry in entries.into_iter().take(10) {
+                    if let Some(flt) = feed.filter_contains.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let low = flt.to_lowercase();
+                        if !entry.title.to_lowercase().contains(&low)
+                            && !entry.download_url.to_lowercase().contains(&low)
+                        {
+                            continue;
+                        }
+                    }
+                    if self.check_duplicate(&entry.download_url).await.is_some() {
+                        continue;
+                    }
+                    if self
+                        .add_download(AddDownloadRequest {
+                            url: entry.download_url,
+                            mirrors: Vec::new(),
+                            destination_dir: None,
+                            filename: None,
+                            segments: Some(8),
+                            expected_sha256: None,
+                            headers: HashMap::new(),
+                            format_id: None,
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        queued_count += 1;
+                    }
+                }
+                updated_feeds[idx].last_checked = Some(Utc::now());
+            }
+        }
+
+        let _ = self.save_rss_feeds(updated_feeds).await;
+        queued_count
+    }
+
+    fn spawn_rss_poller(&self) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(900));
+            ticker.tick().await; // skip immediate boot tick
+            loop {
+                ticker.tick().await;
+                let _ = engine.poll_rss_feeds().await;
+            }
+        });
     }
 
     pub fn set_auto_call_mode(&self, enabled: bool) {
@@ -247,6 +346,7 @@ impl DownloadEngine {
             sidecars: self.sidecars.clone(),
             queue_config: self.queue_config.read().await.clone(),
             rules: self.rules.read().await.clone(),
+            rss_feeds: self.rss_feeds.read().await.clone(),
             downloads,
         }
     }
@@ -1061,6 +1161,24 @@ mod tests {
             crate::segment::parse_sha256_token(sample).as_deref(),
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
+    }
+
+    #[test]
+    fn test_link_grabber_rss_and_semver() {
+        let base = url::Url::parse("https://releases.example.com/v1/").unwrap();
+        let html = r#"<a href="app.dmg">Mac</a><a href="/files/archive.zip">Zip</a><a href="page.html">Ignore</a>"#;
+        let links = crate::grabber::extract_links_from_html(&base, html);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].filename, "app.dmg");
+        assert_eq!(links[1].url, "https://releases.example.com/files/archive.zip");
+
+        let xml = r#"<rss><channel><item><title>Episode 1</title><enclosure url="https://cdn.example.com/ep1.mp3" /></item></channel></rss>"#;
+        let entries = crate::rss::parse_rss_xml(xml);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].download_url, "https://cdn.example.com/ep1.mp3");
+
+        assert!(crate::updater::is_newer_semver("0.2.0", "0.3.0"));
+        assert!(!crate::updater::is_newer_semver("0.3.0", "0.3.0"));
     }
 
     #[tokio::test]
