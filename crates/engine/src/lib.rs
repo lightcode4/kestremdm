@@ -1170,7 +1170,7 @@ mod tests {
         assert!(is_stream_url("https://cdn.example.com/live/master.m3u8"));
         assert!(!is_stream_url("https://releases.ubuntu.com/26.04/ubuntu.iso"));
 
-        let p = parse_progress_line("VORTEX|5242880|10485760|NA|1048576.5")
+        let p = parse_progress_line("KESTREM|5242880|10485760|NA|1048576.5")
             .expect("should parse progress");
         assert_eq!(p.downloaded_bytes, 5242880);
         assert_eq!(p.total_bytes, Some(10485760));

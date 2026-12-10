@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>KestremDM — Telemetry Pro Download Manager</title>
+  <title>KestremDM — Fast, Resumable, Verified Download Manager</title>
   <meta name="description" content="Cross-platform, Rust-powered Internet Download Manager with dynamic work-stealing, Call Mode throttling, smart routing pipelines, streams, and BitTorrent." />
   <style>
     :root { --bg: #09090b; --card: #111114; --border: #27272a; --cyan: #22d3ee; --amber: #f59e0b; --emerald: #34d399; --text: #f4f4f5; --muted: #a1a1aa; }
@@ -58,10 +58,10 @@
   <main class="container">
     <section class="hero">
       <div class="pill mono">RUST CORE · TAURI v2 · ZERO ELECTRON BLOAT</div>
-      <h1>Download at <span class="grad">Telemetry Speed</span>.</h1>
+      <h1>Every byte, <span class="grad">accounted for</span>.</h1>
       <p class="subtitle">
-        A cross-platform Internet Download Manager built in Rust with dynamic work-stealing segments,
-        Call Mode throttling, smart routing pipelines, streams, and BitTorrent—in a ~15 MB native app.
+        A cross-platform download manager built in Rust: dynamic work-stealing segments, verified
+        resumable transfers, pre-flight server probes, and BitTorrent — in a ~15 MB native app.
       </p>
       <div id="download" class="cta-row">
         <a class="btn btn-primary" href="https://github.com/lightcode4/kestremdm/releases/latest">Download for macOS (.dmg)</a>
@@ -86,8 +86,8 @@
         <p>Fast connections automatically bisect and finish the slowest remaining tail segments—eliminating single-connection bottlenecks with zero byte gaps.</p>
       </div>
       <div class="card">
-        <h3>Telemetry Pro UI <span class="tag mono">60 FPS</span></h3>
-        <p>Live 60-second throughput graph, 16-segment chunk heatmap, socket counters, global paste (⌘V), drag-and-drop capture, and native macOS/Windows tray controls.</p>
+        <h3>Live Transfer Inspector <span class="tag mono">60 FPS</span></h3>
+        <p>60-second throughput graph, per-segment chunk heatmap with work-steal attribution, socket and slot counters, pre-flight probe of size/resumability, global paste (⌘V), and native tray controls.</p>
       </div>
       <div class="card">
         <h3>Call Mode Auto-Throttle <span class="tag tag-amber mono">15 MB/s</span></h3>

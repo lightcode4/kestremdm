@@ -721,6 +721,15 @@ export default function App() {
           >
             RULES & QUEUE
           </button>
+          {snapshot.speedLimitBps !== null && (
+            <button
+              onClick={openSettings}
+              title={`Bandwidth capped at ${formatSpeed(snapshot.speedLimitBps)} — click to change`}
+              className="px-2.5 py-1 rounded border border-amber-400/60 text-amber-400 bg-amber-400/10 font-mono cursor-pointer hover:bg-amber-400/20"
+            >
+              CAP {formatSpeed(snapshot.speedLimitBps)}
+            </button>
+          )}
           <button
             onClick={cycleCallMode}
             title="Throttle downloads during calls — click to cycle OFF → AUTO (detect Zoom/Meet/Discord) → FORCE (always throttled)"
@@ -765,15 +774,6 @@ export default function App() {
           <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950">
             <div className="flex justify-between text-[11px] font-mono text-zinc-400">
               <span>DOWNSTREAM</span>
-              <button
-                onClick={openSettings}
-                title="Bandwidth cap — click to change"
-                className={`cursor-pointer hover:text-cyan-300 ${
-                  snapshot.speedLimitBps ? 'text-amber-400' : 'text-zinc-600'
-                }`}
-              >
-                {snapshot.speedLimitBps ? `cap ${formatSpeed(snapshot.speedLimitBps)}` : 'no cap'}
-              </button>
             </div>
             <div className="text-base font-mono font-semibold tabular-nums text-cyan-400 mt-0.5">
               {formatSpeed(snapshot.totalSpeedBps)}
@@ -870,7 +870,12 @@ export default function App() {
               </span>
             </div>
             {snapshot.bridgeError && (
-              <div className="text-rose-400/90 leading-snug select-text">{snapshot.bridgeError}</div>
+              <div
+                className="text-rose-400/90 leading-snug select-text break-words line-clamp-2"
+                title={snapshot.bridgeError}
+              >
+                {snapshot.bridgeError}
+              </div>
             )}
             <button
               onClick={() => setWatchClipboard((v) => !v)}
@@ -1661,13 +1666,13 @@ export default function App() {
                       <label className="space-y-0.5 col-span-2">
                         <span className="text-zinc-500">
                           Run after download (optional · shell command; the file path is in{' '}
-                          <span className="text-zinc-400">$VORTEX_FILE</span>, its hash in{' '}
-                          <span className="text-zinc-400">$VORTEX_SHA256</span>)
+                          <span className="text-zinc-400">$KESTREM_FILE</span>, its hash in{' '}
+                          <span className="text-zinc-400">$KESTREM_SHA256</span>)
                         </span>
                         <input
                           value={rule.postCommand ?? ''}
                           onChange={(e) => update({ postCommand: e.target.value || null })}
-                          placeholder='e.g. clamscan "$VORTEX_FILE"'
+                          placeholder='e.g. clamscan "$KESTREM_FILE"'
                           spellCheck={false}
                           className="w-full bg-zinc-900 border rounded px-2 py-1 focus:outline-none focus:border-cyan-400 border-zinc-700"
                         />

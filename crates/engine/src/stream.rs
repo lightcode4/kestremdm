@@ -192,7 +192,7 @@ where
         "--newline",
         "--no-playlist",
         "--progress-template",
-        "download:VORTEX|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+        "download:KESTREM|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
         "-o",
         &out_template.to_string_lossy(),
     ]);
@@ -310,7 +310,7 @@ pub fn header_args(headers: &HashMap<String, String>) -> Vec<String> {
 }
 
 pub fn parse_progress_line(line: &str) -> Option<StreamProgress> {
-    let rest = line.trim().strip_prefix("VORTEX|")?;
+    let rest = line.trim().strip_prefix("KESTREM|")?;
     let parts: Vec<&str> = rest.split('|').collect();
     if parts.len() < 4 {
         return None;

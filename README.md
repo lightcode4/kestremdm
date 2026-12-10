@@ -5,7 +5,7 @@
 <h1 align="center">KestremDM</h1>
 
 <p align="center">
-  <strong>Cross-platform, Rust-powered Telemetry Pro Internet Download Manager (~8.5 MB installer, ~22 MB idle RAM)</strong>
+  <strong>Cross-platform, Rust-powered download manager — segmented, resumable, and verified (~8.5 MB installer, ~22 MB idle RAM)</strong>
 </p>
 
 <p align="center">
@@ -23,9 +23,10 @@ Most download managers are either stuck in 2005 UIs, Windows-only, ad-ridden, or
 
 ### Key Features
 - **Dynamic Work-Stealing Segments:** Fast connections automatically bisect and finish the slowest remaining chunks—zero tail bottlenecks, zero byte gaps.
+- **Verified, Not Assumed:** Every finished HTTP file is SHA-256 hashed. Paste your own hash in the Add dialog and a mismatch is reported instead of hidden—and rows show `resumable` vs `no-resume` before the download starts.
 - **Multi-Mirror Acceleration & Auto SHA-256:** Pull segments across multiple mirrors in parallel and automatically discover/verify `<url>.sha256` sidecars.
-- **Telemetry Pro UI + `⌘K` Command Palette:** Live 60s throughput graph, 16-segment chunk heatmap (amber for work-stolen segments), global `⌘V` paste, drag-and-drop capture, duplicate warnings, and `ON DISK` / `MOVED` Time Machine tracking.
-- **Call Mode & True Auto Call Mode:** One-click 15 MB/s cap from the header or menubar tray—or arm **AUTO CALL** to throttle automatically whenever Zoom, FaceTime, Discord, Teams, or Webex is active.
+- **Live Transfer Inspector + `⌘K` Command Palette:** 60-second throughput graph, per-segment chunk heatmap with live work-steal attribution (amber), pre-flight probe that reports real size / content-type / resumability *before* you commit, global `⌘V` paste, drag-and-drop capture, duplicate detection, and `ON DISK` / `MOVED` tracking.
+- **Call Mode — `OFF → AUTO → FORCE`:** One control, three states. **FORCE** caps to 15 MB/s immediately; **AUTO** arms detection so Zoom, FaceTime, Discord, Teams, or Webex throttles you only while a call is actually live. Your own bandwidth cap survives Call Mode.
 - **Smart Auto-Routing & Pipelines:** Route files by extension/domain (`Installers`, `Archives`, `Videos`, `Documents`, `ISOs`), auto-extract archives, and run custom post-download shell hooks.
 - **Unified Protocols:** HTTP/1.1 & HTTP/2, **YouTube/HLS/DASH streams** (`yt-dlp` + `ffmpeg` with format picker pills), **BitTorrent / Magnet links**, **Batch Pattern Expander** (`img_[001-100].png`), **Webpage Site Grabber**, and **RSS Auto-Downloader**.
 - **One-Click Video Grabber:** Hover any video for a `⬇ KestremDM` button. The extension spots MP4/WebM files and HLS/DASH streams on the page (badge count + popup list) and picks the best source automatically — YouTube, Vimeo, X, TikTok and other supported sites go through `yt-dlp` for full quality with merged audio, with your cookies and referer forwarded.
@@ -77,13 +78,13 @@ Headless / CLI-only setups can register the pairing host with `kestrem --registe
 
 ```bash
 # Run Rust engine tests
-cargo test -p vortex-engine
+cargo test -p kestrem-engine
 
 # Run standalone CLI
-cargo run -p vortex-cli -- https://ash-speed.hetzner.com/100MB.bin 16
+cargo run -p kestrem-cli -- https://ash-speed.hetzner.com/100MB.bin 16
 
 # Run headless NAS daemon
-cargo run -p vortex-cli -- --daemon --port 9421
+cargo run -p kestrem-cli -- --daemon --port 9421
 
 # Run Tauri desktop app in dev mode
 cd app && npm install && npm run tauri dev

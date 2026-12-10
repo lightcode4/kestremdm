@@ -1,15 +1,15 @@
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
-use vortex_engine::grabber::GrabbedLink;
-use vortex_engine::models::{
+use kestrem_engine::grabber::GrabbedLink;
+use kestrem_engine::models::{
     AddDownloadRequest, DownloadTask, QueueConfig, SidecarStatus, StreamProbeResult,
     TelemetrySnapshot, UrlProbeResult,
 };
-use vortex_engine::rss::RssFeed;
-use vortex_engine::rules::RoutingRule;
-use vortex_engine::updater::UpdateCheckResult;
-use vortex_engine::DownloadEngine;
+use kestrem_engine::rss::RssFeed;
+use kestrem_engine::rules::RoutingRule;
+use kestrem_engine::updater::UpdateCheckResult;
+use kestrem_engine::DownloadEngine;
 
 struct AppState {
     engine: DownloadEngine,
@@ -264,7 +264,7 @@ pub fn run() {
             // extension pairs automatically (no token paste). Idempotent; runs off the UI thread.
             std::thread::spawn(|| {
                 if let Ok(exe) = std::env::current_exe() {
-                    for r in vortex_engine::native_host::register_native_host(&exe) {
+                    for r in kestrem_engine::native_host::register_native_host(&exe) {
                         if !r.ok {
                             eprintln!(
                                 "[KestremDM] native host registration failed for {}: {}",
@@ -354,7 +354,7 @@ pub fn run() {
                     let _ = handle.emit("telemetry:update", &snapshot);
 
                     for d in &snapshot.downloads {
-                        if d.status == vortex_engine::models::DownloadStatus::Completed {
+                        if d.status == kestrem_engine::models::DownloadStatus::Completed {
                             if initialized && !completed_ids.contains(&d.id) {
                                 send_completion_notification(&d.filename);
                             }
