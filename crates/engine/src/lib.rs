@@ -31,7 +31,7 @@ use segment::{
     sanitize_filename,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use store::DownloadStore;
@@ -71,6 +71,75 @@ pub struct DownloadEngine {
     sidecars: SidecarStatus,
     schedule_notify: Arc<Notify>,
     telemetry_tx: broadcast::Sender<TelemetrySnapshot>,
+}
+
+/// Where the desktop app and the daemon keep their database. A one-shot CLI
+/// download has to use the same file, otherwise an interrupted transfer has
+/// nowhere to record its progress and cannot be resumed.
+pub fn default_db_path() -> Option<PathBuf> {
+    // Overridable so tests and throwaway runs never touch the user's real history.
+    if let Some(custom) = std::env::var_os("KESTREMDM_DB") {
+        return Some(PathBuf::from(custom));
+    }
+    dirs::data_local_dir().map(|d| d.join("kestremdm").join("kestremdm.sqlite"))
+}
+
+/// Reuse an interrupted task for the same destination instead of starting over.
+fn pick_resume_candidate<'a, I>(tasks: I, destination: &Path, total_bytes: Option<u64>) -> Option<DownloadTask>
+where
+    I: Iterator<Item = &'a DownloadTask>,
+{
+    tasks
+        .filter(|t| {
+            t.kind == DownloadKind::Http
+                && t.destination == destination
+                && t.total_bytes == total_bytes
+                && t.total_bytes.is_some()
+                && t.status != DownloadStatus::Completed
+                && t.segments.iter().any(|s| s.downloaded_bytes > 0)
+        })
+        .max_by_key(|t| t.downloaded_bytes)
+        .cloned()
+}
+
+/// Keep the recorded byte offsets, but re-open the task so a fresh run can carry on
+/// from them. Per-segment rate history is dropped: it described the previous
+/// connection, not this one.
+fn resume_from(mut prev: DownloadTask, fresh: &DownloadTask) -> Option<DownloadTask> {
+    let meta = std::fs::metadata(&prev.destination).ok()?;
+    let total = prev.total_bytes?;
+    // Without the full-length file on disk the recorded offsets point at nothing.
+    if meta.len() != total {
+        return None;
+    }
+    prev.url = fresh.url.clone();
+    prev.mirrors = fresh.mirrors.clone();
+    prev.headers = fresh.headers.clone();
+    prev.host = fresh.host.clone();
+    prev.expected_sha256 = fresh.expected_sha256.clone().or(prev.expected_sha256.take());
+    prev.status = DownloadStatus::Queued;
+    prev.error = None;
+    prev.speed_bps = 0;
+    for seg in &mut prev.segments {
+        seg.speed_bps = 0;
+        seg.retries = 0;
+        seg.slow_ms = 0;
+        seg.net_ms = 0;
+        seg.disk_ms = 0;
+        seg.throttle_ms = 0;
+        seg.last_error = None;
+        // A segment cut short by a steal may have recorded more than it now owns.
+        let owned = seg.total_bytes();
+        if seg.downloaded_bytes > owned {
+            seg.downloaded_bytes = owned;
+        }
+        if seg.downloaded_bytes == owned {
+            seg.completed = true;
+        }
+    }
+    prev.downloaded_bytes = prev.segments.iter().map(|s| s.downloaded_bytes).sum();
+    prev.updated_at = Utc::now();
+    Some(prev)
 }
 
 impl DownloadEngine {
@@ -585,7 +654,7 @@ impl DownloadEngine {
                 None => sidecar.await.ok().flatten(),
             };
 
-            DownloadTask {
+            let fresh = DownloadTask {
                 id: Uuid::new_v4().to_string(),
                 url: req.url,
                 mirrors: req.mirrors,
@@ -611,6 +680,19 @@ impl DownloadEngine {
                 error: None,
                 created_at: now,
                 updated_at: now,
+            };
+
+            // Same file, same size, a partial file on disk: this is an interrupted
+            // download, not a new one. Picking it up again is the difference between
+            // resuming at 70% and paying for the whole file twice.
+            let previous = {
+                let guard = self.tasks.read().await;
+                pick_resume_candidate(guard.values(), &fresh.destination, fresh.total_bytes)
+            };
+
+            match previous.and_then(|prev| resume_from(prev, &fresh)) {
+                Some(task) => task,
+                None => fresh,
             }
         };
 
@@ -1044,6 +1126,18 @@ impl DownloadEngine {
             if let (Some(exp), Some(got)) = (&t.expected_sha256, &computed) {
                 if !exp.eq_ignore_ascii_case(got) {
                     t.status = DownloadStatus::Failed;
+                    // The bytes on disk are not the file we asked for. Keeping the
+                    // offsets would make every retry fail the same check, so drop
+                    // them: the next attempt starts from a clean slate.
+                    for seg in &mut t.segments {
+                        seg.downloaded_bytes = 0;
+                        seg.completed = false;
+                        seg.speed_bps = 0;
+                        seg.retries = 0;
+                        seg.slow_ms = 0;
+                    }
+                    t.downloaded_bytes = 0;
+                    t.sha256 = None;
                     t.error = Some(format!("SHA-256 mismatch: expected {exp}, got {got}"));
                 } else {
                     t.status = DownloadStatus::Completed;

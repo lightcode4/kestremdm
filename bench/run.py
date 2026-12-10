@@ -29,6 +29,7 @@ import platform
 import shutil
 import signal
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -150,6 +151,75 @@ def find_output(workdir: Path, url: str) -> Path:
     return max(files, key=lambda p: p.stat().st_size)
 
 
+def kestrem_env(workdir: Path) -> dict:
+    """Give each run its own database.
+
+    A benchmark run must never write into the user's real download history, and a
+    run must not silently resume the previous one: that would make a repeat look
+    fast for the wrong reason.
+    """
+    env = dict(os.environ)
+    env["KESTREMDM_DB"] = str(workdir.parent / f"{workdir.name}.sqlite")
+    return env
+
+
+def quiesce(stats, settle=1.5, limit=10.0) -> int:
+    """Wait until the origin stops counting bytes.
+
+    After a SIGKILL the origin is still pushing chunks into sockets nobody reads.
+    Those bytes are not re-fetched by the restart, and counting them makes resume
+    look far worse than it is.
+    """
+    last = stats()["bytes_served"]
+    deadline = time.time() + limit
+    while time.time() < deadline:
+        time.sleep(0.2)
+        current = stats()["bytes_served"]
+        if current == last:
+            break
+        last = current
+    return last
+
+
+
+def recorded_spans(db_path: Path):
+    """Per-segment byte ranges the client had already written when it was killed."""
+    if not db_path.exists():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        row = con.execute(
+            "select payload from downloads order by updated_at desc limit 1"
+        ).fetchone()
+        con.close()
+    except sqlite3.Error:
+        return []
+    if not row:
+        return []
+    task = json.loads(row[0])
+    return [
+        (seg["startByte"], seg["startByte"] + seg["downloadedBytes"] - 1)
+        for seg in task["segments"]
+        if seg.get("downloadedBytes")
+    ]
+
+
+def re_downloaded(ranges, spans) -> int:
+    """Bytes requested that the client already had on disk.
+
+    Counting what the origin served after the restart does not answer the question:
+    a killed client leaves sockets the server is still writing into, and a retry
+    restarts a whole range. Overlapping the requested ranges with what was already
+    on disk measures the duplication itself, whatever the server did in between.
+    """
+    total = 0
+    for a, b in ranges:
+        for s, e in spans:
+            lo, hi = max(a, s), min(b, e)
+            if lo <= hi:
+                total += hi - lo + 1
+    return total
+
 def run_kestrem(url, workdir: Path, timeout: float) -> Result:
     workdir.mkdir(parents=True, exist_ok=True)
     cpu0 = child_cpu()
@@ -157,10 +227,14 @@ def run_kestrem(url, workdir: Path, timeout: float) -> Result:
     proc = subprocess.run(
         [str(KESTREM), url, "16", str(workdir), "--json"],
         capture_output=True, text=True, timeout=timeout,
+        env=kestrem_env(workdir),
     )
     seconds = time.perf_counter() - started
     cpu = child_cpu() - cpu0
 
+    if os.environ.get("BENCH_DEBUG"):
+        print("--- kestrem stdout ---\n" + proc.stdout[-1500:])
+        print("--- kestrem stderr ---\n" + proc.stderr[-800:])
     events = [json.loads(l) for l in proc.stdout.splitlines() if l.strip().startswith("{")]
     done = next((e for e in events if e.get("event") == "completed"), None)
     failed = next((e for e in events if e.get("event") == "failed"), None)
@@ -337,10 +411,17 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
         if workdir.exists():
             shutil.rmtree(workdir)
         workdir.mkdir(parents=True)
+        # A stale row from an earlier scenario would be a perfectly valid resume
+        # candidate and would quietly poison the measurement.
+        for suffix in ("", "-wal", "-shm"):
+            leftover = Path(str(workdir) + ".sqlite" + suffix)
+            if leftover.exists():
+                leftover.unlink()
 
         proc = subprocess.Popen(
             [str(KESTREM), url, "16", str(workdir), "--json"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=kestrem_env(workdir),
         )
         # Trigger on bytes the origin actually served, not on file size: the
         # engine preallocates the destination, so size jumps to 100% immediately.
@@ -355,20 +436,25 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
             time.sleep(0.1)
         proc.wait(timeout=10)
 
-        before = origin.stats()["bytes_served"]
+        before = quiesce(origin.stats)
+        spans = recorded_spans(Path(kestrem_env(workdir)["KESTREMDM_DB"]))
+        recorded = sum(e - s + 1 for s, e in spans)
+        origin.reset()
         start = time.perf_counter()
         res = run_kestrem(url, workdir, timeout)
         seconds = time.perf_counter() - start
-        after = origin.stats()["bytes_served"]
+        stats = origin.stats()
+        refetched = re_downloaded(stats["recent_ranges"], spans)
 
         path = find_output(workdir, url) if res.ok else None
         verified = bool(path and sha256_of(path) == expected)
-        refetched = after - before
-        remaining = origin.info["size_bytes"] - before
+        remaining = origin.info["size_bytes"] - recorded
         rows.append({
             "tool": "kestrem",
-            "killed_at_bytes": before,
-            "killed_at_pct": round(100 * before / origin.info["size_bytes"], 1),
+            "killed_at_bytes": recorded,
+            "killed_at_pct": round(100 * recorded / origin.info["size_bytes"], 1),
+            "recorded_bytes": recorded,
+            "requested_bytes": stats["bytes_served"],
             "refetched_bytes": refetched,
             "remaining_bytes": remaining,
             "wasted_pct": round(100 * max(0, refetched - remaining) / origin.info["size_bytes"], 1),
@@ -400,6 +486,8 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
         after = origin.stats()["bytes_served"]
         rows.append({
             "tool": "curl",
+            "recorded_bytes": partial,
+            "requested_bytes": after - before,
             "killed_at_bytes": before,
             "killed_at_pct": round(100 * partial / origin.info["size_bytes"], 1),
             "refetched_bytes": after - before,
@@ -442,14 +530,18 @@ def render_markdown(report) -> str:
         )
         lines.append("")
         if sc["scenario"] == "resume":
-            lines.append("| tool | killed at | re-fetched | ideal remaining | wasted | verified |")
-            lines.append("| --- | --- | --- | --- | --- | --- |")
+            lines.append("| tool | killed at | kept on disk | re-downloaded | ideal remaining | waste | verified |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- |")
             for r in sc["rows"]:
                 lines.append(
-                    f"| {r['tool']} | {r['killed_at_pct']}% | {r['refetched_bytes'] / (1 << 20):.1f} MB "
+                    f"| {r['tool']} | {r['killed_at_pct']}% | {r['recorded_bytes'] / (1 << 20):.1f} MB "
+                    f"| {r['refetched_bytes'] / (1 << 20):.1f} MB "
                     f"| {r['remaining_bytes'] / (1 << 20):.1f} MB | {r['wasted_pct']}% "
                     f"| {'yes' if r['verified'] else 'no'} |"
                 )
+            lines.append("")
+            lines.append("`re-downloaded` counts bytes requested below what was already on disk")
+            lines.append("(for curl, which has no record of its own progress, bytes served after restart).")
         else:
             lines.append("| tool | time (s) | MiB/s | CPU (s) | verified | setup |")
             lines.append("| --- | --- | --- | --- | --- | --- |")

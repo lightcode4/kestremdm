@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use kestrem_engine::bridge::spawn_daemon_server;
 use kestrem_engine::models::{AddDownloadRequest, DownloadStatus};
 use kestrem_engine::native_host;
-use kestrem_engine::DownloadEngine;
+use kestrem_engine::{default_db_path, DownloadEngine};
 use serde_json::json;
 
 const EXIT_OK: i32 = 0;
@@ -204,11 +204,7 @@ async fn main() {
     }
 
     if daemon {
-        let data_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("kestremdm");
-        let db_path = data_dir.join("kestremdm.sqlite");
-        let engine = match DownloadEngine::new(Some(db_path), None) {
+        let engine = match DownloadEngine::new(default_db_path(), None) {
             Ok(e) => e,
             Err(e) => {
                 errln!("kestrem: failed to initialize the daemon: {e}");
@@ -255,7 +251,9 @@ async fn main() {
     };
     let destination_dir = positional.get(2).map(PathBuf::from);
 
-    let engine = match DownloadEngine::new(None, destination_dir.clone()) {
+    // The same database the desktop app and the daemon use: a killed download
+    // leaves its offsets there, and the next run picks them up.
+    let engine = match DownloadEngine::new(default_db_path(), destination_dir.clone()) {
         Ok(e) => e,
         Err(e) => {
             errln!("kestrem: failed to initialize the engine: {e}");
@@ -292,11 +290,26 @@ async fn main() {
         }
     };
 
+    let resumed_from = task.downloaded_bytes;
+    if resumed_from > 0 && !json_out {
+        let pct = task
+            .total_bytes
+            .filter(|t| *t > 0)
+            .map(|t| resumed_from as f64 * 100.0 / t as f64)
+            .unwrap_or(0.0);
+        errln!(
+            "Resuming at {:.1}% ({:.1} MiB already on disk)",
+            pct,
+            resumed_from as f64 / 1_048_576.0
+        );
+    }
+
     if json_out {
         outln!(
             "{}",
             json!({
                 "event": "started",
+                "resumed_bytes": resumed_from,
                 "filename": task.filename,
                 "destination": task.destination.display().to_string(),
                 "segments": task.segments.len(),

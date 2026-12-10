@@ -52,6 +52,7 @@ class Origin:
         self.view = memoryview(self.content)
         self.lock = threading.Lock()
         self.bytes_served = 0
+        self.recent_ranges = []
         self.connections = 0
         self.range_requests = 0
 
@@ -132,6 +133,7 @@ def make_handler(origin: Origin):
                     origin.bytes_served = 0
                     origin.connections = 0
                     origin.range_requests = 0
+                    origin.recent_ranges = []
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
@@ -146,6 +148,7 @@ def make_handler(origin: Origin):
                             "bytes_served": origin.bytes_served,
                             "connections": origin.connections,
                             "range_requests": origin.range_requests,
+                            "recent_ranges": origin.recent_ranges[-40:],
                         }
                     ).encode()
                 self.send_response(200)
@@ -190,6 +193,8 @@ def make_handler(origin: Origin):
                     range_seq = origin.range_requests
                     origin.range_requests += 1
                 start, end = rng
+                with origin.lock:
+                    origin.recent_ranges.append([start, end])
                 if start >= origin.size_bytes:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{origin.size_bytes}")
@@ -202,6 +207,14 @@ def make_handler(origin: Origin):
                 start, end = 0, origin.size_bytes - 1
                 status = 200
 
+            # Bound how long a thread can sit writing into a socket whose peer is
+            # gone. Without this a SIGKILLed client leaves handler threads blocked
+            # for minutes, and their "delivered" bytes keep inflating the counter
+            # long after the client stopped reading them.
+            try:
+                self.connection.settimeout(2.0)
+            except OSError:
+                pass
             length = self._headers(status, start, end)
             rate = origin.rate_for(range_seq)
             sent = 0
@@ -220,7 +233,7 @@ def make_handler(origin: Origin):
                     elapsed = time.perf_counter() - started
                     if target > elapsed:
                         time.sleep(target - elapsed)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 pass
             self.close_connection = not origin.keep_alive
 
@@ -248,6 +261,11 @@ def main():
 
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(origin))
     httpd.daemon_threads = True
+    # The default listen backlog is 5. A client that opens 16 connections at once —
+    # which is the whole point of this benchmark — gets some of them refused, and
+    # the client then retries the whole segment. That is a property of the test
+    # server, not of the client, so give it room.
+    httpd.request_queue_size = 256
 
     # One machine-readable line so the harness can scrape size and hash.
     print(
