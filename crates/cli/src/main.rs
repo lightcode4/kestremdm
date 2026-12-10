@@ -52,18 +52,41 @@ EXAMPLES
     kestrem --daemon --port 9421
 ";
 
+/// Printing must never abort a transfer. Rust ignores SIGPIPE and turns a closed
+/// stdout into a panic, which is wrong for `kestrem url --json | head -1`; a
+/// consumer that walks away is a normal end, not an error.
+fn emit(line: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    if stdout.write_all(line.as_bytes()).and_then(|_| stdout.write_all(b"\n")).is_err() {
+        std::process::exit(EXIT_OK);
+    }
+}
+
+macro_rules! outln {
+    ($($arg:tt)*) => { emit(&format!($($arg)*)) };
+}
+
+/// Same reasoning for stderr: `2>&1 | head` must not panic either.
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 fn usage(code: i32) -> ! {
     if code == EXIT_OK {
-        println!("{USAGE}");
+        outln!("{USAGE}");
     } else {
-        eprintln!("{USAGE}");
+        errln!("{USAGE}");
     }
     std::process::exit(code);
 }
 
 fn die_usage(msg: &str) -> ! {
-    eprintln!("kestrem: {msg}\n");
-    eprintln!("Try 'kestrem --help'.");
+    errln!("kestrem: {msg}\n");
+    errln!("Try 'kestrem --help'.");
     std::process::exit(EXIT_USAGE);
 }
 
@@ -104,7 +127,7 @@ async fn main() {
         match args[i].as_str() {
             "-h" | "--help" => usage(EXIT_OK),
             "-V" | "--version" => {
-                println!("kestrem {}", env!("CARGO_PKG_VERSION"));
+                outln!("kestrem {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(EXIT_OK);
             }
             "--json" => {
@@ -150,22 +173,22 @@ async fn main() {
         let exe = match env::current_exe() {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("kestrem: cannot resolve current executable: {e}");
+                errln!("kestrem: cannot resolve current executable: {e}");
                 std::process::exit(EXIT_FAILED);
             }
         };
         let results = native_host::register_native_host(&exe);
         if results.is_empty() {
-            eprintln!("No supported browsers found (Chrome, Chromium, Brave, Edge, Arc, Vivaldi).");
+            errln!("No supported browsers found (Chrome, Chromium, Brave, Edge, Arc, Vivaldi).");
             std::process::exit(EXIT_FAILED);
         }
         let mut failed = false;
         for r in results {
             if r.ok {
-                println!("✓ {:<12} {}", r.browser, r.location);
+                outln!("✓ {:<12} {}", r.browser, r.location);
             } else {
                 failed = true;
-                println!(
+                outln!(
                     "✗ {:<12} {} ({})",
                     r.browser,
                     r.location,
@@ -173,7 +196,7 @@ async fn main() {
                 );
             }
         }
-        println!(
+        outln!(
             "Allowed extension IDs: {}",
             native_host::ALLOWED_EXTENSION_IDS.join(", ")
         );
@@ -188,7 +211,7 @@ async fn main() {
         let engine = match DownloadEngine::new(Some(db_path), None) {
             Ok(e) => e,
             Err(e) => {
-                eprintln!("kestrem: failed to initialize the daemon: {e}");
+                errln!("kestrem: failed to initialize the daemon: {e}");
                 std::process::exit(EXIT_FAILED);
             }
         };
@@ -196,7 +219,7 @@ async fn main() {
         spawn_daemon_server(engine.clone(), bind.clone(), port, snap.bridge_token.clone());
 
         if json_out {
-            println!(
+            outln!(
                 "{}",
                 json!({
                     "event": "daemon",
@@ -206,14 +229,14 @@ async fn main() {
                 })
             );
         } else {
-            println!("KestremDM Headless Daemon listening on http://{bind}:{port}");
-            println!("Remote Web Console: http://127.0.0.1:{port}/");
-            println!("Auth Token (X-Kestrem-Token): {}", snap.bridge_token);
+            outln!("KestremDM Headless Daemon listening on http://{bind}:{port}");
+            outln!("Remote Web Console: http://127.0.0.1:{port}/");
+            outln!("Auth Token (X-Kestrem-Token): {}", snap.bridge_token);
         }
 
         let _ = tokio::signal::ctrl_c().await;
         if !json_out {
-            println!("\nShutting down KestremDM daemon...");
+            outln!("\nShutting down KestremDM daemon...");
         }
         return;
     }
@@ -235,13 +258,13 @@ async fn main() {
     let engine = match DownloadEngine::new(None, destination_dir.clone()) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("kestrem: failed to initialize the engine: {e}");
+            errln!("kestrem: failed to initialize the engine: {e}");
             std::process::exit(EXIT_FAILED);
         }
     };
 
     if !json_out {
-        eprintln!("Probing {url}...");
+        errln!("Probing {url}...");
     }
 
     let task = match engine
@@ -261,16 +284,16 @@ async fn main() {
         Ok(t) => t,
         Err(e) => {
             if json_out {
-                println!("{}", json!({ "event": "failed", "error": e }));
+                outln!("{}", json!({ "event": "failed", "error": e }));
             } else {
-                eprintln!("Error: {e}");
+                errln!("Error: {e}");
             }
             std::process::exit(EXIT_FAILED);
         }
     };
 
     if json_out {
-        println!(
+        outln!(
             "{}",
             json!({
                 "event": "started",
@@ -282,7 +305,7 @@ async fn main() {
             })
         );
     } else {
-        println!(
+        outln!(
             "Downloading {} -> {} ({} segments, resumable={})",
             task.filename,
             task.destination.display(),
@@ -313,7 +336,7 @@ async fn main() {
 
         if json_out {
             if should_emit_json(&mut last_emit, t.status) {
-                println!(
+                outln!(
                     "{}",
                     json!({
                         "event": "progress",
@@ -340,7 +363,7 @@ async fn main() {
             use std::io::Write;
             let _ = std::io::stdout().flush();
         } else if should_emit_json(&mut last_emit, t.status) {
-            println!(
+            outln!(
                 "[{:?}] {:.2} MB / {} | {:.2} MB/s | {} segs ({} stolen)",
                 t.status,
                 done_mb,
@@ -355,7 +378,7 @@ async fn main() {
             DownloadStatus::Completed => {
                 let sha = t.sha256.as_deref().unwrap_or("n/a");
                 if json_out {
-                    println!(
+                    outln!(
                         "{}",
                         json!({
                             "event": "completed",
@@ -364,16 +387,16 @@ async fn main() {
                         })
                     );
                 } else {
-                    println!("\nDone! SHA-256: {sha}");
+                    outln!("\nDone! SHA-256: {sha}");
                 }
                 std::process::exit(EXIT_OK);
             }
             DownloadStatus::Failed => {
                 let err = t.error.as_deref().unwrap_or("unknown");
                 if json_out {
-                    println!("{}", json!({ "event": "failed", "error": err }));
+                    outln!("{}", json!({ "event": "failed", "error": err }));
                 } else {
-                    eprintln!("\nFailed: {err}");
+                    errln!("\nFailed: {err}");
                 }
                 std::process::exit(EXIT_FAILED);
             }

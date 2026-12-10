@@ -80,6 +80,9 @@ Headless / CLI-only setups can register the pairing host with `kestrem --registe
 # Run Rust engine tests
 cargo test -p kestrem-engine
 
+# Reproducible throughput benchmark vs aria2/curl (local throttled origin)
+cargo build --release -p kestrem-cli && python3 bench/run.py
+
 # Run standalone CLI
 cargo run -p kestrem-cli -- https://ash-speed.hetzner.com/100MB.bin 16
 

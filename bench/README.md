@@ -1,0 +1,87 @@
+# Benchmark
+
+A download manager's only falsifiable claim is throughput on a server you
+control. Public speed tests can't provide that: the server changes every run, so
+"we're 3x faster" means nothing. This directory builds a server that is
+deliberately limited in known ways, then measures what each client does with it.
+
+Everything is local, reproducible, and verified by hash.
+
+```bash
+cargo build --release -p kestrem-cli
+python3 bench/run.py                 # all scenarios, 8 MB, median of 1
+python3 bench/run.py --reps 3        # median of 3
+python3 bench/run.py --scenario resume
+```
+
+Results land in `bench/results/latest.md` and a timestamped JSON next to it.
+
+## The origin
+
+`bench/origin.py` is a stdlib-only HTTP server with byte ranges, an ETag, a
+stable SHA-256, and a per-connection token bucket:
+
+| flag | meaning |
+| --- | --- |
+| `--per-conn-rate` | MiB/s allowed on each connection, like a CDN edge |
+| `--latency-ms` | artificial time-to-first-byte on every request |
+| `--straggler` | the first 4 range requests are throttled to 1/8 speed — a congested route |
+| `--close` | close the socket after each range (default is keep-alive, like a real CDN) |
+| `--no-range` | pretend ranges aren't supported |
+
+The throttle is what makes the test meaningful. A server that hands everyone
+1 MiB/s per connection is measuring one thing only: how many connections a
+client keeps usefully busy, and whether it can tell a slow one from a fast one.
+
+`GET /__stats` reports bytes served and connections; `GET /__reset` zeroes them
+so every tool starts from an identical server state.
+
+## Scenarios
+
+**segment-cap** — 16 connections are each capped. `curl` gets 1× the cap, so
+anything that segments should approach 16×. The `curl x16` row is the control:
+16 unmanaged curls, one range each. Nothing coordinates them, so that number is
+the best any client could do against this origin. A tool above it means the
+measurement is broken, not that the tool is magic.
+
+**straggler** — the first four range requests crawl at 1/8 speed. A fixed-N
+client stays on those connections and its last chunk takes forever. Reconnecting
+escapes the penalty, which is exactly what work-stealing is supposed to exploit.
+
+**resume** — download, `SIGKILL` at 25% of *bytes served*, restart with the same
+command, and count how many bytes the origin had to send twice. Waste of 0%
+means the partial file was reused; waste near 100% means it started over.
+
+## Verifying
+
+Every completed run is hashed and compared against the origin's digest. A
+transfer that returns the wrong bytes quickly is corruption, not speed, so a
+`verified: no` row invalidates the timing.
+
+## What it deliberately does not measure
+
+- **HTTP/2 multiplexing.** Everything here is HTTP/1.1, where N connections ≈ N
+  streams. On h2 a fixed 16 can be *slower* than 4 because of stream limits.
+- **Real network conditions.** No packet loss, no reordering, no DNS, no middle
+  boxes. A win here is necessary, not sufficient.
+- **IDM and XDM.** Neither runs on macOS or in CI. Their settings are mirrored in
+  the aria2 row (16 connections, fixed segments), which is the fair proxy.
+- **Disk speed.** The destination is `/tmp`; a slow disk is its own scenario.
+- **Torrents and streams.** HTTP only, for now.
+
+## Adding a tool
+
+Add a `run_<tool>(url, workdir, timeout)` returning a `Result` and register it in
+`TOOLS`. Keep the argv honest: match the connection count the product claims,
+not the one that flatters it.
+
+## Reading the results
+
+The control row is the reference for everything else:
+
+- control ≈ kestrem → the origin caps the test; raise `--per-conn-rate` or use
+  more connections to find the real ceiling.
+- kestrem ≈ control but control is low → the server is the limit, and the
+  number says nothing about the client.
+- kestrem well below control → the client is leaving capacity on the table. That
+  is the finding worth writing a test for.

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""A throttled HTTP origin that makes download-manager behaviour measurable.
+
+Public speed tests are useless for comparing download managers: you cannot hold
+the server constant, so every run scores a different network. This origin does
+the opposite — it is deliberately slow in a way you control.
+
+  * every connection is capped at --per-conn-rate, like a CDN edge that hands
+    each TCP stream a slice of its uplink
+  * --straggler makes every 4th connection 8x slower, which is what a real
+    route looks like when one path is congested; a fixed-N downloader waits for
+    that segment, a work-stealing one does not
+  * every response carries byte ranges, an ETag and a stable SHA-256, so a
+    resumed transfer can be verified instead of assumed
+
+Only the standard library is used, so it runs anywhere Python 3.9+ exists.
+
+    python3 bench/origin.py --port 8801 --size-mb 64 --per-conn-rate 1
+"""
+
+import argparse
+import hashlib
+import json
+import random
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BLOCK_BYTES = 1 << 20  # 1 MiB repeating pattern: exact size, tiny memory
+CHUNK = 128 << 10
+
+
+def make_block(seed: int = 20261210) -> bytes:
+    rng = random.Random(seed)
+    return rng.randbytes(BLOCK_BYTES)
+
+
+class Origin:
+    def __init__(self, size_bytes: int, per_conn_rate: int, latency_ms: int, straggler: bool):
+        self.size_bytes = size_bytes
+        self.per_conn_rate = per_conn_rate
+        self.latency_ms = latency_ms
+        self.straggler = straggler
+        self.straggler_slots = 4
+        self.block = make_block()
+        # Materialise the payload once. Slicing a prebuilt buffer keeps the
+        # server's own CPU cost negligible, so what the benchmark measures is
+        # the downloader, not Python.
+        reps = size_bytes // BLOCK_BYTES + 1
+        self.content = (self.block * reps)[:size_bytes]
+        self.view = memoryview(self.content)
+        self.lock = threading.Lock()
+        self.bytes_served = 0
+        self.connections = 0
+        self.range_requests = 0
+
+    def next_connection(self) -> int:
+        with self.lock:
+            idx = self.connections
+            self.connections += 1
+            return idx
+
+    def rate_for(self, index: int) -> int:
+        """Slow only for the first few requests, like a congested route.
+
+        Those are the connections a client opened before it could know better.
+        Opening a new one escapes the penalty, which is exactly the situation
+        work-stealing is supposed to exploit; a fixed-N downloader never leaves
+        the bad path and its last chunk crawls.
+        """
+        if self.straggler and index < self.straggler_slots:
+            return max(1, self.per_conn_rate // 8)
+        return self.per_conn_rate
+
+    def slice_at(self, offset: int, length: int) -> memoryview:
+        return self.view[offset:offset + length]
+
+    def digest(self) -> str:
+        return hashlib.sha256(self.content).hexdigest()
+
+
+def make_handler(origin: Origin):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):  # silence per-request stderr noise
+            pass
+
+        def _parse_range(self):
+            raw = self.headers.get("Range")
+            if not raw or not raw.startswith("bytes="):
+                return None
+            spec = raw[len("bytes="):].split(",")[0].strip()
+            if "-" not in spec:
+                return None
+            first, last = spec.split("-", 1)
+            if first == "":  # suffix range: last N bytes
+                n = int(last or 0)
+                if n <= 0:
+                    return None
+                return max(0, origin.size_bytes - n), origin.size_bytes - 1
+            start = int(first)
+            end = int(last) if last else origin.size_bytes - 1
+            return start, min(end, origin.size_bytes - 1)
+
+        def _headers(self, status, start, end):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", '"kestrem-bench-v1"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive" if origin.keep_alive else "close")
+            length = end - start + 1
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{origin.size_bytes}")
+            self.end_headers()
+            return length
+
+        def do_HEAD(self):
+            idx = origin.next_connection()
+            if origin.latency_ms:
+                time.sleep(origin.latency_ms / 1000.0)
+            self._headers(200, 0, origin.size_bytes - 1)
+            self.close_connection = not origin.keep_alive
+            _ = idx
+
+        def do_GET(self):
+            if self.path.startswith("/__reset"):
+                with origin.lock:
+                    origin.bytes_served = 0
+                    origin.connections = 0
+                    origin.range_requests = 0
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                return
+
+            if self.path.startswith("/__stats"):
+                with origin.lock:
+                    body = json.dumps(
+                        {
+                            "bytes_served": origin.bytes_served,
+                            "connections": origin.connections,
+                            "range_requests": origin.range_requests,
+                        }
+                    ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+                return
+
+            idx = origin.next_connection()
+            if origin.latency_ms:
+                time.sleep(origin.latency_ms / 1000.0)
+
+            rng = self._parse_range() if origin.ranges_enabled else None
+            range_seq = idx
+            if rng:
+                with origin.lock:
+                    # Probes (HEAD, metadata) must not eat the straggler budget:
+                    # only requests that actually move a segment count.
+                    range_seq = origin.range_requests
+                    origin.range_requests += 1
+                start, end = rng
+                if start >= origin.size_bytes:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{origin.size_bytes}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    self.close_connection = True
+                    return
+                status = 206
+            else:
+                start, end = 0, origin.size_bytes - 1
+                status = 200
+
+            length = self._headers(status, start, end)
+            rate = origin.rate_for(range_seq)
+            sent = 0
+            started = time.perf_counter()
+            try:
+                while sent < length:
+                    take = min(CHUNK, length - sent)
+                    # sendall on a memoryview: no Python-level copy per chunk,
+                    # which is what keeps the origin from becoming the ceiling.
+                    self.connection.sendall(origin.slice_at(start + sent, take))
+                    sent += take
+                    with origin.lock:
+                        origin.bytes_served += take
+                    # Token bucket: keep the socket at `rate` bytes/sec.
+                    target = sent / rate
+                    elapsed = time.perf_counter() - started
+                    if target > elapsed:
+                        time.sleep(target - elapsed)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            self.close_connection = not origin.keep_alive
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Throttled range-capable benchmark origin")
+    ap.add_argument("--port", type=int, default=8801)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--size-mb", type=float, default=64)
+    ap.add_argument("--per-conn-rate", type=float, default=1.0, help="MiB/s allowed per connection")
+    ap.add_argument("--latency-ms", type=int, default=30, help="artificial TTFB on every request")
+    ap.add_argument("--straggler", action="store_true",
+                    help="throttle the first 4 connections to 1/8 speed (a congested route)")
+    ap.add_argument("--close", action="store_true",
+                    help="close the socket after each range (default: keep-alive, like a real CDN)")
+    ap.add_argument("--no-range", action="store_true", help="pretend byte ranges are unsupported")
+    args = ap.parse_args()
+
+    size_bytes = int(args.size_mb * (1 << 20))
+    origin = Origin(size_bytes, int(args.per_conn_rate * (1 << 20)), args.latency_ms, args.straggler)
+    origin.keep_alive = not args.close
+    origin.ranges_enabled = not args.no_range
+
+    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(origin))
+    httpd.daemon_threads = True
+
+    # One machine-readable line so the harness can scrape size and hash.
+    print(
+        json.dumps(
+            {
+                "url": f"http://{args.host}:{args.port}/bench.bin",
+                "size_bytes": size_bytes,
+                "sha256": origin.digest(),
+                "per_conn_rate_bps": origin.per_conn_rate,
+                "latency_ms": args.latency_ms,
+                "straggler": args.straggler,
+                "straggler_slots": origin.straggler_slots if args.straggler else 0,
+            }
+        ),
+        flush=True,
+    )
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
