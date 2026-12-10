@@ -19,3 +19,7 @@ url.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
 dirs.workspace = true
+
+[dev-dependencies]
+# Paused-clock tests for the bandwidth limiter
+tokio = { workspace = true, features = ["test-util"] }
