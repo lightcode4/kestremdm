@@ -9,9 +9,10 @@ Everything is local, reproducible, and verified by hash.
 
 ```bash
 cargo build --release -p kestrem-cli
-python3 bench/run.py                 # all scenarios, 8 MB, median of 1
+python3 bench/run.py                 # all scenarios, 16 MB, median of 1
 python3 bench/run.py --reps 3        # median of 3
 python3 bench/run.py --scenario resume
+python3 bench/run.py --scenario h2   # needs node (built-in http2 module)
 ```
 
 Results land in `bench/results/latest.md` and a timestamped JSON next to it.
@@ -36,6 +37,23 @@ client keeps usefully busy, and whether it can tell a slow one from a fast one.
 `GET /__stats` reports bytes served and connections; `GET /__reset` zeroes them
 so every tool starts from an identical server state.
 
+### The h2 origin
+
+`bench/h2origin.js` is the same server over TLS + ALPN, written against Node's
+built-in `http2` module (no dependencies). It exists because the HTTP/1.1 origin
+cannot express the thing that matters most about HTTP/2: a byte range no longer
+occupies a connection.
+
+The token bucket lives on the **session**, not the stream. One socket carrying
+sixteen streams still gets one socket's worth of MiB/s. That is how a CDN meters
+an edge connection, and it is why "HTTP/2 multiplexes, so stop opening sockets"
+is a performance bug rather than an optimisation.
+
+Because the listener is TLS-only with a self-signed certificate, kestrem is
+pointed at it with `KESTREMDM_EXTRA_CA=bench/.certs/cert.pem` — one extra trusted
+root, not `--insecure` — and the certificate is generated on first run. `curl`
+runs with `-k` for the same reason.
+
 ## Scenarios
 
 **segment-cap** — 16 connections are each capped. `curl` gets 1× the cap, so
@@ -47,6 +65,12 @@ measurement is broken, not that the tool is magic.
 **straggler** — the first four range requests crawl at 1/8 speed. A fixed-N
 client stays on those connections and its last chunk takes forever. Reconnecting
 escapes the penalty, which is exactly what work-stealing is supposed to exploit.
+
+**h2** — the same file over TLS + ALPN, where a fixed segment count no longer
+implies a connection count. A client that puts every segment on one socket is
+capped at that socket's share; a client that opens one socket per stream matches
+the 16-connection control. The row is the only place h1 and h2 disagree, and the
+connection count reported next to it comes from the server, not the client.
 
 **resume** — download, `SIGKILL` at 25% of *bytes served*, restart with the same
 command, and count how many bytes the origin had to send twice. Waste of 0%

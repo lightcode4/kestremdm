@@ -38,6 +38,18 @@
     .card p { color: var(--muted); font-size: 13.5px; }
     .cli-box { background: #050507; border: 1px solid var(--border); border-radius: 10px; padding: 18px 22px; margin: 16px auto 64px; max-width: 720px; font-size: 13px; color: #d4d4d8; overflow-x: auto; }
     footer { border-top: 1px solid var(--border); padding: 28px 0; text-align: center; color: var(--muted); font-size: 13px; }
+    .bench { padding: 8px 0 72px; }
+    .bench h2 { font-size: 26px; letter-spacing: -0.02em; margin-bottom: 10px; }
+    .bench .lead { color: var(--muted); font-size: 14px; max-width: 720px; margin-bottom: 22px; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--card); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    caption { text-align: left; padding: 14px 18px 0; color: var(--muted); font-size: 12px; }
+    th, td { padding: 10px 18px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { color: var(--muted); font-weight: 500; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; }
+    tbody tr:last-child td { border-bottom: 0; }
+    td.win { color: var(--emerald); font-weight: 600; }
+    td.ceil { color: var(--muted); }
+    .note { color: #71717a; font-size: 12px; margin-top: 12px; max-width: 720px; }
   </style>
 </head>
 <body>
@@ -49,6 +61,7 @@
       </a>
       <div class="nav-links mono">
         <a href="#features">Features</a>
+        <a href="#bench">Benchmarks</a>
         <a href="#cli">CLI</a>
         <a class="btn btn-primary" href="#download" style="padding: 6px 14px; font-size: 12px;">Download v0.3.0</a>
       </div>
@@ -105,6 +118,77 @@
         <h3>Browser Bridge & Expired Links <span class="tag mono">MV3</span></h3>
         <p>Authenticated localhost bridge forwards cookies & headers from Chrome/Brave/Arc. If a signed CDN link expires mid-download, paste a fresh URL and resume at the exact byte offset.</p>
       </div>
+    </section>
+
+    <section id="bench" class="bench">
+      <h2>Measured, not claimed</h2>
+      <p class="lead">
+        Every number below is produced by <code class="mono">bench/run.py</code>: a local origin throttled to
+        0.5 MiB/s per connection with 30 ms time-to-first-byte, median of three runs, every transfer
+        verified against the server's SHA-256. <code class="mono">curl x16</code> is the control group —
+        sixteen uncoordinated downloads, i.e. the most any client could take from that server.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <caption class="mono">HTTP/2 · 16 MB · one socket carries many streams</caption>
+          <thead>
+            <tr><th>Client</th><th>Time</th><th>Throughput</th><th>Setup</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>KestremDM</td><td class="win">2.16 s</td><td class="win">7.41 MiB/s</td><td>one socket per stream</td></tr>
+            <tr><td>curl x16</td><td class="ceil">2.28 s</td><td class="ceil">7.02 MiB/s</td><td>16 sockets, control</td></tr>
+            <tr><td>curl</td><td>33.5 s</td><td>0.48 MiB/s</td><td>1 socket, 1 stream</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        This is the row that separates download managers. HTTP/2 lets a client put all sixteen segments on
+        one socket — which looks efficient and is, on a server that meters per stream. On a server that
+        meters per connection, as CDN edges do, it delivers one socket's bandwidth no matter how many
+        streams are on it: 0.5 MiB/s instead of 8. KestremDM asks the origin for the protocol, then
+        opens one socket per stream and caps the total, so it lands on the control line instead of under it.
+      </p>
+
+      <div class="table-wrap" style="margin-top: 22px;">
+        <table>
+          <caption class="mono">HTTP/1.1 · 16 MB per-connection cap · and 32 MB with every 4th route congested</caption>
+          <thead>
+            <tr><th>Client</th><th>Per-connection cap</th><th>One congested route in four</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>KestremDM</td><td class="win">3.12 s</td><td class="win">8.23 s</td></tr>
+            <tr><td>aria2</td><td>3.96 s</td><td>14.18 s</td></tr>
+            <tr><td>curl x16 (control)</td><td class="ceil">1.96 s</td><td class="ceil">30.10 s</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        Worth reading both columns together, because they say different things. Fixed segments lose badly
+        when one route is congested — aria2 takes 14.18 s against a 30.10 s control because it will not
+        abandon a slow connection, and work-stealing takes 8.23 s. On the clean cap case we beat aria2 by
+        21% and still leave about a third of the control group's throughput unused; that gap is open work,
+        not a rounding error, and it is written down in <code class="mono">bench/README.md</code> rather
+        than hidden.
+      </p>
+
+      <div class="table-wrap" style="margin-top: 22px;">
+        <table>
+          <caption class="mono">SIGKILL at 25%, restart, count the bytes fetched twice</caption>
+          <thead>
+            <tr><th>Client</th><th>Kept on disk</th><th>Re-downloaded</th><th>Waste</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>KestremDM</td><td>3.0 MB</td><td class="win">0.0 MB</td><td class="win">0.0%</td></tr>
+            <tr><td>curl</td><td>4.0 MB</td><td>16.1 MB</td><td>25.8%</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        Offsets are written to SQLite as they are acknowledged, so a killed process leaves a file the next
+        run can continue from — and a completed transfer still has to match the origin's hash before it
+        counts as finished.
+        <a href="https://github.com/lightcode4/kestremdm/blob/main/bench/README.md" style="color: var(--cyan);">Method and limitations →</a>
+      </p>
     </section>
 
     <section id="cli">

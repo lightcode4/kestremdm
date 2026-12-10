@@ -192,6 +192,11 @@ pub async fn probe_url(
         .unwrap_or(false);
 
     let resumable = accept_ranges || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let protocol = Some(if resp.version() == reqwest::Version::HTTP_2 {
+        "h2".to_string()
+    } else {
+        "http/1.1".to_string()
+    });
 
     let content_type = headers
         .get(CONTENT_TYPE)
@@ -218,6 +223,7 @@ pub async fn probe_url(
         total_bytes,
         resumable,
         content_type,
+        protocol,
         is_stream,
     })
 }
@@ -314,6 +320,7 @@ pub fn parse_sha256_token(text: &str) -> Option<String> {
 /// then dynamically steals work from the slowest remaining segment until all ranges are complete.
 pub async fn run_segment_worker(
     client: Client,
+    pool: Option<Arc<crate::connpool::ConnPool>>,
     urls: Vec<String>,
     dest_path: &Path,
     initial_index: usize,
@@ -328,8 +335,19 @@ pub async fn run_segment_worker(
 
     loop {
         let url = urls[current_index % url_count].clone();
-        download_segment(
-            client.clone(),
+        // On HTTP/2 a worker asks for a stream slot rather than assuming it owns a
+        // socket; the pool decides which connection carries it. Releasing the slot
+        // when the segment is done is what lets a waiting worker start early
+        // instead of at the next ramp step.
+        let (worker_client, slot) = match pool.as_ref() {
+            Some(p) => {
+                let (_, c, permit) = p.acquire().await;
+                (c, Some(permit))
+            }
+            None => (client.clone(), None),
+        };
+        let result = download_segment(
+            worker_client,
             url,
             dest_path,
             current_index,
@@ -339,13 +357,25 @@ pub async fn run_segment_worker(
             cancel.clone(),
             use_range,
         )
-        .await?;
+        .await;
+        drop(slot);
+        result?;
 
         if cancel.is_cancelled() || !use_range {
             return Ok(());
         }
 
-        // Dynamic work-stealing: grab half of the largest remaining active segment
+        // Dynamic work-stealing: grab half of the largest remaining active segment.
+        // Over HTTP/2 that only pays if the thief gets its own connection. Putting
+        // the stolen half on a socket already carrying a capped stream just splits
+        // that socket's bandwidth in two, so the same bytes arrive at the same time
+        // plus a handshake. On a per-connection-metered origin splitting is
+        // measurably negative, so it needs a free socket to be worth doing.
+        if let Some(p) = pool.as_ref() {
+            if !p.has_idle_connection() {
+                return Ok(());
+            }
+        }
         let stolen = {
             let mut guard = segments_state.write().await;
             try_steal_segment(&mut guard)
