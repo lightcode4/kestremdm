@@ -115,10 +115,14 @@ class H2Origin:
     See bench/h2origin.js for why the bucket is per session and not per stream.
     """
 
-    def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int):
+    def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int,
+                 max_sessions: int = 0):
         self.size_mb = size_mb
         self.per_conn_mbs = per_conn_mbs
         self.latency_ms = latency_ms
+        # Zero means unlimited. Non-zero reproduces a CDN's per-IP session cap,
+        # which over h2 is a cap on connections rather than on requests.
+        self.max_sessions = max_sessions
         self.proc = None
         self.info = {}
 
@@ -131,6 +135,8 @@ class H2Origin:
             "--per-conn", str(self.per_conn_mbs),
             "--latency-ms", str(self.latency_ms),
         ]
+        if self.max_sessions:
+            cmd += ["--max-sessions", str(self.max_sessions)]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         first = self.proc.stdout.readline()
         if "h2 origin on" not in first:
@@ -473,10 +479,9 @@ def run_curl_h2(url, workdir: Path, timeout: float) -> Result:
     return Result("curl", seconds, cpu, out.stat().st_size, True, "1 connection, 1 stream")
 
 
-def run_curl_h2_16(url, workdir: Path, timeout: float, size: int) -> Result:
-    """16 independent h2 connections: one stream each, nothing shared."""
+def run_curl_h2_n(url, workdir: Path, timeout: float, size: int, parts: int) -> Result:
+    """`parts` independent h2 connections: one stream each, nothing shared."""
     workdir.mkdir(parents=True, exist_ok=True)
-    parts = 16
     span = size // parts
     cpu0 = child_cpu()
     started = time.perf_counter()
@@ -495,9 +500,14 @@ def run_curl_h2_16(url, workdir: Path, timeout: float, size: int) -> Result:
     seconds = time.perf_counter() - started
     cpu = child_cpu() - cpu0
     total = sum(p.stat().st_size for p in workdir.iterdir() if p.is_file())
+    label = f"curl x{parts} (h2)"
     if any(p.returncode != 0 for p in procs) or total != size:
-        return Result("curl x16 (h2)", seconds, cpu, total, False, "control group incomplete")
-    return Result("curl x16 (h2)", seconds, cpu, total, True, "16 connections, 1 stream each (ceiling)")
+        return Result(label, seconds, cpu, total, False, "control group incomplete")
+    return Result(label, seconds, cpu, total, True, f"{parts} connections, 1 stream each (ceiling)")
+
+
+def run_curl_h2_16(url, workdir: Path, timeout: float, size: int) -> Result:
+    return run_curl_h2_n(url, workdir, timeout, size, 16)
 
 
 def url_size(url: str) -> int:
@@ -886,6 +896,67 @@ def run_h2_scenario(size_mb, per_conn, latency, timeout, reps=1):
     }
 
 
+def run_h2cap_scenario(size_mb, per_conn, latency, timeout, reps=1, sessions=8):
+    """h2 behind a per-IP session cap: does the client settle under it or fight it?
+
+    The h2 scenario above gives the origin unlimited sessions, so opening sixteen
+    is free. A CDN does not do that: it allows, say, eight sessions per address and
+    closes the ninth handshake without a response. Nothing in HTTP says so, and a
+    client that keeps offering the refused sockets turns a ceiling into a failed
+    download — measured here at 93.75% before the pool learned to park them.
+    """
+    name = "h2cap"
+    rows = []
+    with H2Origin(size_mb, per_conn, latency, max_sessions=sessions) as origin:
+        expected = origin.info["sha256"]
+        url = origin.info["url"]
+        cert = origin.info["cert"]
+        size = origin.info["size_bytes"]
+        tools = [
+            ("kestrem", lambda u, w, t: run_kestrem_tls(u, w, t, cert)),
+            (f"curl x{sessions} (h2)", lambda u, w, t: run_curl_h2_n(u, w, t, size, sessions)),
+            ("curl x16 (h2)", lambda u, w, t: run_curl_h2_n(u, w, t, size, 16)),
+        ]
+        for tool, fn in tools:
+            runs = []
+            for rep in range(reps):
+                workdir = TMP_ROOT / f"{name}-{tool.replace(' ', '_')}-{rep}"
+                if workdir.exists():
+                    shutil.rmtree(workdir)
+                runs.append((fn(url, workdir, timeout), workdir))
+            res, workdir = runs[-1]
+            if res.ok:
+                h = hashlib.sha256()
+                for part in sorted(workdir.iterdir()):
+                    if part.is_file():
+                        h.update(part.read_bytes())
+                res.ok = h.hexdigest() == expected
+            good = [r for r, _ in runs if r.ok]
+            rows.append({
+                "tool": tool,
+                "seconds": round(statistics.median(r.seconds for r in good), 2) if good else round(res.seconds, 2),
+                "mbs": round(statistics.median(r.mbs for r in good), 2) if good else round(res.mbs, 2),
+                "cpu": round(statistics.median(r.cpu for r in good), 2) if good else round(res.cpu, 2),
+                "verified": bool(good) and len(good) == len(runs),
+                "note": res.note,
+            })
+            for _, wd in runs:
+                shutil.rmtree(wd, ignore_errors=True)
+        refused = origin.stats().get("refused")
+    return {
+        "scenario": name,
+        "title": f"HTTP/2 behind a per-IP ceiling of {sessions} sessions",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "straggler": False,
+        "reps": reps,
+        "sessions": sessions,
+        "refused": refused,
+        "rows": rows,
+    }
+
+
 def run_mirror_scenario(size_mb, per_conn, latency, timeout, reps=1):
     """One origin, plus a URL that is not there at all.
 
@@ -1165,6 +1236,21 @@ def render_markdown(report) -> str:
             lines.append("`refused` counts connections the origin reset because the ceiling was")
             lines.append("already reached. A fixed sixteen is right on one row of this table and")
             lines.append("wrong on the others; a fixed sixty-four is right on a different row.")
+        elif sc["scenario"] == "h2cap":
+            lines.append("| tool | done in (s) | completed | verified | note |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                lines.append(
+                    f"| {r['tool']} | {r['seconds']:.2f} | {'yes' if r['verified'] else 'no'} "
+                    f"| {'yes' if r['verified'] else 'no'} | {r['note']} |"
+                )
+            lines.append("")
+            lines.append(f"The origin allows {sc['sessions']} sessions to this address and closes every")
+            lines.append("later handshake. Eight sockets at 0.5 MiB/s is 4 MiB/s, so 16 MB cannot")
+            lines.append("finish under 4 s — that is the wall, not the client.")
+            lines.append("")
+            lines.append("`curl x16` is what an unmanaged client does: it opens sixteen, eight are")
+            lines.append("closed, and the eight closed ranges never arrive.")
         elif sc["scenario"] == "resume":
             lines.append("| tool | killed at | kept on disk | re-downloaded | ideal remaining | waste | verified |")
             lines.append("| --- | --- | --- | --- | --- | --- | --- |")
@@ -1205,8 +1291,8 @@ def aria2_version() -> str:
 def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
     ap.add_argument("--scenario", default="all",
-                    choices=["all", "segment-cap", "straggler", "resume", "h2", "mirror",
-                             "tamper", "connections"])
+                    choices=["all", "segment-cap", "straggler", "resume", "h2", "h2cap",
+                             "mirror", "tamper", "connections"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -1244,6 +1330,9 @@ def main():
             args.size_mb, args.per_conn, args.latency_ms, args.timeout))
     if args.scenario in ("all", "mirror"):
         scenarios.append(run_mirror_scenario(
+            args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "h2cap") and shutil.which("node"):
+        scenarios.append(run_h2cap_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "connections"):
         # Two MiB per segment leaves room for a queue of waiters to be visible at

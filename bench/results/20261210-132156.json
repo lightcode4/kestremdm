@@ -1,0 +1,43 @@
+{
+  "generated": "2026-12-10 18:21 UTC",
+  "host": "Darwin arm64",
+  "kestrem_version": "kestrem 0.3.0",
+  "aria2_version": "aria2 version 1.37.0",
+  "scenarios": [
+    {
+      "scenario": "h2",
+      "title": "HTTP/2: one connection carries every stream unless the client notices",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 2.22,
+          "mbs": 7.22,
+          "cpu": 0.47,
+          "verified": true,
+          "note": "one socket per stream, ~17 connections per run"
+        },
+        {
+          "tool": "curl",
+          "seconds": 33.88,
+          "mbs": 0.47,
+          "cpu": 0.77,
+          "verified": true,
+          "note": "1 connection, 1 stream"
+        },
+        {
+          "tool": "curl x16 (h2)",
+          "seconds": 2.28,
+          "mbs": 7.01,
+          "cpu": 0.99,
+          "verified": true,
+          "note": "16 connections, 1 stream each (ceiling)"
+        }
+      ]
+    }
+  ]
+}

@@ -15,6 +15,7 @@ python3 bench/run.py --scenario resume
 python3 bench/run.py --scenario h2   # needs node (built-in http2 module)
 python3 bench/run.py --scenario mirror
 python3 bench/run.py --scenario tamper
+python3 bench/run.py --scenario h2cap         # h2 with eight sessions per address
 python3 bench/run.py --scenario connections   # four downloads, per-IP ceilings
 ```
 
@@ -90,6 +91,28 @@ capped at that socket's share; a client that opens one socket per stream matches
 the 16-connection control. The row is the only place h1 and h2 disagree, and the
 connection count reported next to it comes from the server, not the client.
 
+**h2cap** — the h2 origin with `--max-sessions 8`: eight sessions to this address,
+every later handshake closed without a response, which is how a CDN enforces a
+per-IP connection limit. Over h1 a ceiling and a segment count are the same number;
+over h2 they are not, so a client that opens sixteen sockets silently fights the
+edge.
+
+| tool | done in (s) | completed |
+| --- | --- | --- |
+| kestrem | 4.49 | yes |
+| curl x8 (h2) | 4.45 | yes |
+| curl x16 (h2) | 2.29 | no — 8 ranges never arrive |
+
+The wall is 4 s: eight sockets at 0.5 MiB/s is 4 MiB/s, and the file is 16 MB. The
+first implementation of this scenario failed the download at 93.75% with 174 refused
+handshakes, because the socket pool kept handing out clients whose handshakes the
+server had already closed — twelve congestion retries per segment, each on a socket
+that had just been refused. The pool now parks a refused socket with a doubling
+backoff (2 s, 4 s, 8 s, capped at 30 s), so sixteen sockets collapse to the eight
+that work, and the retry goes to a different socket instead of repeating the
+handshake. The origin counted 174 refusals on the failing run and 24–32 per run
+once the pool parks, and the file verifies.
+
 **connections** — four 32 MB downloads handed to one client against an origin that
 caps connections per address, at 0, 32, 16 and 8. The origin refuses the excess
 the way an edge does: `SO_LINGER` and an immediate close, so the client sees a
@@ -106,16 +129,18 @@ a limit derived from how many connections the host just accepted.
 
 | ceiling | kestrem | aria2 |
 | --- | --- | --- |
-| none | 4.08 s, 4/4 | 3.98 s, 4/4 |
-| 32 | 8.05 s, 4/4 | 63.94 s, 4/4 |
-| 16 | 16.08 s, 4/4 | 63.90 s, 3/4 |
-| 8 | 32.24 s, 4/4 | 63.93 s, 2/4 |
+| none | 4.08 s, 4/4 | 4.01 s, 4/4 |
+| 32 | 8.10 s, 4/4 | 63.94 s, 4/4 |
+| 16 | 16.11 s, 4/4 | 63.94 s, 2/4 |
+| 8 | 32.28 s, 4/4 | 63.95 s, 4/4 |
 
 The walls are set by the ceiling, not by the client: at 16 the host gives at most
 8 MiB/s, so 128 MB cannot finish faster than 16 s, and 32.2 s at a ceiling of 8 is
 the floor plus the retries the refusals cost. The point of the table is that every
-kestrem row ends with all four files hash-verified, and two of the aria2 rows never
-get there.
+kestrem row ends with all four files hash-verified. aria2's rows are not monotone —
+it loses two of four at a ceiling of sixteen and wins all four at eight — because
+every one of its runs ends at 63.9 s, at its own retry limit, and which file makes
+it is luck.
 
 Three things this scenario caught, all of them wrong in the first implementation:
 
