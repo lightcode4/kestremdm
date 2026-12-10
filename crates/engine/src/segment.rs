@@ -33,6 +33,20 @@ const SLOW_MS_BEFORE_STEAL: u32 = 1000;
 const MAX_TOTAL_SEGMENTS: usize = 64;
 pub const MAX_RETRIES: u32 = 5;
 
+/// How many times one segment may be turned away by the host's connection ceiling
+/// before it starts spending real retries. These are not route failures — the
+/// budget provoked them and is shrinking in response — so they get their own
+/// allowance and a short wait instead of the exponential backoff.
+const CONGESTION_RETRIES: u32 = 12;
+
+/// Marks an attempt that was turned away by the host's ceiling. It travels as an
+/// error because that is how the attempt unwinds, but the worker treats it as
+/// "not finished, not a failure": the connection slot is released and the segment
+/// comes back for another one under the limit the refusal just produced. Retrying
+/// while still holding the slot is what hammered the origin — measured at 292
+/// refusals in twenty seconds at a ceiling of sixteen.
+const CONGESTION_MARK: &str = "\u{1}congestion";
+
 /// Backoff per retry attempt, in milliseconds.
 ///
 /// A connection that is reset while the request is still being written has not
@@ -348,6 +362,7 @@ pub async fn run_segment_worker(
     pool: Option<Arc<crate::connpool::ConnPool>>,
     urls: Vec<String>,
     health: Arc<MirrorHealth>,
+    budget: Arc<crate::hostbudget::HostBudget>,
     dest_path: &Path,
     initial_index: usize,
     segments_state: Arc<RwLock<Vec<SegmentState>>>,
@@ -367,6 +382,7 @@ pub async fn run_segment_worker(
     // a URL once, so a two-mirror file tries both and then gives up rather than
     // cycling until the retry budget runs out.
     let mut urls_tried: u32 = 0;
+    let mut congestions: u32 = 0;
 
     loop {
         let url_index = health.pick(url_cursor % url_count);
@@ -382,6 +398,14 @@ pub async fn run_segment_worker(
             }
             None => (client.clone(), None),
         };
+        // One connection slot for the whole attempt, released when the segment is
+        // done or the attempt fails. Waiting here is the engine's demand signal:
+        // if four tasks want more sockets than the host allows, the budget grows
+        // until a reset tells it to stop.
+        let permit = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            p = budget.acquire() => p,
+        };
         let result = download_segment(
             worker_client,
             url,
@@ -393,8 +417,10 @@ pub async fn run_segment_worker(
             cancel.clone(),
             use_range,
             retry_budget,
+            budget.clone(),
         )
         .await;
+        drop(permit);
         drop(slot);
 
         match result {
@@ -402,6 +428,23 @@ pub async fn run_segment_worker(
             // the steal branch below, which resets it when it takes new work.
             Ok(()) => health.record_success(url_index),
             Err(e) => {
+                // Turned away by the ceiling, not by this URL: release the slot,
+                // hold off for a moment, and come back to the same URL under the
+                // limit the refusal produced.
+                if e.starts_with(CONGESTION_MARK) {
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    // The allowance lives here, not in the single attempt, because
+                    // each attempt starts its count from zero and a host that never
+                    // stops refusing would spin forever.
+                    congestions += 1;
+                    if congestions > CONGESTION_RETRIES {
+                        return Err(format!("Segment {seg_index} refused by host repeatedly"));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    continue;
+                }
                 health.record_failure(url_index);
                 urls_tried += 1;
                 if cancel.is_cancelled() {
@@ -461,6 +504,7 @@ async fn download_segment(
     cancel: CancellationToken,
     use_range: bool,
     retry_budget: u32,
+    budget: Arc<crate::hostbudget::HostBudget>,
 ) -> Result<(), String> {
     loop {
         if cancel.is_cancelled() {
@@ -526,8 +570,24 @@ async fn download_segment(
                 let why = if e.is_timeout() {
                     "timed out".to_string()
                 } else if e.is_connect() {
+                    // Refused or unreachable: the host is not there, which says
+                    // nothing about how many connections it would tolerate.
                     "could not connect".to_string()
                 } else {
+                    // The connection was accepted and then reset while the request
+                    // was going out. That is the shape of a per-IP ceiling, and the
+                    // one signal worth shrinking the budget for.
+                    budget.on_rejection();
+                    // A reset we brought on ourselves is not a failing route, so it
+                    // must not spend the retry budget that exists for real failures.
+                    // Measured at a ceiling of eight: five retries per segment were
+                    // being burned on refusals the budget itself provoked, and a
+                    // download failed at a ceiling it should have settled under.
+                    // With one URL there is nowhere to rotate to, so the wait is the
+                    // only move — short, because the budget is what has to change.
+                    if retry_budget >= MAX_RETRIES {
+                        return Err(format!("{CONGESTION_MARK}{seg_index}"));
+                    }
                     "network error".to_string()
                 };
                 let Some(attempt) = record_retry(&segments_state, seg_index, why, retry_budget).await else {

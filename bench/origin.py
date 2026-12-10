@@ -22,6 +22,8 @@ import argparse
 import hashlib
 import json
 import random
+import socket
+import struct
 import sys
 import threading
 import time
@@ -55,6 +57,25 @@ class Origin:
         self.recent_ranges = []
         self.connections = 0
         self.range_requests = 0
+        # Connections open right now, and how many we turned away for exceeding
+        # the per-IP ceiling. A CDN edge does the same thing: past its limit it
+        # stops being polite and drops the handshake.
+        self.live = 0
+        self.rejected = 0
+        self.max_conns = 0
+
+    def admit(self) -> bool:
+        """Take a slot, or refuse because the ceiling is already reached."""
+        with self.lock:
+            if self.max_conns and self.live >= self.max_conns:
+                self.rejected += 1
+                return False
+            self.live += 1
+            return True
+
+    def release(self) -> None:
+        with self.lock:
+            self.live -= 1
 
     def next_connection(self) -> int:
         with self.lock:
@@ -128,6 +149,26 @@ def make_handler(origin: Origin):
             _ = idx
 
         def do_GET(self):
+            # Statistics and reset are the harness talking to itself; they must not
+            # count against the ceiling they are used to measure.
+            if self.path.startswith("/__"):
+                return self._serve_get()
+            if not origin.admit():
+                # Drop it the way a rate-limiting edge does: no response body, and
+                # an immediate close so the client sees a reset, not a slow load.
+                try:
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                               struct.pack("ii", 1, 0))
+                except OSError:
+                    pass
+                self.close_connection = True
+                return
+            try:
+                return self._serve_get()
+            finally:
+                origin.release()
+
+        def _serve_get(self):
             if self.path.startswith("/__reset"):
                 with origin.lock:
                     origin.bytes_served = 0
@@ -146,6 +187,8 @@ def make_handler(origin: Origin):
                     body = json.dumps(
                         {
                             "bytes_served": origin.bytes_served,
+                            "live": origin.live,
+                            "rejected": origin.rejected,
                             "connections": origin.connections,
                             "range_requests": origin.range_requests,
                             "recent_ranges": origin.recent_ranges[-40:],
@@ -252,12 +295,15 @@ def main():
     ap.add_argument("--close", action="store_true",
                     help="close the socket after each range (default: keep-alive, like a real CDN)")
     ap.add_argument("--no-range", action="store_true", help="pretend byte ranges are unsupported")
+    ap.add_argument("--max-conns", type=int, default=0,
+                    help="concurrent connection ceiling per client, like a CDN's per-IP limit; 0 = unlimited")
     args = ap.parse_args()
 
     size_bytes = int(args.size_mb * (1 << 20))
     origin = Origin(size_bytes, int(args.per_conn_rate * (1 << 20)), args.latency_ms, args.straggler)
     origin.keep_alive = not args.close
     origin.ranges_enabled = not args.no_range
+    origin.max_conns = args.max_conns
 
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(origin))
     httpd.daemon_threads = True

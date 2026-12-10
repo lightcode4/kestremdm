@@ -15,6 +15,7 @@ python3 bench/run.py --scenario resume
 python3 bench/run.py --scenario h2   # needs node (built-in http2 module)
 python3 bench/run.py --scenario mirror
 python3 bench/run.py --scenario tamper
+python3 bench/run.py --scenario connections   # four downloads, per-IP ceilings
 ```
 
 Results land in `bench/results/latest.md` and a timestamped JSON next to it.
@@ -88,6 +89,50 @@ implies a connection count. A client that puts every segment on one socket is
 capped at that socket's share; a client that opens one socket per stream matches
 the 16-connection control. The row is the only place h1 and h2 disagree, and the
 connection count reported next to it comes from the server, not the client.
+
+**connections** — four 32 MB downloads handed to one client against an origin that
+caps connections per address, at 0, 32, 16 and 8. The origin refuses the excess
+the way an edge does: `SO_LINGER` and an immediate close, so the client sees a
+reset rather than a queue. `aria2c -x16 -s16` runs four separate processes, which
+is what a user does with it.
+
+This is the scenario a fixed connection count cannot pass. At a ceiling of 16 the
+engine with a hard 16-per-task limit fails two of four downloads: the retry budget
+is spent on connections the server had already refused. At 8 it fails more. Raise
+the fixed limit instead and a host with no ceiling is left half idle — 64
+connections are four times faster than 16 there. The engine therefore measures:
+it starts by meeting demand, and the first refusal switches it to paced growth with
+a limit derived from how many connections the host just accepted.
+
+| ceiling | kestrem | aria2 |
+| --- | --- | --- |
+| none | 4.08 s, 4/4 | 3.98 s, 4/4 |
+| 32 | 8.05 s, 4/4 | 63.94 s, 4/4 |
+| 16 | 16.08 s, 4/4 | 63.90 s, 3/4 |
+| 8 | 32.24 s, 4/4 | 63.93 s, 2/4 |
+
+The walls are set by the ceiling, not by the client: at 16 the host gives at most
+8 MiB/s, so 128 MB cannot finish faster than 16 s, and 32.2 s at a ceiling of 8 is
+the floor plus the retries the refusals cost. The point of the table is that every
+kestrem row ends with all four files hash-verified, and two of the aria2 rows never
+get there.
+
+Three things this scenario caught, all of them wrong in the first implementation:
+
+- Growth on every blocked worker let 48 queued workers raise the limit from 16 to
+  64 in one millisecond, before a single refusal came back. Shrinking by three
+  quarters then landed at 48 — still three times the real ceiling.
+- Shrinking on every refusal turned one burst of nine refusals into nine successive
+  halvings, taking a budget of 17 down to 1-2 while the host was still serving
+  eight. The engine then stalled on a ceiling it should have settled under.
+- Clamping the in-flight count to the new limit made the counter disagree with the
+  sockets actually open, so the engine kept hammering: 188 refusals at a ceiling of
+  eight with the budget reading 1.
+
+A fourth was in the waiting itself: a blocked worker only woke when a slot was
+released, so a worker one slot short of demand slept for a whole segment — 4 s —
+before it could ask to grow. It now re-checks every 100 ms, which is the difference
+between 12.0 s and 8.6 s at a ceiling of exactly 32.
 
 **resume** — download, `SIGKILL` at 25% of *bytes served*, restart with the same
 command, and count how many bytes the origin had to send twice. Waste of 0%

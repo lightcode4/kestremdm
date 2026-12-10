@@ -1,0 +1,99 @@
+{
+  "generated": "2026-12-10 14:24 UTC",
+  "host": "Darwin arm64",
+  "kestrem_version": "kestrem 0.3.0",
+  "aria2_version": "aria2 version 1.37.0",
+  "scenarios": [
+    {
+      "scenario": "connections",
+      "title": "Four downloads against a per-IP connection ceiling",
+      "size_mb": 32,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 1,
+      "rows": [
+        {
+          "ceiling": null,
+          "tool": "kestrem",
+          "seconds": 4.1,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 0,
+          "note": "4 tasks queued, 4 at a time per host"
+        },
+        {
+          "ceiling": null,
+          "tool": "aria2",
+          "seconds": 3.97,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 0,
+          "note": "4 downloads, 16 connections each, no queue"
+        },
+        {
+          "ceiling": 32,
+          "tool": "kestrem",
+          "seconds": 8.05,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 56,
+          "note": "4 tasks queued, 4 at a time per host"
+        },
+        {
+          "ceiling": 32,
+          "tool": "aria2",
+          "seconds": 63.9,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 56,
+          "note": "4 downloads, 16 connections each, no queue"
+        },
+        {
+          "ceiling": 16,
+          "tool": "kestrem",
+          "seconds": 16.1,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 68,
+          "note": "4 tasks queued, 4 at a time per host"
+        },
+        {
+          "ceiling": 16,
+          "tool": "aria2",
+          "seconds": 63.91,
+          "ok_count": 3,
+          "tasks": 4,
+          "verified": false,
+          "refused": 68,
+          "note": "4 downloads, 16 connections each, no queue"
+        },
+        {
+          "ceiling": 8,
+          "tool": "kestrem",
+          "seconds": 32.24,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 76,
+          "note": "4 tasks queued, 4 at a time per host"
+        },
+        {
+          "ceiling": 8,
+          "tool": "aria2",
+          "seconds": 63.91,
+          "ok_count": 2,
+          "tasks": 4,
+          "verified": false,
+          "refused": 76,
+          "note": "4 downloads, 16 connections each, no queue"
+        }
+      ]
+    }
+  ]
+}

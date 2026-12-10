@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod connpool;
 pub mod grabber;
 pub mod hash;
+pub mod hostbudget;
 pub mod mirrors;
 pub mod models;
 pub mod diagnose;
@@ -28,6 +29,7 @@ use reqwest::Client;
 use rss::{fetch_feed_entries, RssFeed};
 use rules::{default_rules, match_rule, run_post_pipeline, RoutingRule};
 use updater::{check_for_update, UpdateCheckResult};
+use hostbudget::HostBudget;
 use segment::{
     build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker,
     sanitize_filename,
@@ -73,6 +75,10 @@ pub struct DownloadEngine {
     sidecars: SidecarStatus,
     schedule_notify: Arc<Notify>,
     telemetry_tx: broadcast::Sender<TelemetrySnapshot>,
+    /// One connection budget per host, shared by every task downloading from it.
+    /// Four tasks that each open sixteen sockets get one host's worth of trouble
+    /// otherwise, and a per-IP ceiling turns that into failed downloads.
+    host_budgets: Arc<RwLock<HashMap<String, Arc<HostBudget>>>>,
 }
 
 /// Where the desktop app and the daemon keep their database. A one-shot CLI
@@ -285,6 +291,7 @@ impl DownloadEngine {
             sidecars: detect_sidecars(),
             schedule_notify: Arc::new(Notify::new()),
             telemetry_tx,
+            host_budgets: Arc::new(RwLock::new(HashMap::new())),
         };
 
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -411,6 +418,27 @@ impl DownloadEngine {
         self.telemetry_tx.subscribe()
     }
 
+    /// The connection budget for a host, created on first use.
+    async fn budget_for(&self, host: &str) -> Arc<HostBudget> {
+        let key = if host.is_empty() { "unknown" } else { host };
+        {
+            let guard = self.host_budgets.read().await;
+            if let Some(b) = guard.get(key) {
+                return b.clone();
+            }
+        }
+        let mut guard = self.host_budgets.write().await;
+        guard
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(HostBudget::new()))
+            .clone()
+    }
+
+    /// How many connections the engine is currently willing to open to a host.
+    pub async fn host_connection_limit(&self, host: &str) -> u32 {
+        self.budget_for(host).await.limit()
+    }
+
     pub async fn probe(&self, url: &str) -> Result<UrlProbeResult, String> {
         probe_url(&self.client, url, &HashMap::new()).await
     }
@@ -503,6 +531,17 @@ impl DownloadEngine {
             .filter_map(|d| diagnose::diagnose(d, &ctx).map(|v| (d.id.clone(), v)))
             .collect();
 
+        let mut host_budgets = HashMap::new();
+        for (host, b) in self.host_budgets.read().await.iter() {
+            host_budgets.insert(
+                host.clone(),
+                models::HostBudgetView {
+                    limit: b.limit(),
+                    in_flight: b.in_flight(),
+                },
+            );
+        }
+
         TelemetrySnapshot {
             total_speed_bps,
             active_downloads,
@@ -525,6 +564,7 @@ impl DownloadEngine {
             rss_feeds: self.rss_feeds.read().await.clone(),
             downloads,
             diagnoses,
+            host_budgets,
         }
     }
 
@@ -1157,6 +1197,10 @@ impl DownloadEngine {
         // One health record per distinct URL, shared by every worker, so a host
         // that just reset a connection is skipped by the other fifteen too.
         let mirror_health = Arc::new(mirrors::MirrorHealth::new(url_pool.len()));
+        // Shared by every task on this host, not just this one: the ceiling a CDN
+        // enforces is per client address, so sixteen connections per task and four
+        // tasks is one budget, not four.
+        let budget = self.budget_for(&task.host).await;
         // With somewhere else to go, a URL that fails does not deserve five
         // retries: rotate first, and only spend the full budget when there is no
         // alternative. A dead mirror then costs one short delay, not four seconds.
@@ -1169,6 +1213,7 @@ impl DownloadEngine {
         for i in 0..task.segments.len() {
             let client = self.client.clone();
             let urls = url_pool.clone();
+            let budget = budget.clone();
             let dest = task.destination.clone();
             let segs = shared_segs.clone();
             let hdrs = extra_headers.clone();
@@ -1178,8 +1223,8 @@ impl DownloadEngine {
             let health = mirror_health.clone();
             handles.push(tokio::spawn(async move {
                 run_segment_worker(
-                    client, pool, urls, health, &dest, i, segs, hdrs, limiter, tok, use_range,
-                    retry_budget,
+                    client, pool, urls, health, budget, &dest, i, segs, hdrs, limiter, tok,
+                    use_range, retry_budget,
                 )
                     .await
             }));

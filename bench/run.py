@@ -59,11 +59,15 @@ def free_port() -> int:
 
 
 class Origin:
-    def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int, straggler: bool):
+    def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int, straggler: bool,
+                 max_conns: int = 0):
         self.size_mb = size_mb
         self.per_conn_mbs = per_conn_mbs
         self.latency_ms = latency_ms
         self.straggler = straggler
+        # A per-IP connection ceiling, the way a CDN edge enforces one: the extra
+        # connections are reset, not queued.
+        self.max_conns = max_conns
         self.proc = None
         self.info = {}
 
@@ -79,6 +83,8 @@ class Origin:
         ]
         if self.straggler:
             cmd.append("--straggler")
+        if self.max_conns:
+            cmd += ["--max-conns", str(self.max_conns)]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         line = self.proc.stdout.readline()
         if not line:
@@ -941,6 +947,171 @@ def run_mirror_scenario(size_mb, per_conn, latency, timeout, reps=1):
     }
 
 
+def run_kestrem_batch(url, workdir: Path, timeout: float, tasks: int = 4):
+    """Four downloads handed to one daemon at once.
+
+    This is the shape the desktop app has: one engine, one queue, several files.
+    Run as four separate processes it would be four uncoordinated clients, which
+    is a different (and easier) problem.
+    """
+    import http.client
+
+    workdir.mkdir(parents=True, exist_ok=True)
+    home = workdir / "home"
+    (home / "Downloads").mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        leftover = Path(str(workdir) + ".sqlite" + suffix)
+        if leftover.exists():
+            leftover.unlink()
+
+    env = kestrem_env(workdir)
+    env["HOME"] = str(home)
+    port = free_port()
+    cpu0 = child_cpu()
+    daemon = subprocess.Popen(
+        [str(KESTREM), "--daemon", "--port", str(port), "--bind", "127.0.0.1", "--json"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env,
+    )
+    try:
+        boot = json.loads(daemon.stdout.readline())
+        token = boot["token"]
+
+        def call(path, payload=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            body = None if payload is None else json.dumps(payload)
+            conn.request("GET" if body is None else "POST", path, body=body,
+                         headers={"X-Kestrem-Token": token, "Content-Type": "application/json"})
+            return json.loads(conn.getresponse().read())
+
+        started = time.perf_counter()
+        for i in range(tasks):
+            call("/api/download", {"url": url, "filename": f"batch{i}.bin", "segments": 16})
+        deadline = started + timeout
+        while time.perf_counter() < deadline:
+            snap = call("/api/snapshot")
+            if len(snap["downloads"]) == tasks and all(
+                d["status"] in ("completed", "failed") for d in snap["downloads"]
+            ):
+                break
+            time.sleep(0.05)
+        seconds = time.perf_counter() - started
+        cpu = child_cpu() - cpu0
+        snap = call("/api/snapshot")
+    except subprocess.TimeoutExpired:
+        return {"seconds": None, "ok_count": 0, "verified": False, "note": "timed out"}
+    finally:
+        daemon.kill()
+        daemon.wait(timeout=5)
+
+    done = snap["downloads"]
+    ok_count = sum(1 for d in done if d["status"] == "completed")
+    verified = ok_count == tasks and all(
+        Path(d["destination"]).exists() and sha256_of(Path(d["destination"])) == d["expectedSha256"]
+        for d in done
+    ) if all(d.get("expectedSha256") for d in done) else ok_count == tasks
+    return {
+        "seconds": seconds,
+        "ok_count": ok_count,
+        "verified": verified,
+        "cpu": cpu,
+        "note": f"{tasks} tasks queued, {snap.get('queueConfig', {}).get('maxPerHost', '?')} at a time per host",
+    }
+
+
+def run_aria2_batch(url, workdir: Path, timeout: float, tasks: int = 4):
+    if not shutil.which("aria2c"):
+        return {"seconds": None, "ok_count": 0, "verified": False, "note": "not installed"}
+    workdir.mkdir(parents=True, exist_ok=True)
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    procs = []
+    for i in range(tasks):
+        out = workdir / f"aria{i}.bin"
+        procs.append(subprocess.Popen(
+            [
+                "aria2c", "-x16", "-s16", "-k1M", "--file-allocation=none",
+                "--allow-overwrite=true", "--auto-file-renaming=false",
+                "--console-log-level=error", "--summary-interval=0",
+                "--download-result=hide", "--max-tries=1", "--timeout=10",
+                "-d", str(workdir), "-o", out.name, url,
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
+    try:
+        for p in procs:
+            p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        for p in procs:
+            p.kill()
+        return {"seconds": None, "ok_count": 0, "verified": False, "note": "timed out"}
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    ok_count = sum(1 for p in procs if p.returncode == 0)
+    return {
+        "seconds": seconds,
+        "ok_count": ok_count,
+        "verified": ok_count == tasks,
+        "cpu": cpu,
+        "note": f"{tasks} downloads, 16 connections each, no queue",
+    }
+
+
+def run_connections_scenario(size_mb, per_conn, latency, timeout, reps=1):
+    """Four downloads against a host that may cap connections per address.
+
+    A fixed connection count cannot win here. Set it low and a permissive host is
+    left three quarters idle; set it high and a strict host answers the excess with
+    resets until the retry budget is gone and the download fails. The only thing
+    that works on both is measuring what the host will take.
+    """
+    ceilings = [0, 32, 16, 8]
+    rows = []
+    for ceiling in ceilings:
+        runs = {"kestrem": [], "aria2": []}
+        for rep in range(reps):
+            with Origin(size_mb, per_conn, latency, False, max_conns=ceiling) as origin:
+                for tool, fn in (("kestrem", run_kestrem_batch), ("aria2", run_aria2_batch)):
+                    workdir = TMP_ROOT / f"conns-{ceiling or 'off'}-{tool}-{rep}"
+                    shutil.rmtree(workdir, ignore_errors=True)
+                    try:
+                        runs[tool].append(fn(origin.info["url"], workdir, timeout))
+                    except subprocess.TimeoutExpired:
+                        runs[tool].append({"seconds": None, "ok_count": 0,
+                                           "verified": False, "note": "timed out"})
+                refused = origin.stats().get("rejected", 0)
+        for tool, results in runs.items():
+            usable = [r for r in results if r["seconds"] is not None]
+            if not usable:
+                rows.append({"ceiling": ceiling or None, "tool": tool, "seconds": None,
+                             "ok_count": 0, "tasks": 4, "verified": False,
+                             "refused": refused, "note": results[0]["note"]})
+                continue
+            best = sorted(usable, key=lambda r: r["seconds"])[len(usable) // 2]
+            rows.append({
+                "ceiling": ceiling or None,
+                "tool": tool,
+                "seconds": round(best["seconds"], 2),
+                # Worst rep, not the median rep: a client that finishes all four
+                # once and loses one on the next run has not reliably finished.
+                "ok_count": min(r["ok_count"] for r in usable),
+                "tasks": 4,
+                "verified": all(r["verified"] for r in usable),
+                "refused": refused,
+                "note": best["note"],
+            })
+
+    return {
+        "scenario": "connections",
+        "title": "Four downloads against a per-IP connection ceiling",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "straggler": False,
+        "reps": reps,
+        "rows": rows,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # reporting
 # --------------------------------------------------------------------------- #
@@ -980,6 +1151,20 @@ def render_markdown(report) -> str:
             lines.append("thirds of the file again. kestrem compares each segment to the digest it")
             lines.append("recorded while writing, so it keeps the 6 MB that still match and fetches")
             lines.append("the rest.")
+        elif sc["scenario"] == "connections":
+            lines.append("| ceiling | tool | all four done in (s) | completed | refused | verified |")
+            lines.append("| --- | --- | --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                ceiling = r["ceiling"] if r["ceiling"] else "none"
+                seconds = f"{r['seconds']:.2f}" if r["seconds"] is not None else "—"
+                lines.append(
+                    f"| {ceiling} | {r['tool']} | {seconds} | {r['ok_count']}/{r['tasks']} "
+                    f"| {r['refused']} | {'yes' if r['verified'] else 'no'} |"
+                )
+            lines.append("")
+            lines.append("`refused` counts connections the origin reset because the ceiling was")
+            lines.append("already reached. A fixed sixteen is right on one row of this table and")
+            lines.append("wrong on the others; a fixed sixty-four is right on a different row.")
         elif sc["scenario"] == "resume":
             lines.append("| tool | killed at | kept on disk | re-downloaded | ideal remaining | waste | verified |")
             lines.append("| --- | --- | --- | --- | --- | --- | --- |")
@@ -1020,7 +1205,8 @@ def aria2_version() -> str:
 def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
     ap.add_argument("--scenario", default="all",
-                    choices=["all", "segment-cap", "straggler", "resume", "h2", "mirror", "tamper"])
+                    choices=["all", "segment-cap", "straggler", "resume", "h2", "mirror",
+                             "tamper", "connections"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -1059,6 +1245,11 @@ def main():
     if args.scenario in ("all", "mirror"):
         scenarios.append(run_mirror_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "connections"):
+        # Two MiB per segment leaves room for a queue of waiters to be visible at
+        # every ceiling, which is the whole point of the scenario.
+        scenarios.append(run_connections_scenario(
+            max(args.size_mb, 32), args.per_conn, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "resume"):
         scenarios.append(run_resume_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout))
