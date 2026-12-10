@@ -120,11 +120,12 @@ where
                 "--console-log-level=notice",
                 "-d",
                 &dest_dir.to_string_lossy(),
+                "--",
                 uri,
             ]);
         }
         _ => {
-            cmd.args(["download", "-o", &dest_dir.to_string_lossy(), uri]);
+            cmd.args(["download", "-o", &dest_dir.to_string_lossy(), "--", uri]);
         }
     }
 

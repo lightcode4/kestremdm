@@ -2,10 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <title>VortexDM Companion</title>
+    <title>KestremDM Companion</title>
     <style>
       body {
-        width: 300px;
+        width: 340px;
         margin: 0;
         padding: 12px;
         background: #09090b;
@@ -13,8 +13,8 @@
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 12px;
       }
-      .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-      .badge { padding: 2px 6px; border-radius: 4px; border: 1px solid #27272a; font-size: 11px; }
+      .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; }
+      .badge { padding: 2px 6px; border-radius: 4px; border: 1px solid #27272a; font-size: 11px; white-space: nowrap; }
       .ok { color: #34d399; border-color: #065f46; }
       .err { color: #fb7185; border-color: #881337; }
       input[type="text"] {
@@ -30,7 +30,6 @@
         margin: 6px 0 10px;
       }
       button {
-        width: 100%;
         background: #22d3ee;
         color: #09090b;
         border: none;
@@ -41,13 +40,50 @@
         font-family: inherit;
       }
       button:hover { background: #67e8f9; }
+      button:disabled { opacity: .6; cursor: default; }
+      .wide { width: 100%; }
       .muted { color: #a1a1aa; font-size: 11px; }
+      .section { margin: 4px 0 12px; }
+      .section-title { color: #a1a1aa; font-size: 11px; letter-spacing: .06em; margin-bottom: 6px; }
+      .media { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow-y: auto; }
+      .media li {
+        display: flex; align-items: center; gap: 8px;
+        border: 1px solid #27272a; background: #111114; border-radius: 6px;
+        padding: 6px 8px; margin-bottom: 6px;
+      }
+      .kind {
+        flex: none; font-size: 10px; font-weight: 700; padding: 2px 5px; border-radius: 3px;
+        background: #164e63; color: #a5f3fc;
+      }
+      .kind.page { background: #14532d; color: #bbf7d0; }
+      .kind.audio { background: #3b0764; color: #e9d5ff; }
+      .meta { flex: 1; min-width: 0; }
+      .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .sub { color: #71717a; font-size: 10px; margin-top: 2px; }
+      .media button { flex: none; padding: 5px 9px; }
+      .empty { color: #71717a; font-size: 11px; padding: 6px 0; }
+      hr { border: none; border-top: 1px solid #27272a; margin: 10px 0; }
     </style>
   </head>
   <body>
     <div class="row">
-      <strong>KestremDM Bridge</strong>
+      <strong>KestremDM</strong>
       <span id="statusBadge" class="badge err">OFFLINE</span>
+    </div>
+
+    <div class="section">
+      <div class="section-title">VIDEOS ON THIS PAGE</div>
+      <ul id="mediaList" class="media"></ul>
+      <div id="mediaEmpty" class="empty">No videos detected yet. Start playing one, then reopen this popup.</div>
+    </div>
+
+    <div id="feedback" class="muted" style="margin-bottom: 8px;"></div>
+
+    <hr />
+
+    <div class="row">
+      <label for="overlayToggle">Show download button on videos</label>
+      <input id="overlayToggle" type="checkbox" checked />
     </div>
 
     <div class="row">
@@ -60,8 +96,7 @@
       <input id="tokenInput" type="text" placeholder="ks_..." />
     </div>
 
-    <button id="sendTabBtn">Send Current Tab URL to KestremDM</button>
-    <div id="feedback" class="muted" style="margin-top: 8px;"></div>
+    <button id="sendTabBtn" class="wide">Send Current Tab URL to KestremDM</button>
 
     <script src="popup.js"></script>
   </body>

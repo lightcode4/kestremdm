@@ -85,6 +85,10 @@ pub struct DownloadTask {
     #[serde(default)]
     pub headers: HashMap<String, String>,
     pub format_id: Option<String>,
+    /// File stem for stream downloads when the requester named the file (e.g. the page title
+    /// from the browser extension). `None` lets yt-dlp name the file from the video title.
+    #[serde(default)]
+    pub output_name: Option<String>,
     pub matched_rule_id: Option<String>,
     pub pipeline_note: Option<String>,
     pub peers: Option<usize>,
@@ -108,6 +112,10 @@ pub struct AddDownloadRequest {
     #[serde(default)]
     pub headers: HashMap<String, String>,
     pub format_id: Option<String>,
+    /// Force the yt-dlp stream pipeline even when the URL isn't a known stream host
+    /// (e.g. a page with an embedded player detected by the browser extension).
+    #[serde(default)]
+    pub stream: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

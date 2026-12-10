@@ -1,5 +1,7 @@
 use crate::models::{SidecarStatus, StreamFormat, StreamProbeResult};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -78,7 +80,7 @@ pub async fn probe_stream(raw_url: &str) -> Result<StreamProbeResult, String> {
     })?;
 
     let output = Command::new(yt_dlp)
-        .args(["--dump-single-json", "--no-playlist", "--no-warnings", raw_url])
+        .args(["--dump-single-json", "--no-playlist", "--no-warnings", "--", raw_url])
         .output()
         .await
         .map_err(|e| format!("Failed to invoke yt-dlp: {e}"))?;
@@ -172,6 +174,8 @@ pub async fn download_stream<F>(
     raw_url: &str,
     dest_dir: &Path,
     format_id: Option<&str>,
+    headers: &HashMap<String, String>,
+    output_stem: Option<&str>,
     cancel: CancellationToken,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
@@ -183,7 +187,7 @@ where
     })?;
 
     let mut cmd = Command::new(yt_dlp);
-    let out_template = dest_dir.join("%(title)s.%(ext)s");
+    let out_template = dest_dir.join(output_template_name(output_stem));
     cmd.args([
         "--newline",
         "--no-playlist",
@@ -196,12 +200,17 @@ where
     if let Some(fmt) = format_id {
         cmd.args(["-f", fmt]);
     }
+    // Forward the browser's Referer / User-Agent / Cookie so CDNs that check them still serve us.
+    for arg in header_args(headers) {
+        cmd.arg("--add-header").arg(arg);
+    }
     if let Some(ffmpeg) = find_binary("ffmpeg") {
         cmd.args(["--ffmpeg-location", &ffmpeg.to_string_lossy()]);
         cmd.args(["--merge-output-format", "mp4"]);
     }
 
-    cmd.arg(raw_url);
+    // `--` ends option parsing so a URL beginning with `-` can never be read as a flag.
+    cmd.arg("--").arg(raw_url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
@@ -213,6 +222,27 @@ where
         .take()
         .ok_or_else(|| "Failed to capture yt-dlp stdout".to_string())?;
     let mut reader = BufReader::new(stdout).lines();
+
+    // Drain stderr concurrently: an unread pipe fills up and blocks yt-dlp. Keep the tail for errors.
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let line = line.trim().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(mut t) = tail.lock() {
+                    if t.len() == 5 {
+                        t.pop_front();
+                    }
+                    t.push_back(line);
+                }
+            }
+        });
+    }
 
     loop {
         tokio::select! {
@@ -240,10 +270,43 @@ where
         .map_err(|e| format!("yt-dlp wait failed: {e}"))?;
 
     if !status.success() {
-        return Err(format!("yt-dlp exited with status {status}"));
+        let detail = stderr_tail
+            .lock()
+            .ok()
+            .and_then(|t| t.iter().rev().find(|l| l.contains("ERROR")).or(t.back()).cloned());
+        return Err(match detail {
+            Some(d) => format!("yt-dlp failed ({status}): {d}"),
+            None => format!("yt-dlp exited with status {status}"),
+        });
     }
 
     Ok(dest_dir.to_path_buf())
+}
+
+/// yt-dlp output template: the requested stem (with `%` escaped for yt-dlp's template syntax),
+/// or the video's own title.
+pub fn output_template_name(output_stem: Option<&str>) -> String {
+    match output_stem.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(stem) => format!("{}.%(ext)s", stem.replace('%', "%%")),
+        None => "%(title)s.%(ext)s".to_string(),
+    }
+}
+
+/// `Name:Value` pairs for `--add-header`, skipping anything that could smuggle extra headers.
+pub fn header_args(headers: &HashMap<String, String>) -> Vec<String> {
+    let mut out: Vec<String> = headers
+        .iter()
+        .filter(|(k, v)| {
+            let k = k.trim();
+            !k.is_empty()
+                && !k.contains(':')
+                && !k.contains(['\r', '\n'])
+                && !v.contains(['\r', '\n'])
+        })
+        .map(|(k, v)| format!("{}:{}", k.trim(), v.trim()))
+        .collect();
+    out.sort();
+    out
 }
 
 pub fn parse_progress_line(line: &str) -> Option<StreamProgress> {
