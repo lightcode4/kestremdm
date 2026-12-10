@@ -52,6 +52,12 @@ escapes the penalty, which is exactly what work-stealing is supposed to exploit.
 command, and count how many bytes the origin had to send twice. Waste of 0%
 means the partial file was reused; waste near 100% means it started over.
 
+One correction to the first version of these numbers: the commit that
+introduced this harness also claimed 16 segments had only bought about four
+connections. That was a small-file artifact — fixed per-request overhead
+dominating a short run — not a connection ceiling. At steady state 16 segments
+do reach the `curl x16` line, and the per-connection cap row above shows it.
+
 ## Verifying
 
 Every completed run is hashed and compared against the origin's digest. A
