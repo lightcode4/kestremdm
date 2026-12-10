@@ -25,6 +25,9 @@ jobs:
             args: ''
 
     runs-on: ${{ matrix.platform }}
+    env:
+      # Empty unless the repository defines the secret; used to gate signing.
+      WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -51,6 +54,29 @@ jobs:
       - name: Run Rust engine tests
         run: cargo test -p kestrem-engine
 
+      # Tauri signs every .exe it emits through bundle.windows.signCommand, so the
+      # installer and the binaries inside it are both signed before packaging.
+      # Without the secret this step is skipped and the build stays unsigned.
+      - name: Configure Windows code signing
+        id: winsign
+        if: matrix.platform == 'windows-latest' && env.WINDOWS_CERTIFICATE_BASE64 != ''
+        shell: pwsh
+        run: |
+          $signCommand = 'pwsh -NoProfile -ExecutionPolicy Bypass -File "' +
+            (Join-Path $env:GITHUB_WORKSPACE 'packaging\windows\sign.ps1') + '" %1'
+          $cfg = @{
+            bundle = @{
+              windows = @{
+                digestAlgorithm = 'sha256'
+                timestampUrl    = 'http://timestamp.digicert.com'
+                signCommand     = $signCommand
+              }
+            }
+          } | ConvertTo-Json -Depth 8
+          $cfg | Out-File -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/tauri.win-sign.json" -Encoding utf8
+          Write-Host $cfg
+          "flag=--config src-tauri/tauri.win-sign.json" >> $env:GITHUB_OUTPUT
+
       - name: Build Tauri bundles
         uses: tauri-apps/tauri-action@v0
         env:
@@ -61,14 +87,48 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           projectPath: app
           tagName: v__VERSION__
           releaseName: 'KestremDM v__VERSION__'
-          releaseBody: 'KestremDM — Cross-platform Telemetry Pro Internet Download Manager.'
+          releaseBody: 'KestremDM — segmented download manager with verified, resumable transfers. Every byte, accounted for.'
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ steps.winsign.outputs.flag }}
+
+      # Publish checksums so a download can be verified independently of the
+      # signature. Never blocks a release; it is evidence, not a gate.
+      - name: Record artifact checksums
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path app/src-tauri/target/release/bundle -Recurse -Include *.exe, *.msi -ErrorAction SilentlyContinue
+          if (-not $files) { Write-Host 'No Windows bundles found.'; exit 0 }
+          "Artifact, SHA256, Signature" | Out-File -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/checksums-windows.csv" -Encoding utf8
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1)
+          foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash
+            $signed = 'NOT SIGNED'
+            if ($signtool) {
+              & $signtool verify /pa /q $f.FullName *> $null
+              if ($LASTEXITCODE -eq 0) { $signed = 'Authenticode OK' }
+            }
+            "$($f.Name), $hash, $signed" | Tee-Object -Append -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/checksums-windows.csv"
+          }
+
+      - name: Upload checksums
+        if: matrix.platform == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-checksums
+          path: app/src-tauri/checksums-windows.csv
+          if-no-files-found: ignore
 
   package-extension:
     runs-on: ubuntu-latest

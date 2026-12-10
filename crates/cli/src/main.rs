@@ -1,32 +1,163 @@
+//! `kestrem` — the same Rust engine as the desktop app, from a terminal.
+//!
+//! Exit codes are part of the interface, so scripts can tell what happened:
+//!   0  the download finished
+//!   1  the download or the daemon failed
+//!   2  the arguments were wrong
+
 use std::collections::HashMap;
 use std::env;
+use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
 use kestrem_engine::bridge::spawn_daemon_server;
 use kestrem_engine::models::{AddDownloadRequest, DownloadStatus};
 use kestrem_engine::native_host;
 use kestrem_engine::DownloadEngine;
+use serde_json::json;
+
+const EXIT_OK: i32 = 0;
+const EXIT_FAILED: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+
+const USAGE: &str = "\
+kestrem — segmented download manager (the KestremDM engine, headless)
+
+USAGE
+    kestrem <url> [segments] [output_dir] [--json]
+    kestrem --daemon [--port 9421] [--bind 0.0.0.0] [--json]
+    kestrem --register-native-host
+    kestrem --help | --version
+
+ARGS
+    <url>           http(s), ftp, or magnet:?xt=... link
+    [segments]      parallel connections for http(s), 1-32 (default: 16)
+    [output_dir]    where to save it (default: engine default folder)
+
+OPTIONS
+    --json          emit newline-delimited JSON events instead of a live line
+    --daemon        run the headless server + remote web console
+    --port <n>      daemon port (default 9421)
+    --bind <addr>   daemon bind address (default 0.0.0.0)
+    -h, --help      print this
+    -V, --version   print the version
+
+EXIT CODES
+    0  finished          1  failed          2  bad arguments
+
+EXAMPLES
+    kestrem https://ash-speed.hetzner.com/100MB.bin 16
+    kestrem magnet:?xt=urn:btih:... --json | jq -r '.percent // empty'
+    kestrem --daemon --port 9421
+";
+
+fn usage(code: i32) -> ! {
+    if code == EXIT_OK {
+        println!("{USAGE}");
+    } else {
+        eprintln!("{USAGE}");
+    }
+    std::process::exit(code);
+}
+
+fn die_usage(msg: &str) -> ! {
+    eprintln!("kestrem: {msg}\n");
+    eprintln!("Try 'kestrem --help'.");
+    std::process::exit(EXIT_USAGE);
+}
+
+/// Progress events should not be a firehose, but a timeout should still surface.
+fn should_emit_json(last: &mut Instant, status: DownloadStatus) -> bool {
+    let now = Instant::now();
+    let due = now.duration_since(*last) >= Duration::from_millis(250);
+    let terminal = matches!(
+        status,
+        DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Verifying
+    );
+    if due || terminal {
+        *last = now;
+        true
+    } else {
+        false
+    }
+}
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+
     // Launched by the browser as the extension's native-messaging host.
     if native_host::is_native_host_invocation(&args) {
         std::process::exit(native_host::run_native_host());
     }
-    if args.is_empty() {
-        eprintln!("Usage:");
-        eprintln!("  kestrem <url> [segments] [output_dir]");
-        eprintln!("  kestrem --daemon [--port 9421] [--bind 0.0.0.0]");
-        eprintln!("  kestrem --register-native-host   # pair the browser extension with this binary");
-        std::process::exit(1);
+
+    let mut json_out = false;
+    let mut daemon = false;
+    let mut register = false;
+    let mut port: u16 = 9421;
+    let mut bind = "0.0.0.0".to_string();
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => usage(EXIT_OK),
+            "-V" | "--version" => {
+                println!("kestrem {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(EXIT_OK);
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--daemon" => {
+                daemon = true;
+                i += 1;
+            }
+            "--register-native-host" => {
+                register = true;
+                i += 1;
+            }
+            "--port" => {
+                let Some(v) = args.get(i + 1) else {
+                    die_usage("--port needs a number");
+                };
+                port = match v.parse() {
+                    Ok(p) => p,
+                    Err(_) => die_usage(&format!("--port is not a valid port: {v}")),
+                };
+                i += 2;
+            }
+            "--bind" => {
+                let Some(v) = args.get(i + 1) else {
+                    die_usage("--bind needs an address");
+                };
+                bind = v.clone();
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                die_usage(&format!("unknown option: {other}"));
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+        }
     }
 
-    if args[0] == "--register-native-host" {
-        let exe = env::current_exe().expect("cannot resolve current executable");
+    if register {
+        let exe = match env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("kestrem: cannot resolve current executable: {e}");
+                std::process::exit(EXIT_FAILED);
+            }
+        };
         let results = native_host::register_native_host(&exe);
         if results.is_empty() {
             eprintln!("No supported browsers found (Chrome, Chromium, Brave, Edge, Arc, Vivaldi).");
-            std::process::exit(1);
+            std::process::exit(EXIT_FAILED);
         }
         let mut failed = false;
         for r in results {
@@ -34,54 +165,85 @@ async fn main() {
                 println!("✓ {:<12} {}", r.browser, r.location);
             } else {
                 failed = true;
-                println!("✗ {:<12} {} ({})", r.browser, r.location, r.error.unwrap_or_default());
+                println!(
+                    "✗ {:<12} {} ({})",
+                    r.browser,
+                    r.location,
+                    r.error.unwrap_or_default()
+                );
             }
         }
-        println!("Allowed extension IDs: {}", native_host::ALLOWED_EXTENSION_IDS.join(", "));
-        std::process::exit(if failed { 1 } else { 0 });
+        println!(
+            "Allowed extension IDs: {}",
+            native_host::ALLOWED_EXTENSION_IDS.join(", ")
+        );
+        std::process::exit(if failed { EXIT_FAILED } else { EXIT_OK });
     }
 
-    if args[0] == "--daemon" {
-        let mut port: u16 = 9421;
-        let mut bind = "0.0.0.0".to_string();
-        let mut i = 1;
-        while i < args.len() {
-            if args[i] == "--port" && i + 1 < args.len() {
-                port = args[i + 1].parse().unwrap_or(9421);
-                i += 2;
-            } else if args[i] == "--bind" && i + 1 < args.len() {
-                bind = args[i + 1].clone();
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-
+    if daemon {
         let data_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("kestremdm");
         let db_path = data_dir.join("kestremdm.sqlite");
-        let engine = DownloadEngine::new(Some(db_path), None)
-            .expect("Failed to initialize KestremDM daemon");
+        let engine = match DownloadEngine::new(Some(db_path), None) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("kestrem: failed to initialize the daemon: {e}");
+                std::process::exit(EXIT_FAILED);
+            }
+        };
         let snap = engine.snapshot().await;
         spawn_daemon_server(engine.clone(), bind.clone(), port, snap.bridge_token.clone());
 
-        println!("KestremDM Headless Daemon listening on http://{bind}:{port}");
-        println!("Remote Web Console: http://127.0.0.1:{port}/");
-        println!("Auth Token (X-Kestrem-Token): {}", snap.bridge_token);
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "event": "daemon",
+                    "url": format!("http://{bind}:{port}/"),
+                    "local_url": format!("http://127.0.0.1:{port}/"),
+                    "token": snap.bridge_token,
+                })
+            );
+        } else {
+            println!("KestremDM Headless Daemon listening on http://{bind}:{port}");
+            println!("Remote Web Console: http://127.0.0.1:{port}/");
+            println!("Auth Token (X-Kestrem-Token): {}", snap.bridge_token);
+        }
+
         let _ = tokio::signal::ctrl_c().await;
-        println!("\nShutting down KestremDM daemon...");
+        if !json_out {
+            println!("\nShutting down KestremDM daemon...");
+        }
         return;
     }
 
-    let url = args[0].clone();
-    let segments = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(16);
-    let destination_dir = args.get(2).map(PathBuf::from);
+    if positional.is_empty() {
+        die_usage("no URL given");
+    }
 
-    let engine = DownloadEngine::new(None, destination_dir.clone())
-        .expect("Failed to initialize KestremDM engine");
+    let url = positional[0].clone();
+    let segments = match positional.get(1) {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=32).contains(&n) => n,
+            _ => die_usage(&format!("segments must be a whole number from 1 to 32, got {raw}")),
+        },
+        None => 16,
+    };
+    let destination_dir = positional.get(2).map(PathBuf::from);
 
-    println!("Probing {url}...");
+    let engine = match DownloadEngine::new(None, destination_dir.clone()) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("kestrem: failed to initialize the engine: {e}");
+            std::process::exit(EXIT_FAILED);
+        }
+    };
+
+    if !json_out {
+        eprintln!("Probing {url}...");
+    }
+
     let task = match engine
         .add_download(AddDownloadRequest {
             url,
@@ -98,29 +260,74 @@ async fn main() {
     {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
+            if json_out {
+                println!("{}", json!({ "event": "failed", "error": e }));
+            } else {
+                eprintln!("Error: {e}");
+            }
+            std::process::exit(EXIT_FAILED);
         }
     };
 
-    println!(
-        "Downloading {} -> {} ({} segments, resumable={})",
-        task.filename,
-        task.destination.display(),
-        task.segments.len(),
-        task.resumable
-    );
+    if json_out {
+        println!(
+            "{}",
+            json!({
+                "event": "started",
+                "filename": task.filename,
+                "destination": task.destination.display().to_string(),
+                "segments": task.segments.len(),
+                "resumable": task.resumable,
+                "total_bytes": task.total_bytes,
+            })
+        );
+    } else {
+        println!(
+            "Downloading {} -> {} ({} segments, resumable={})",
+            task.filename,
+            task.destination.display(),
+            task.segments.len(),
+            task.resumable
+        );
+    }
+
+    // A pipe is not a terminal: newline-separated updates beat thousands of \r frames.
+    let interactive = std::io::stdout().is_terminal();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
 
     let mut rx = engine.subscribe_telemetry();
     while let Ok(snap) = rx.recv().await {
-        if let Some(t) = snap.downloads.iter().find(|d| d.id == task.id) {
-            let speed_mb = t.speed_bps as f64 / (1024.0 * 1024.0);
-            let done_mb = t.downloaded_bytes as f64 / (1024.0 * 1024.0);
-            let total_str = t
-                .total_bytes
-                .map(|b| format!("{:.2} MB", b as f64 / (1024.0 * 1024.0)))
-                .unwrap_or_else(|| "?".into());
+        let Some(t) = snap.downloads.iter().find(|d| d.id == task.id) else {
+            continue;
+        };
+        let done_mb = t.downloaded_bytes as f64 / (1024.0 * 1024.0);
+        let total_str = t
+            .total_bytes
+            .map(|b| format!("{:.2} MB", b as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "?".into());
+        let speed_mb = t.speed_bps as f64 / (1024.0 * 1024.0);
+        let stolen = t.segments.iter().filter(|s| s.stolen).count();
+        let pct = t.total_bytes.filter(|b| *b > 0).map(|b| {
+            ((t.downloaded_bytes as f64 / b as f64) * 100.0).clamp(0.0, 100.0)
+        });
 
+        if json_out {
+            if should_emit_json(&mut last_emit, t.status) {
+                println!(
+                    "{}",
+                    json!({
+                        "event": "progress",
+                        "status": t.status,
+                        "downloaded_bytes": t.downloaded_bytes,
+                        "total_bytes": t.total_bytes,
+                        "speed_bps": t.speed_bps,
+                        "percent": pct,
+                        "segments": t.segments.len(),
+                        "stolen": stolen,
+                    })
+                );
+            }
+        } else if interactive {
             print!(
                 "\r[{:?}] {:.2} MB / {} | {:.2} MB/s | {} segs ({} stolen)   ",
                 t.status,
@@ -128,20 +335,49 @@ async fn main() {
                 total_str,
                 speed_mb,
                 t.segments.len(),
-                t.segments.iter().filter(|s| s.stolen).count()
+                stolen
             );
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        } else if should_emit_json(&mut last_emit, t.status) {
+            println!(
+                "[{:?}] {:.2} MB / {} | {:.2} MB/s | {} segs ({} stolen)",
+                t.status,
+                done_mb,
+                total_str,
+                speed_mb,
+                t.segments.len(),
+                stolen
+            );
+        }
 
-            if t.status == DownloadStatus::Completed {
-                println!(
-                    "\nDone! SHA-256: {}",
-                    t.sha256.as_deref().unwrap_or("n/a")
-                );
-                break;
+        match t.status {
+            DownloadStatus::Completed => {
+                let sha = t.sha256.as_deref().unwrap_or("n/a");
+                if json_out {
+                    println!(
+                        "{}",
+                        json!({
+                            "event": "completed",
+                            "path": t.destination.display().to_string(),
+                            "sha256": t.sha256,
+                        })
+                    );
+                } else {
+                    println!("\nDone! SHA-256: {sha}");
+                }
+                std::process::exit(EXIT_OK);
             }
-            if t.status == DownloadStatus::Failed {
-                eprintln!("\nFailed: {}", t.error.as_deref().unwrap_or("unknown"));
-                std::process::exit(1);
+            DownloadStatus::Failed => {
+                let err = t.error.as_deref().unwrap_or("unknown");
+                if json_out {
+                    println!("{}", json!({ "event": "failed", "error": err }));
+                } else {
+                    eprintln!("\nFailed: {err}");
+                }
+                std::process::exit(EXIT_FAILED);
             }
+            _ => {}
         }
     }
 }

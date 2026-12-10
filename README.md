@@ -89,3 +89,21 @@ cargo run -p kestrem-cli -- --daemon --port 9421
 # Run Tauri desktop app in dev mode
 cd app && npm install && npm run tauri dev
 ```
+
+### Scriptable CLI
+
+The binary is `kestrem`. It reports progress as newline-delimited JSON with
+`--json`, and its exit codes are stable: `0` finished, `1` failed, `2` bad
+arguments.
+
+```bash
+kestrem --help                                   # usage, options, exit codes
+kestrem --version
+kestrem https://host/file.iso 16 --json | jq -r '.percent // empty'
+kestrem https://host/file.iso 16 ~/Downloads     # url, segments, destination
+```
+
+A finished transfer prints the file path and its SHA-256 on the `completed`
+event, so a pipeline can verify the artifact without a second pass. Windows
+binaries are Authenticode-signed in CI when a certificate is configured — see
+[docs/SIGNING.md](docs/SIGNING.md).
