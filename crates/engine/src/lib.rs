@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod grabber;
 pub mod hash;
 pub mod models;
+pub mod diagnose;
 pub mod native_host;
 pub mod rss;
 pub mod rules;
@@ -346,6 +347,16 @@ impl DownloadEngine {
             }
         }
 
+        let ctx = diagnose::DiagnoseContext {
+            speed_limit_bps: self.limiter.limit_bps(),
+            call_mode: self.call_mode.load(Ordering::Relaxed),
+            active_downloads,
+        };
+        let diagnoses = downloads
+            .iter()
+            .filter_map(|d| diagnose::diagnose(d, &ctx).map(|v| (d.id.clone(), v)))
+            .collect();
+
         TelemetrySnapshot {
             total_speed_bps,
             active_downloads,
@@ -367,6 +378,7 @@ impl DownloadEngine {
             rules: self.rules.read().await.clone(),
             rss_feeds: self.rss_feeds.read().await.clone(),
             downloads,
+            diagnoses,
         }
     }
 
@@ -454,6 +466,7 @@ impl DownloadEngine {
                         completed: false,
                         retries: 0,
                         stolen: false,
+                        ..Default::default()
                     })
                     .collect(),
                 headers: req.headers,
@@ -516,6 +529,7 @@ impl DownloadEngine {
                     completed: false,
                     retries: 0,
                     stolen: false,
+                    ..Default::default()
                 }],
                 headers: req.headers,
                 format_id: req.format_id,
@@ -554,6 +568,7 @@ impl DownloadEngine {
                     completed: false,
                     retries: 0,
                     stolen: false,
+                    ..Default::default()
                 }],
             };
 

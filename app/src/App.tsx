@@ -9,6 +9,7 @@ import type {
   RoutingRule,
   RssFeed,
   StreamFormat,
+  Bottleneck,
   StreamProbeResult,
   TelemetrySnapshot,
   UpdateCheckResult,
@@ -95,7 +96,29 @@ const EMPTY_SNAPSHOT: TelemetrySnapshot = {
   rules: [],
   rssFeeds: [],
   downloads: [],
+  diagnoses: {},
 };
+
+// Cause → colour: amber for limits you chose or can work around, rose for problems,
+// emerald when nothing on this side is holding the download back.
+const BOTTLENECK_STYLE: Record<Bottleneck, { label: string; tone: string }> = {
+  speedCap: { label: 'Your speed cap', tone: 'text-amber-400 border-amber-400/50' },
+  callMode: { label: 'Call Mode', tone: 'text-amber-400 border-amber-400/50' },
+  disk: { label: 'Disk', tone: 'text-rose-400 border-rose-400/50' },
+  serverPushback: { label: 'Server errors', tone: 'text-rose-400 border-rose-400/50' },
+  singleConnection: { label: 'No range support', tone: 'text-amber-400 border-amber-400/50' },
+  perConnectionCap: { label: 'Per-connection cap', tone: 'text-amber-400 border-amber-400/50' },
+  slowServer: { label: 'Slow server', tone: 'text-amber-400 border-amber-400/50' },
+  network: { label: 'Your connection', tone: 'text-emerald-400 border-emerald-400/50' },
+  measuring: { label: 'Measuring', tone: 'text-zinc-400 border-zinc-700' },
+};
+
+function segmentColor(s: { completed: boolean; stolen: boolean; retries: number }): string {
+  if (s.completed) return 'bg-emerald-400';
+  if (s.retries > 0) return 'bg-rose-400';
+  if (s.stolen) return 'bg-amber-400';
+  return 'bg-cyan-400';
+}
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<TelemetrySnapshot>(EMPTY_SNAPSHOT);
@@ -1038,64 +1061,139 @@ export default function App() {
             <div className="space-y-4">
               <div className="border-b border-zinc-800 pb-3">
                 <div className="text-[11px] font-mono text-zinc-400 uppercase">
-                  Segment Inspector
+                  Transfer Inspector
                 </div>
                 <div className="text-sm font-semibold break-all mt-1">{selected.filename}</div>
                 <div className="text-xs font-mono text-zinc-400 mt-1">{selected.host}</div>
               </div>
 
+              {(() => {
+                const dx = snapshot.diagnoses?.[selected.id];
+                if (selected.status !== 'active') return null;
+                if (!dx) {
+                  return selected.kind !== 'http' ? (
+                    <div className="text-[11px] font-mono text-zinc-500">
+                      Speed diagnosis covers direct downloads. {selected.kind === 'stream' ? 'Streams' : 'Torrents'} are
+                      fetched by {selected.kind === 'stream' ? 'yt-dlp' : 'the torrent backend'}.
+                    </div>
+                  ) : null;
+                }
+                const style = BOTTLENECK_STYLE[dx.bottleneck];
+                return (
+                  <section
+                    aria-label="Why this speed"
+                    className="border border-zinc-800 rounded p-3 bg-zinc-950 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-mono text-zinc-400 uppercase">Why this speed</span>
+                      <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${style.tone}`}>
+                        {style.label}
+                      </span>
+                    </div>
+                    <p className="text-[13px] leading-snug text-zinc-100 select-text">{dx.headline}</p>
+                    {dx.facts.length > 0 && (
+                      <p className="text-[11px] font-mono text-zinc-500 select-text">{dx.facts.join(' · ')}</p>
+                    )}
+                    {dx.networkPct + dx.diskPct + dx.throttlePct > 0 && (
+                      <div className="space-y-1">
+                        <div
+                          className="flex h-1.5 rounded overflow-hidden bg-zinc-900"
+                          role="img"
+                          aria-label={`Time spent: network ${dx.networkPct}%, disk ${dx.diskPct}%, waiting on cap ${dx.throttlePct}%`}
+                        >
+                          <div className="bg-cyan-400" style={{ width: `${dx.networkPct}%` }} />
+                          <div className="bg-rose-400" style={{ width: `${dx.diskPct}%` }} />
+                          <div className="bg-amber-400" style={{ width: `${dx.throttlePct}%` }} />
+                        </div>
+                        <div className="flex gap-3 text-[10px] font-mono text-zinc-500">
+                          <span><span className="text-cyan-400">■</span> network {dx.networkPct}%</span>
+                          <span><span className="text-rose-400">■</span> disk {dx.diskPct}%</span>
+                          <span><span className="text-amber-400">■</span> cap wait {dx.throttlePct}%</span>
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                );
+              })()}
+
               <div>
                 <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400 uppercase mb-2">
                   <span>
-                    {selected.kind === 'torrent' ? 'Piece Map' : 'Chunk Heatmap'} (
-                    {selected.segments.length})
+                    {selected.kind === 'torrent' ? 'Pieces' : 'Connections'} ({selected.segments.length})
                   </span>
-                  <span className="text-amber-400">■ Work-Stolen</span>
+                  <span className="flex gap-2 normal-case text-[10px]">
+                    <span className="text-emerald-400">■ done</span>
+                    <span className="text-amber-400">■ stolen</span>
+                    <span className="text-rose-400">■ retried</span>
+                  </span>
                 </div>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {selected.segments.map((s) => {
-                    const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
-                    const sp = s.completed
-                      ? 100
-                      : total > 0
-                        ? Math.min(100, (s.downloadedBytes / total) * 100)
-                        : 0;
-                    return (
-                      <div
-                        key={s.index}
-                        className="border border-zinc-800 rounded p-1.5 bg-zinc-950 font-mono text-[11px] tabular-nums"
-                      >
-                        <div className="flex justify-between mb-1">
-                          <span className="text-zinc-500">
-                            #{String(s.index + 1).padStart(2, '0')}
-                          </span>
-                          <span
-                            className={
-                              s.completed
-                                ? 'text-emerald-400'
-                                : s.stolen
-                                  ? 'text-amber-400'
-                                  : 'text-cyan-400'
-                            }
-                          >
-                            {s.completed ? 'OK' : `${(s.speedBps / (1024 * 1024)).toFixed(1)}M`}
-                          </span>
-                        </div>
-                        <div className="h-1.5 bg-zinc-900 rounded overflow-hidden">
+                <div className="flex gap-3">
+                  {/* One strip mapped to byte offset: top = byte 0, bottom = end of file */}
+                  <div
+                    className="relative w-3 shrink-0 h-56 rounded bg-zinc-900 overflow-hidden"
+                    role="img"
+                    aria-label="File map by byte offset"
+                    title="Whole file, top = start, bottom = end"
+                  >
+                    {(() => {
+                      const fileEnd = Math.max(1, ...selected.segments.map((x) => x.endByte + 1));
+                      return selected.segments.map((s) => {
+                        const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
+                        const done = s.completed ? total : Math.min(total, s.downloadedBytes);
+                        return (
                           <div
-                            className={`h-full ${
-                              s.completed
-                                ? 'bg-emerald-400'
-                                : s.stolen
-                                  ? 'bg-amber-400'
-                                  : 'bg-cyan-400'
-                            }`}
-                            style={{ width: `${sp}%` }}
-                          />
+                            key={s.index}
+                            className="absolute left-0 right-0"
+                            style={{
+                              top: `${(s.startByte / fileEnd) * 100}%`,
+                              height: `${(done / fileEnd) * 100}%`,
+                            }}
+                          >
+                            <div className={`h-full ${segmentColor(s)}`} />
+                          </div>
+                        );
+                      });
+                    })()}
+                  </div>
+                  <div className="flex-1 min-w-0 max-h-56 overflow-y-auto font-mono text-[11px] tabular-nums">
+                    <div className="grid grid-cols-[2rem_1fr_3.5rem_2rem] gap-x-2 text-zinc-600 pb-1 sticky top-0 bg-zinc-900">
+                      <span>#</span>
+                      <span>speed</span>
+                      <span className="text-right" title="Time to first byte of the latest request">1st byte</span>
+                      <span className="text-right" title="Retries">rt</span>
+                    </div>
+                    {selected.segments.map((s) => {
+                      const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
+                      const sp = s.completed ? 100 : total > 0 ? Math.min(100, (s.downloadedBytes / total) * 100) : 0;
+                      const win = s.netMs + s.diskMs + s.throttleMs;
+                      return (
+                        <div
+                          key={s.index}
+                          className="grid grid-cols-[2rem_1fr_3.5rem_2rem] gap-x-2 items-center py-0.5"
+                          title={s.lastError ? `Last retry: ${s.lastError}` : undefined}
+                        >
+                          <span className="text-zinc-500">{String(s.index + 1).padStart(2, '0')}</span>
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span className={`w-14 shrink-0 ${s.completed ? 'text-emerald-400' : 'text-zinc-200'}`}>
+                              {s.completed ? 'done' : formatSpeed(s.speedBps)}
+                            </span>
+                            <span className="flex-1 h-1 bg-zinc-800 rounded overflow-hidden">
+                              <span className={`block h-full ${segmentColor(s)}`} style={{ width: `${sp}%` }} />
+                            </span>
+                            {!s.completed && win > 0 && s.throttleMs * 2 > win && (
+                              <span className="text-amber-400" title="Mostly waiting on a speed cap">cap</span>
+                            )}
+                          </span>
+                          <span className={`text-right ${(s.ttfbMs ?? 0) >= 1000 ? 'text-amber-400' : 'text-zinc-500'}`}>
+                            {s.ttfbMs != null ? `${s.ttfbMs}ms` : '—'}
+                          </span>
+                          <span className={`text-right ${s.retries > 0 ? 'text-rose-400' : 'text-zinc-600'}`}>
+                            {s.retries}
+                          </span>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 

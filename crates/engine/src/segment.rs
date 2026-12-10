@@ -35,6 +35,7 @@ pub fn plan_segments(total_bytes: u64, requested_segments: usize) -> Vec<Segment
             completed: true,
             retries: 0,
             stolen: false,
+            ..Default::default()
         }];
     }
 
@@ -59,6 +60,7 @@ pub fn plan_segments(total_bytes: u64, requested_segments: usize) -> Vec<Segment
             completed: false,
             retries: 0,
             stolen: false,
+            ..Default::default()
         });
     }
 
@@ -103,6 +105,7 @@ pub fn try_steal_segment(segments: &mut Vec<SegmentState>) -> Option<usize> {
         completed: false,
         retries: 0,
         stolen: true,
+        ..Default::default()
     });
 
     Some(new_index)
@@ -350,23 +353,35 @@ async fn download_segment(
             req = req.header(RANGE, format!("bytes={start_offset}-{end_byte}"));
         }
 
+        let sent_at = Instant::now();
         let resp_res = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             r = req.send() => r,
         };
+        let ttfb_ms = sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
         let resp = match resp_res {
-            Ok(r) if r.status().is_success() => r,
+            Ok(r) if r.status().is_success() => {
+                segments_state.write().await[seg_index].ttfb_ms = Some(ttfb_ms);
+                r
+            }
             Ok(r) => {
                 let code = r.status();
-                if !record_retry(&segments_state, seg_index).await {
+                if !record_retry(&segments_state, seg_index, format!("HTTP {}", code.as_u16())).await {
                     return Err(format!("Segment {seg_index} HTTP error {code}"));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                 continue;
             }
             Err(e) => {
-                if !record_retry(&segments_state, seg_index).await {
+                let why = if e.is_timeout() {
+                    "timed out".to_string()
+                } else if e.is_connect() {
+                    "could not connect".to_string()
+                } else {
+                    "network error".to_string()
+                };
+                if !record_retry(&segments_state, seg_index, why).await {
                     return Err(format!("Segment {seg_index} network error: {e}"));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -390,9 +405,12 @@ async fn download_segment(
         let mut window_bytes: u64 = 0;
         let mut window_start = Instant::now();
         let mut local_downloaded = already_done;
+        // Where this window's time went: network wait / disk write / bandwidth-cap wait
+        let (mut win_net, mut win_disk, mut win_throttle) = (0u128, 0u128, 0u128);
 
         let mut stream_failed = false;
         loop {
+            let wait_start = Instant::now();
             let chunk_opt = tokio::select! {
                 _ = cancel.cancelled() => {
                     let _ = file.flush().await;
@@ -405,7 +423,10 @@ async fn download_segment(
 
             match chunk_opt {
                 Some(Ok(chunk)) => {
+                    win_net += wait_start.elapsed().as_micros();
+                    let cap_start = Instant::now();
                     limiter.acquire(chunk.len()).await;
+                    win_throttle += cap_start.elapsed().as_micros();
 
                     // Re-check dynamic end_byte in case a work-stealer shortened our tail
                     let write_slice = if use_range {
@@ -424,9 +445,11 @@ async fn download_segment(
                         break;
                     }
 
+                    let disk_start = Instant::now();
                     file.write_all(write_slice)
                         .await
                         .map_err(|e| format!("Disk write error: {e}"))?;
+                    win_disk += disk_start.elapsed().as_micros();
 
                     let n = write_slice.len() as u64;
                     local_downloaded += n;
@@ -437,7 +460,12 @@ async fn download_segment(
                         let mut guard = segments_state.write().await;
                         guard[seg_index].downloaded_bytes = local_downloaded;
                         if elapsed >= 0.25 {
-                            guard[seg_index].speed_bps = (window_bytes as f64 / elapsed) as u64;
+                            let seg = &mut guard[seg_index];
+                            seg.speed_bps = (window_bytes as f64 / elapsed) as u64;
+                            seg.net_ms = (win_net / 1000).min(u32::MAX as u128) as u32;
+                            seg.disk_ms = (win_disk / 1000).min(u32::MAX as u128) as u32;
+                            seg.throttle_ms = (win_throttle / 1000).min(u32::MAX as u128) as u32;
+                            (win_net, win_disk, win_throttle) = (0, 0, 0);
                             window_bytes = 0;
                             window_start = Instant::now();
                         }
@@ -459,7 +487,7 @@ async fn download_segment(
         let _ = file.flush().await;
 
         if stream_failed {
-            if !record_retry(&segments_state, seg_index).await {
+            if !record_retry(&segments_state, seg_index, "connection dropped mid-transfer".into()).await {
                 return Err(format!("Segment {seg_index} stream interrupted"));
             }
             tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -474,9 +502,14 @@ async fn download_segment(
     }
 }
 
-async fn record_retry(segments_state: &Arc<RwLock<Vec<SegmentState>>>, seg_index: usize) -> bool {
+async fn record_retry(
+    segments_state: &Arc<RwLock<Vec<SegmentState>>>,
+    seg_index: usize,
+    reason: String,
+) -> bool {
     let mut guard = segments_state.write().await;
     guard[seg_index].retries += 1;
     guard[seg_index].speed_bps = 0;
+    guard[seg_index].last_error = Some(reason);
     guard[seg_index].retries <= MAX_RETRIES
 }

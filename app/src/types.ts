@@ -17,6 +17,34 @@ export interface SegmentState {
   completed: boolean;
   retries: number;
   stolen: boolean;
+  ttfbMs: number | null;
+  lastError: string | null;
+  netMs: number;
+  diskMs: number;
+  throttleMs: number;
+}
+
+export type Bottleneck =
+  | 'speedCap'
+  | 'callMode'
+  | 'disk'
+  | 'serverPushback'
+  | 'singleConnection'
+  | 'perConnectionCap'
+  | 'slowServer'
+  | 'network'
+  | 'measuring';
+
+export interface Diagnosis {
+  bottleneck: Bottleneck;
+  headline: string;
+  facts: string[];
+  activeConnections: number;
+  throttledConnections: number;
+  medianTtfbMs: number | null;
+  networkPct: number;
+  diskPct: number;
+  throttlePct: number;
 }
 
 export interface RoutingRule {
@@ -137,4 +165,5 @@ export interface TelemetrySnapshot {
   rules: RoutingRule[];
   rssFeeds: RssFeed[];
   downloads: DownloadTask[];
+  diagnoses: Record<string, Diagnosis>;
 }
