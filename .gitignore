@@ -13,3 +13,6 @@ app/dist/
 *.sqlite-shm
 bridge.token
 rules.json
+
+# Chrome extension signing key (keeps the extension ID stable; never commit)
+*.pem

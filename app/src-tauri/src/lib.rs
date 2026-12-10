@@ -253,6 +253,22 @@ pub fn run() {
                 bg_engine.start_extension_bridge();
             });
 
+            // Register this executable as the browser extension's native-messaging host so the
+            // extension pairs automatically (no token paste). Idempotent; runs off the UI thread.
+            std::thread::spawn(|| {
+                if let Ok(exe) = std::env::current_exe() {
+                    for r in vortex_engine::native_host::register_native_host(&exe) {
+                        if !r.ok {
+                            eprintln!(
+                                "[KestremDM] native host registration failed for {}: {}",
+                                r.browser,
+                                r.error.unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+            });
+
             // 2. Build native Menubar / System Tray icon + menu
             let show_i = MenuItem::with_id(app, "show", "Show KestremDM", true, None::<&str>)?;
             let call_i = MenuItem::with_id(

@@ -3,16 +3,42 @@ use std::env;
 use std::path::PathBuf;
 use vortex_engine::bridge::spawn_daemon_server;
 use vortex_engine::models::{AddDownloadRequest, DownloadStatus};
+use vortex_engine::native_host;
 use vortex_engine::DownloadEngine;
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    // Launched by the browser as the extension's native-messaging host.
+    if native_host::is_native_host_invocation(&args) {
+        std::process::exit(native_host::run_native_host());
+    }
     if args.is_empty() {
         eprintln!("Usage:");
         eprintln!("  kestrem <url> [segments] [output_dir]");
         eprintln!("  kestrem --daemon [--port 9421] [--bind 0.0.0.0]");
+        eprintln!("  kestrem --register-native-host   # pair the browser extension with this binary");
         std::process::exit(1);
+    }
+
+    if args[0] == "--register-native-host" {
+        let exe = env::current_exe().expect("cannot resolve current executable");
+        let results = native_host::register_native_host(&exe);
+        if results.is_empty() {
+            eprintln!("No supported browsers found (Chrome, Chromium, Brave, Edge, Arc, Vivaldi).");
+            std::process::exit(1);
+        }
+        let mut failed = false;
+        for r in results {
+            if r.ok {
+                println!("✓ {:<12} {}", r.browser, r.location);
+            } else {
+                failed = true;
+                println!("✗ {:<12} {} ({})", r.browser, r.location, r.error.unwrap_or_default());
+            }
+        }
+        println!("Allowed extension IDs: {}", native_host::ALLOWED_EXTENSION_IDS.join(", "));
+        std::process::exit(if failed { 1 } else { 0 });
     }
 
     if args[0] == "--daemon" {

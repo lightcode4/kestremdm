@@ -1,5 +1,3 @@
-const BRIDGE_BASE = 'http://127.0.0.1:9420';
-
 const statusBadge = document.getElementById('statusBadge');
 const interceptToggle = document.getElementById('interceptToggle');
 const overlayToggle = document.getElementById('overlayToggle');
@@ -8,6 +6,10 @@ const sendTabBtn = document.getElementById('sendTabBtn');
 const feedback = document.getElementById('feedback');
 const mediaList = document.getElementById('mediaList');
 const mediaEmpty = document.getElementById('mediaEmpty');
+const pairBadge = document.getElementById('pairBadge');
+const pairHint = document.getElementById('pairHint');
+const pairBtn = document.getElementById('pairBtn');
+const manualPair = document.getElementById('manualPair');
 
 let activeTabId = null;
 
@@ -116,27 +118,63 @@ async function loadMedia() {
   mediaEmpty.style.display = mediaList.children.length ? 'none' : 'block';
 }
 
-async function init() {
-  const cfg = await chrome.storage.local.get({ interceptEnabled: true, overlayEnabled: true, bridgeToken: '' });
-  interceptToggle.checked = cfg.interceptEnabled;
-  overlayToggle.checked = cfg.overlayEnabled;
+async function refreshPairing() {
+  const st = await send({ type: 'PAIR_STATUS' });
+  const cfg = await chrome.storage.local.get({ bridgeToken: '' });
   tokenInput.value = cfg.bridgeToken;
+  if (st?.ok && st.paired) {
+    pairBadge.textContent = st.pairedVia === 'native' ? 'PAIRED · AUTO' : 'PAIRED · MANUAL';
+    pairBadge.className = 'badge ok';
+    pairHint.textContent = '';
+    pairBtn.hidden = st.pairedVia === 'native';
+    manualPair.open = false;
+  } else {
+    pairBadge.textContent = 'NOT PAIRED';
+    pairBadge.className = 'badge err';
+    pairHint.textContent = 'Open the KestremDM app once, then click Pair automatically.';
+    pairBtn.hidden = false;
+  }
+}
 
-  loadMedia();
-
+async function refreshStatus() {
+  const { bridgePort } = await chrome.storage.local.get({ bridgePort: 9420 });
   try {
-    const resp = await fetch(`${BRIDGE_BASE}/health`);
-    if (resp.ok) {
-      const data = await resp.json();
-      const mb = (data.totalSpeedBps / (1024 * 1024)).toFixed(1);
-      statusBadge.textContent = `ONLINE · ${mb} MB/s`;
-      statusBadge.className = 'badge ok';
-    }
+    const resp = await fetch(`http://127.0.0.1:${bridgePort}/health`);
+    if (!resp.ok) throw new Error();
+    const data = await resp.json();
+    const mb = (data.totalSpeedBps / (1024 * 1024)).toFixed(1);
+    statusBadge.textContent = `ONLINE · ${mb} MB/s`;
+    statusBadge.className = 'badge ok';
   } catch {
     statusBadge.textContent = 'OFFLINE';
     statusBadge.className = 'badge err';
   }
 }
+
+async function init() {
+  const cfg = await chrome.storage.local.get({ interceptEnabled: true, overlayEnabled: true });
+  interceptToggle.checked = cfg.interceptEnabled;
+  overlayToggle.checked = cfg.overlayEnabled;
+
+  loadMedia();
+  await refreshPairing();
+  refreshStatus();
+}
+
+pairBtn.addEventListener('click', async () => {
+  pairBtn.disabled = true;
+  pairBtn.textContent = 'Pairing…';
+  const res = await send({ type: 'AUTO_PAIR' });
+  pairBtn.disabled = false;
+  pairBtn.textContent = 'Pair automatically';
+  feedback.textContent = res?.ok
+    ? res.running
+      ? 'Paired with KestremDM.'
+      : 'Paired. KestremDM is not running right now; open it to start downloading.'
+    : `Pairing failed: ${res?.error || 'unknown error'}`;
+  await refreshPairing();
+  refreshStatus();
+});
 
 interceptToggle.addEventListener('change', () => {
   chrome.storage.local.set({ interceptEnabled: interceptToggle.checked });
@@ -147,7 +185,8 @@ overlayToggle.addEventListener('change', () => {
 });
 
 tokenInput.addEventListener('input', () => {
-  chrome.storage.local.set({ bridgeToken: tokenInput.value.trim() });
+  const token = tokenInput.value.trim();
+  chrome.storage.local.set({ bridgeToken: token, pairedVia: token ? 'manual' : '' });
 });
 
 sendTabBtn.addEventListener('click', async () => {
