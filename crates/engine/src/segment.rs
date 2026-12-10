@@ -3,8 +3,8 @@ use crate::stream::is_stream_url;
 use crate::throttle::BandwidthLimiter;
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_TYPE, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION,
+    CONTENT_LENGTH, CONTENT_TYPE, RANGE,
 };
 use reqwest::Client;
 use std::collections::HashMap;
@@ -127,7 +127,9 @@ pub async fn probe_url(
     let parsed = Url::parse(raw_url).map_err(|e| format!("Invalid URL: {e}"))?;
     let host = parsed.host_str().unwrap_or("unknown").to_string();
     let is_stream = is_stream_url(raw_url);
-    let hmap = build_header_map(extra_headers);
+    let mut hmap = build_header_map(extra_headers);
+    // Ask for the raw bytes so Content-Length is the on-disk size, not a compressed size.
+    hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
     let resp = match client.head(raw_url).headers(hmap.clone()).send().await {
         Ok(r) if r.status().is_success() => r,
@@ -170,6 +172,7 @@ pub async fn probe_url(
                 .map(|s| s.to_string())
         })
         .unwrap_or_else(|| "download.bin".to_string());
+    let filename = sanitize_filename(&filename);
 
     Ok(UrlProbeResult {
         url: raw_url.to_string(),
@@ -180,6 +183,36 @@ pub async fn probe_url(
         content_type,
         is_stream,
     })
+}
+
+/// Reduce an untrusted filename (from `Content-Disposition`, the URL path, or the browser bridge)
+/// to a single safe path component so it can never escape the destination directory.
+pub fn sanitize_filename(raw: &str) -> String {
+    const FALLBACK: &str = "download.bin";
+    // Keep only the final component, treating both `/` and `\` as separators.
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = last
+        .chars()
+        .map(|c| match c {
+            c if c.is_control() => '_',
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c => c,
+        })
+        .collect();
+    // Strip leading dots/whitespace (blocks `.`, `..`, hidden dotfiles) and trailing dots/spaces
+    // (Windows silently drops them).
+    let trimmed = cleaned
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return FALLBACK.to_string();
+    }
+    // Cap length at 255 bytes on a char boundary.
+    let mut end = trimmed.len().min(255);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
 }
 
 fn parse_content_disposition_filename(header: &str) -> Option<String> {
@@ -308,7 +341,11 @@ async fn download_segment(
             return Ok(());
         }
 
-        let mut req = client.get(&url).headers(extra_headers.clone());
+        // Byte offsets only line up with uncompressed bodies, so never negotiate compression.
+        let mut req = client
+            .get(&url)
+            .headers(extra_headers.clone())
+            .header(ACCEPT_ENCODING, "identity");
         if use_range {
             req = req.header(RANGE, format!("bytes={start_offset}-{end_byte}"));
         }

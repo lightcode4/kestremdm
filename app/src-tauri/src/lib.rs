@@ -394,5 +394,5 @@ pub fn run() {
             poll_rss_feeds
         ])
         .run(tauri::generate_context!())
-        .expect("error while running VortexDM");
+        .expect("error while running KestremDM");
 }

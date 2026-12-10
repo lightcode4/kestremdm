@@ -78,7 +78,7 @@ pub async fn probe_stream(raw_url: &str) -> Result<StreamProbeResult, String> {
     })?;
 
     let output = Command::new(yt_dlp)
-        .args(["--dump-single-json", "--no-playlist", "--no-warnings", raw_url])
+        .args(["--dump-single-json", "--no-playlist", "--no-warnings", "--", raw_url])
         .output()
         .await
         .map_err(|e| format!("Failed to invoke yt-dlp: {e}"))?;
@@ -201,7 +201,8 @@ where
         cmd.args(["--merge-output-format", "mp4"]);
     }
 
-    cmd.arg(raw_url);
+    // `--` ends option parsing so a URL beginning with `-` can never be read as a flag.
+    cmd.arg("--").arg(raw_url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
