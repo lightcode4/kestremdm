@@ -1,4 +1,5 @@
 use crate::mirrors::MirrorHealth;
+use sha2::{Digest, Sha256};
 use crate::models::{SegmentState, UrlProbeResult};
 use crate::stream::is_stream_url;
 use crate::throttle::BandwidthLimiter;
@@ -552,6 +553,55 @@ async fn download_segment(
             .await
             .map_err(|e| format!("Failed to seek segment offset: {e}"))?;
 
+        // A retry resumes mid-segment, so the running digest has to start from the
+        // bytes that are already on disk. Reading them back is also the cheapest
+        // way to be sure they are what the offset claims.
+        let mut hasher = Sha256::new();
+        if already_done > 0 {
+            let expected_prefix = {
+                let guard = segments_state.read().await;
+                guard[seg_index].hash.clone().filter(|_| {
+                    guard[seg_index].hash_bytes == already_done
+                })
+            };
+            match seed_hasher(dest_path, start_byte, already_done).await {
+                Ok(h) => {
+                    if let Some(expected) = expected_prefix {
+                        if hex::encode(h.clone().finalize()) != expected {
+                            // The bytes we were about to build on are not the ones
+                            // we wrote. Drop them and start this segment over.
+                            let _ = record_retry(
+                                &segments_state,
+                                seg_index,
+                                "on-disk bytes did not match the recorded hash".into(),
+                                retry_budget,
+                            )
+                            .await;
+                            let mut guard = segments_state.write().await;
+                            let seg = &mut guard[seg_index];
+                            seg.downloaded_bytes = 0;
+                            seg.hash = None;
+                            seg.hash_bytes = 0;
+                            drop(guard);
+                            continue;
+                        }
+                    }
+                    hasher = h;
+                }
+                Err(e) => {
+                    // Cannot read what we supposedly wrote: treat it as absent.
+                    tracing::warn!("segment {seg_index}: {e}");
+                    let mut guard = segments_state.write().await;
+                    let seg = &mut guard[seg_index];
+                    seg.downloaded_bytes = 0;
+                    seg.hash = None;
+                    seg.hash_bytes = 0;
+                    drop(guard);
+                    continue;
+                }
+            }
+        }
+
         let mut stream = resp.bytes_stream();
         let mut window_bytes: u64 = 0;
         let mut window_start = Instant::now();
@@ -602,6 +652,8 @@ async fn download_segment(
                         .map_err(|e| format!("Disk write error: {e}"))?;
                     win_disk += disk_start.elapsed().as_micros();
 
+                    hasher.update(write_slice);
+
                     let n = write_slice.len() as u64;
                     local_downloaded += n;
                     window_bytes += n;
@@ -632,6 +684,11 @@ async fn download_segment(
                             } else {
                                 seg.slow_ms = 0;
                             }
+                            // Offset and digest are written in the same breath, so
+                            // resume always compares a hash against the exact prefix
+                            // it was taken from.
+                            seg.hash = Some(hex::encode(hasher.clone().finalize()));
+                            seg.hash_bytes = local_downloaded;
                             seg.net_ms = (win_net / 1000).min(u32::MAX as u128) as u32;
                             seg.disk_ms = (win_disk / 1000).min(u32::MAX as u128) as u32;
                             seg.throttle_ms = (win_throttle / 1000).min(u32::MAX as u128) as u32;
@@ -675,7 +732,11 @@ async fn download_segment(
             continue;
         }
 
+
         let mut guard = segments_state.write().await;
+        // Final digest, now covering the whole segment.
+        guard[seg_index].hash = Some(hex::encode(hasher.clone().finalize()));
+        guard[seg_index].hash_bytes = local_downloaded;
         guard[seg_index].downloaded_bytes = local_downloaded;
         // Deliberately keep speed_bps: a finished segment is the only record of
         // what a healthy connection achieved, and try_steal_segment needs that
@@ -684,6 +745,35 @@ async fn download_segment(
         guard[seg_index].completed = true;
         return Ok(());
     }
+}
+
+/// Digest of the first `len` bytes of a segment, read from disk.
+async fn seed_hasher(path: &Path, start: u64, len: u64) -> Result<Sha256, String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("open failed: {e}"))?;
+    file.seek(SeekFrom::Start(start))
+        .await
+        .map_err(|e| format!("seek failed: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = file
+            .read(&mut buf[..want])
+            .await
+            .map_err(|e| format!("read failed: {e}"))?;
+        if n == 0 {
+            return Err("file ended inside the segment".to_string());
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hasher)
 }
 
 async fn record_retry(

@@ -43,6 +43,19 @@ pub struct SegmentState {
     /// Why the latest retry happened, e.g. "HTTP 503" or "connection reset".
     #[serde(default)]
     pub last_error: Option<String>,
+    /// SHA-256 of this segment's bytes, read back off disk once it completed.
+    ///
+    /// Offsets say what we believe is on disk; this says what is. On resume the
+    /// two are compared, and a segment that does not match is fetched again
+    /// instead of being trusted into a file that will fail its whole-file check.
+    #[serde(default)]
+    pub hash: Option<String>,
+    /// How many bytes from `start_byte` that hash covers. A segment in flight is
+    /// hashed as it is written and the digest is snapshotted with the offset, so
+    /// the pair always describes the same prefix — otherwise resume would compare
+    /// a digest of 3 MB against 4 MB of file and call every segment corrupt.
+    #[serde(default)]
+    pub hash_bytes: u64,
     /// Time split of the most recent ~250 ms measuring window: waiting on the network,
     /// writing to disk, and waiting on a bandwidth cap.
     #[serde(default)]

@@ -14,6 +14,7 @@ python3 bench/run.py --reps 3        # median of 3
 python3 bench/run.py --scenario resume
 python3 bench/run.py --scenario h2   # needs node (built-in http2 module)
 python3 bench/run.py --scenario mirror
+python3 bench/run.py --scenario tamper
 ```
 
 Results land in `bench/results/latest.md` and a timestamped JSON next to it.
@@ -66,6 +67,14 @@ measurement is broken, not that the tool is magic.
 **straggler** — the first four range requests crawl at 1/8 speed. A fixed-N
 client stays on those connections and its last chunk takes forever. Reconnecting
 escapes the penalty, which is exactly what work-stealing is supposed to exploit.
+
+**tamper** — download, `SIGKILL` at half, flip one byte inside the part already
+on disk, restart. Nothing about the file's length or the recorded offsets reveals
+that the byte is wrong, so a client that resumes by offset finishes "successfully"
+with a corrupt file and only fails at the final hash — at which point the whole
+file is thrown away. kestrem hashes each segment as it writes (and snapshots the
+digest together with the offset), so on resume it drops only the segment that
+disagrees with the disk.
 
 **mirror** — one live origin and one URL on a port that is refused. Both tools
 are given the dead address first and the working one second. A client that pins

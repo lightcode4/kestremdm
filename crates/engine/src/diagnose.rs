@@ -288,6 +288,8 @@ mod tests {
             stolen: false,
             ttfb_ms: Some(120),
             last_error: None,
+            hash: None,
+            hash_bytes: 0,
             net_ms: net,
             disk_ms: disk,
             throttle_ms: throttle,

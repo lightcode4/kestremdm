@@ -126,6 +126,63 @@ where
         .cloned()
 }
 
+/// Re-hash every completed segment against the file on disk and drop the ones
+/// that no longer match.
+///
+/// Resume exists because the bytes are already there. That is only true if
+/// nothing touched the file between runs — a truncated copy, a disk that lost a
+/// tail after a power cut, another tool writing into it, or the engine itself
+/// killed mid-write. Offsets survive all of those, so without this check the
+/// download continues happily and fails its whole-file hash at the end, throwing
+/// away every good segment along with the bad one.
+///
+/// Segments with no recorded hash are left alone: they predate this check, and
+/// silently re-downloading them would be a worse guess than the offsets.
+async fn verify_resumed_segments(task: &mut DownloadTask) {
+    if task.total_bytes.is_none() {
+        return;
+    }
+    let dest = task.destination.clone();
+    let mut reset = Vec::new();
+
+    for seg in task.segments.iter_mut() {
+        if seg.downloaded_bytes == 0 {
+            continue;
+        }
+        let Some(expected) = seg.hash.clone() else {
+            continue;
+        };
+        // Compare the prefix the digest actually describes, not the whole range:
+        // a segment interrupted mid-flight is the normal case, not the exception.
+        let len = seg.hash_bytes;
+        if len == 0 {
+            continue;
+        }
+        match hash::sha256_range(&dest, seg.start_byte, len).await {
+            Ok(actual) if actual == expected => {}
+            Ok(_) => {
+                seg.downloaded_bytes = 0;
+                seg.completed = false;
+                seg.hash = None;
+                seg.hash_bytes = 0;
+                seg.last_error = Some("on-disk bytes did not match the recorded hash".into());
+                reset.push(seg.index);
+            }
+            Err(e) => {
+                // Unreadable is not the same as wrong, but it is not usable either.
+                tracing::warn!("could not verify segment {} on resume: {e}", seg.index);
+            }
+        }
+    }
+
+    if !reset.is_empty() {
+        tracing::info!(
+            "resume: {} segment(s) no longer matched their hash, fetching again",
+            reset.len()
+        );
+    }
+}
+
 /// Keep the recorded byte offsets, but re-open the task so a fresh run can carry on
 /// from them. Per-segment rate history is dropped: it described the previous
 /// connection, not this one.
@@ -735,10 +792,15 @@ impl DownloadEngine {
                 pick_resume_candidate(guard.values(), &fresh.destination, fresh.total_bytes)
             };
 
-            match previous.and_then(|prev| resume_from(prev, &fresh)) {
+            let resumed = match previous.and_then(|prev| resume_from(prev, &fresh)) {
                 Some(task) => task,
                 None => fresh,
-            }
+            };
+            // Only now, once the file is confirmed to be the right length, is it
+            // worth reading parts of it back.
+            let mut resumed = resumed;
+            verify_resumed_segments(&mut resumed).await;
+            resumed
         };
 
         {
@@ -1601,5 +1663,137 @@ mod tests {
         let snap = engine.snapshot().await;
         assert!(snap.bridge_listening);
         assert_eq!(snap.bridge_error, None);
+    }
+
+    // ---- resume verification -------------------------------------------------
+
+    fn task_fixture(path: &Path) -> DownloadTask {
+        DownloadTask {
+            id: "t".into(),
+            url: "http://127.0.0.1/x.bin".into(),
+            mirrors: Vec::new(),
+            filename: "x.bin".into(),
+            host: "127.0.0.1".into(),
+            destination: path.to_path_buf(),
+            file_exists: false,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            resumable: true,
+            segments: Vec::new(),
+            status: DownloadStatus::Paused,
+            error: None,
+            kind: DownloadKind::Http,
+            peers: None,
+            sha256: None,
+            expected_sha256: None,
+            headers: Default::default(),
+            protocol: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            format_id: None,
+            matched_rule_id: None,
+            output_name: None,
+            pipeline_note: None,
+        }
+    }
+
+    fn task_with_segments(path: &Path, bytes: &[u8], seg_len: usize) -> DownloadTask {
+        let mut segments = Vec::new();
+        let mut start = 0usize;
+        let mut index = 0;
+        while start < bytes.len() {
+            let end = (start + seg_len).min(bytes.len());
+            let hash = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(&bytes[start..end]);
+                hex::encode(h.finalize())
+            };
+            segments.push(crate::models::SegmentState {
+                index,
+                start_byte: start as u64,
+                end_byte: end as u64 - 1,
+                downloaded_bytes: (end - start) as u64,
+                completed: true,
+                hash: Some(hash),
+                hash_bytes: (end - start) as u64,
+                ..Default::default()
+            });
+            start = end;
+            index += 1;
+        }
+        let mut task = task_fixture(path);
+        task.total_bytes = Some(bytes.len() as u64);
+        task.segments = segments;
+        task
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_segments_that_still_match_the_disk() {
+        let dir = std::env::temp_dir().join(format!("kdm-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.bin");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut task = task_with_segments(&path, &bytes, 1024);
+        verify_resumed_segments(&mut task).await;
+
+        assert!(task.segments.iter().all(|s| s.completed && s.downloaded_bytes > 0));
+        assert!(task.segments.iter().all(|s| s.last_error.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_refetches_only_the_segment_that_disagrees() {
+        let dir = std::env::temp_dir().join(format!("kdm-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.bin");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut task = task_with_segments(&path, &bytes, 1024);
+        // Corrupt one byte inside the second segment.
+        let mut on_disk = bytes.clone();
+        on_disk[1500] ^= 0xFF;
+        std::fs::write(&path, &on_disk).unwrap();
+
+        verify_resumed_segments(&mut task).await;
+
+        let reset: Vec<usize> = task
+            .segments
+            .iter()
+            .filter(|s| s.downloaded_bytes == 0 && !s.completed)
+            .map(|s| s.index)
+            .collect();
+        assert_eq!(reset, vec![1], "only the damaged segment must be dropped");
+        assert_eq!(task.segments[1].hash, None);
+        assert!(task.segments[1]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("hash"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_ignores_segments_without_a_recorded_hash() {
+        // Rows written before per-segment hashing existed must not be treated as
+        // corrupt: there is nothing to compare them against.
+        let dir = std::env::temp_dir().join(format!("kdm-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.bin");
+        let bytes = vec![7u8; 2048];
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut task = task_with_segments(&path, &bytes, 1024);
+        for seg in &mut task.segments {
+            seg.hash = None;
+            seg.hash_bytes = 0;
+        }
+        verify_resumed_segments(&mut task).await;
+        assert!(task.segments.iter().all(|s| s.downloaded_bytes > 0 && s.completed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

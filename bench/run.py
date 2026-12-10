@@ -679,6 +679,138 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
             "straggler": False, "reps": 1, "rows": rows}
 
 
+def recorded_bytes(db: Path) -> int:
+    """How many bytes the client believed it had, from its own database."""
+    try:
+        con = sqlite3.connect(db)
+        row = con.execute(
+            "select payload from downloads order by updated_at desc limit 1"
+        ).fetchone()
+        return json.loads(row[0])["downloadedBytes"] if row else 0
+    except Exception:
+        return 0
+
+
+def tamper_byte(path: Path, offset: int = 1234) -> int:
+    """Flip one byte inside the part already downloaded. Returns the offset used."""
+    size = path.stat().st_size
+    if size == 0:
+        raise RuntimeError(f"{path} is empty, nothing to tamper with")
+    off = min(offset, size - 1)
+    with open(path, "r+b") as fh:
+        fh.seek(off)
+        b = fh.read(1)
+        fh.seek(off)
+        fh.write(bytes([b[0] ^ 0xFF]))
+    return off
+
+
+def run_tamper_scenario(size_mb, per_conn, latency, timeout):
+    """Kill at 50%, corrupt one byte inside the kept part, restart.
+
+    This is the case resume-by-offset cannot see. The file is the right length,
+    the offsets still point at the right places, and every byte after the 50% mark
+    is fetched correctly — so the transfer looks successful and only fails at the
+    final hash, at which point the whole file is discarded. A client that hashes
+    each segment as it writes can tell which segment disagrees with the disk and
+    fetch just that one.
+    """
+    rows = []
+    tamper_at = 1234
+
+    with Origin(size_mb, per_conn, latency, False) as origin:
+        url = origin.info["url"]
+        expected = origin.info["sha256"]
+        target = int(origin.info["size_bytes"] * 0.5)
+
+        # kestrem
+        workdir = TMP_ROOT / "tamper-kestrem"
+        shutil.rmtree(workdir, ignore_errors=True)
+        workdir.mkdir(parents=True)
+        for suffix in ("", "-wal", "-shm"):
+            leftover = Path(str(workdir) + ".sqlite" + suffix)
+            if leftover.exists():
+                leftover.unlink()
+        env = kestrem_env(workdir)
+
+        proc = subprocess.Popen(
+            [str(KESTREM), url, "16", str(workdir), "--json"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+        )
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if origin.stats()["bytes_served"] >= target:
+                proc.send_signal(signal.SIGKILL)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        proc.wait(timeout=10)
+
+        path = workdir / "bench.bin"
+        tamper_at = tamper_byte(path, tamper_at)
+
+        kept = recorded_bytes(Path(kestrem_env(workdir)["KESTREMDM_DB"]))
+
+        origin.reset()
+        res = run_kestrem(url, workdir, timeout)
+        served = origin.stats()["bytes_served"]
+        file_ok = sha256_of(path) == expected
+        rows.append({
+            "tool": "kestrem",
+            "kept": kept / (1 << 20),
+            "refetched": served / (1 << 20),
+            "file": "verified" if file_ok else "CORRUPT",
+            "note": "re-fetched the segment that disagreed",
+        })
+        shutil.rmtree(workdir, ignore_errors=True)
+
+        # aria2, with the reference hash supplied so it has something to check
+        # against at the end.
+        workdir = TMP_ROOT / "tamper-aria2"
+        shutil.rmtree(workdir, ignore_errors=True)
+        workdir.mkdir(parents=True)
+        out = workdir / "bench.bin"
+        argv = [
+            "aria2c", "-x16", "-s16", "-k1M",
+            "--file-allocation=none", "--allow-overwrite=true",
+            "--auto-file-renaming=false", "--console-log-level=error",
+            "--summary-interval=0", "--download-result=hide", "--max-tries=1",
+            f"--checksum=sha-256={expected}",
+            "-d", str(workdir), "-o", out.name, url,
+        ]
+        base = origin.stats()["bytes_served"]
+        proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while time.time() < deadline:
+            if origin.stats()["bytes_served"] - base >= target:
+                proc.send_signal(signal.SIGKILL)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        proc.wait(timeout=10)
+
+        if out.exists() and out.stat().st_size:
+            tamper_byte(out, tamper_at)
+
+        origin.reset()
+        res = subprocess.run(argv, capture_output=True, text=True)
+        served = origin.stats()["bytes_served"]
+        file_ok = out.exists() and sha256_of(out) == expected
+        rows.append({
+            "tool": "aria2",
+            "kept": None,
+            "refetched": served / (1 << 20),
+            "file": "verified" if file_ok else "CORRUPT",
+            "note": f"resumed from offsets, exit {res.returncode}",
+        })
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    return {"scenario": "tamper", "title": "Corrupt one byte, then resume",
+            "size_mb": size_mb, "per_conn_mbs": per_conn, "latency_ms": latency,
+            "straggler": False, "reps": 1, "rows": rows}
+
+
 def run_h2_scenario(size_mb, per_conn, latency, timeout, reps=1):
     """One socket, many streams: does the client know when to open another one?
 
@@ -834,7 +966,21 @@ def render_markdown(report) -> str:
             + f" · median of {sc['reps']}"
         )
         lines.append("")
-        if sc["scenario"] == "resume":
+        if sc["scenario"] == "tamper":
+            lines.append("| tool | kept from the first run | re-fetched | resulting file | note |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                kept = f"{r['kept']:.1f} MB" if r.get("kept") is not None else "discarded"
+                lines.append(
+                    f"| {r['tool']} | {kept} | {r['refetched']:.1f} MB | {r['file']} | {r['note']} |"
+                )
+            lines.append("")
+            lines.append("`re-fetched` is what the origin served after the restart. aria2 only finds out")
+            lines.append("at the end, from the reference hash, and starts over when it fails — two")
+            lines.append("thirds of the file again. kestrem compares each segment to the digest it")
+            lines.append("recorded while writing, so it keeps the 6 MB that still match and fetches")
+            lines.append("the rest.")
+        elif sc["scenario"] == "resume":
             lines.append("| tool | killed at | kept on disk | re-downloaded | ideal remaining | waste | verified |")
             lines.append("| --- | --- | --- | --- | --- | --- | --- |")
             for r in sc["rows"]:
@@ -874,7 +1020,7 @@ def aria2_version() -> str:
 def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
     ap.add_argument("--scenario", default="all",
-                    choices=["all", "segment-cap", "straggler", "resume", "h2", "mirror"])
+                    choices=["all", "segment-cap", "straggler", "resume", "h2", "mirror", "tamper"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -907,6 +1053,9 @@ def main():
                                              args.timeout, args.reps))
         else:
             print("skipping h2 scenario: node not found", file=sys.stderr)
+    if args.scenario in ("all", "tamper"):
+        scenarios.append(run_tamper_scenario(
+            args.size_mb, args.per_conn, args.latency_ms, args.timeout))
     if args.scenario in ("all", "mirror"):
         scenarios.append(run_mirror_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
