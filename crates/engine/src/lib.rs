@@ -544,6 +544,14 @@ impl DownloadEngine {
                 updated_at: now,
             }
         } else {
+            // Both lookups are independent network round trips. Running them
+            // together keeps the sidecar probe off the critical path, so a slow or
+            // absent ".sha256" cannot delay the first byte of the download.
+            let sidecar_url = req.url.clone();
+            let sidecar_client = self.client.clone();
+            let sidecar = tokio::spawn(async move {
+                probe_auto_sha256(&sidecar_client, &sidecar_url).await
+            });
             let probe = probe_url(&self.client, &req.url, &req.headers).await?;
             let filename = sanitize_filename(&req.filename.unwrap_or(probe.filename));
             let matched = match_rule(&req.url, &filename, &rules_snapshot);
@@ -574,7 +582,7 @@ impl DownloadEngine {
 
             let expected_sha256 = match req.expected_sha256 {
                 Some(h) => Some(h),
-                None => probe_auto_sha256(&self.client, &req.url).await,
+                None => sidecar.await.ok().flatten(),
             };
 
             DownloadTask {
@@ -868,7 +876,6 @@ impl DownloadEngine {
                         t.status = DownloadStatus::Completed;
                         if let Some(seg) = t.segments.first_mut() {
                             seg.completed = true;
-                            seg.speed_bps = 0;
                         }
                     }
                     Err(e) => {
@@ -1165,9 +1172,14 @@ mod tests {
     fn test_work_stealing_bisects_largest_remaining_with_zero_gaps() {
         let total = 10 * 1024 * 1024;
         let mut segs = plan_segments(total, 2);
+        // seg 0 finished at 8 MiB/s; seg 1 has moved 1 MiB but is stalled. That
+        // contrast is the reason to steal — without it there is no evidence that
+        // seg 1 is slow, only that it is large.
         segs[0].downloaded_bytes = segs[0].total_bytes();
         segs[0].completed = true;
+        segs[0].speed_bps = 8 << 20;
         segs[1].downloaded_bytes = 1024 * 1024;
+        segs[1].slow_ms = 1000;
 
         let stolen_idx = try_steal_segment(&mut segs).expect("should steal from seg 1");
         assert_eq!(stolen_idx, 2);

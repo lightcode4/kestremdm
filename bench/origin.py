@@ -157,6 +157,26 @@ def make_handler(origin: Origin):
                 self.close_connection = True
                 return
 
+            # A real server answers paths it does not have with 404. Serving the
+            # file body for "/anything.sha256" would also hide client bugs: an
+            # uncapped sidecar probe would "succeed" here while timing out in the
+            # wild. Serve the one real extra path, refuse the rest.
+            if self.path.endswith(".sha256"):
+                body = (origin.digest() + "  bench.bin\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+                return
+            if not self.path.startswith("/bench.bin"):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self.close_connection = True
+                return
+
             idx = origin.next_connection()
             if origin.latency_ms:
                 time.sleep(origin.latency_ms / 1000.0)

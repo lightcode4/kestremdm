@@ -258,6 +258,11 @@ TOOLS = [
     ("curl x16", run_curl16),
 ]
 
+# One connection against a congested route moves a byte at a time (8 minutes on a
+# 32 MB file). The interesting comparison there is against the 16-way control, so
+# the single-connection row is left out.
+TOOLS_NO_SINGLE = [t for t in TOOLS if t[0] != "curl"]
+
 
 # --------------------------------------------------------------------------- #
 # scenarios
@@ -266,9 +271,10 @@ TOOLS = [
 
 def run_transfer_scenario(name, title, size_mb, per_conn, latency, straggler, reps, timeout):
     rows = []
+    tools = TOOLS_NO_SINGLE if straggler else TOOLS
     with Origin(size_mb, per_conn, latency, straggler) as origin:
         expected = origin.info["sha256"]
-        for tool, fn in TOOLS:
+        for tool, fn in tools:
             runs = []
             for rep in range(reps):
                 workdir = TMP_ROOT / f"{name}-{tool}-{rep}"
@@ -492,9 +498,11 @@ def main():
             "segment-cap", "Per-connection cap: who keeps more streams usefully busy",
             args.size_mb, args.per_conn, args.latency_ms, False, args.reps, args.timeout))
     if args.scenario in ("all", "straggler"):
+        # 16 segments over 16 MB gives 1 MiB each, which is exactly the smallest
+        # splittable range — stealing can never fire. Give it room to work.
         scenarios.append(run_transfer_scenario(
             "straggler", "One path in four is congested (work-stealing)",
-            args.size_mb, args.per_conn, args.latency_ms, True, args.reps, args.timeout))
+            max(args.size_mb, 32), args.per_conn, args.latency_ms, True, args.reps, args.timeout))
     if args.scenario in ("all", "resume"):
         scenarios.append(run_resume_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout))
