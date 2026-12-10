@@ -570,6 +570,7 @@ impl DownloadEngine {
                     task.status = DownloadStatus::Queued;
                     task.error = None;
                     task.updated_at = Utc::now();
+                    let _ = self.store.upsert(task);
                 }
             }
         }

@@ -3,8 +3,8 @@ use crate::stream::is_stream_url;
 use crate::throttle::BandwidthLimiter;
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_TYPE, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION,
+    CONTENT_LENGTH, CONTENT_TYPE, RANGE,
 };
 use reqwest::Client;
 use std::collections::HashMap;
@@ -127,7 +127,9 @@ pub async fn probe_url(
     let parsed = Url::parse(raw_url).map_err(|e| format!("Invalid URL: {e}"))?;
     let host = parsed.host_str().unwrap_or("unknown").to_string();
     let is_stream = is_stream_url(raw_url);
-    let hmap = build_header_map(extra_headers);
+    let mut hmap = build_header_map(extra_headers);
+    // Ask for the raw bytes so Content-Length is the on-disk size, not a compressed size.
+    hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
     let resp = match client.head(raw_url).headers(hmap.clone()).send().await {
         Ok(r) if r.status().is_success() => r,
@@ -339,7 +341,11 @@ async fn download_segment(
             return Ok(());
         }
 
-        let mut req = client.get(&url).headers(extra_headers.clone());
+        // Byte offsets only line up with uncompressed bodies, so never negotiate compression.
+        let mut req = client
+            .get(&url)
+            .headers(extra_headers.clone())
+            .header(ACCEPT_ENCODING, "identity");
         if use_range {
             req = req.header(RANGE, format!("bytes={start_offset}-{end_byte}"));
         }

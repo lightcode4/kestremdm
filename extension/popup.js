@@ -36,14 +36,14 @@ tokenInput.addEventListener('input', () => {
 sendTabBtn.addEventListener('click', async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.url) return;
-  feedback.textContent = 'Sending to VortexDM...';
+  feedback.textContent = 'Sending to KestremDM...';
   chrome.runtime.sendMessage(
     { type: 'SEND_URL', payload: { url: tab.url, referer: tab.url } },
     (res) => {
       if (res?.ok) {
         feedback.textContent = `Queued: ${res.task.filename}`;
       } else {
-        feedback.textContent = `Error: ${res?.error || 'Could not reach VortexDM'}`;
+        feedback.textContent = `Error: ${res?.error || 'Could not reach KestremDM'}`;
       }
     }
   );

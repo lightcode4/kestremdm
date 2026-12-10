@@ -18,7 +18,7 @@ async function getCookieHeader(url) {
   }
 }
 
-async function sendToVortex({ url, filename, referer }) {
+async function sendToKestrem({ url, filename, referer }) {
   const { bridgeToken, segments } = await getConfig();
   if (!bridgeToken) {
     throw new Error('Missing KestremDM pairing token');
@@ -46,7 +46,7 @@ async function sendToVortex({ url, filename, referer }) {
   return resp.json();
 }
 
-// Intercept browser downloads when enabled and VortexDM is reachable
+// Intercept browser downloads when enabled and KestremDM is reachable
 chrome.downloads.onCreated.addListener(async (item) => {
   const { interceptEnabled, bridgeToken } = await getConfig();
   if (!interceptEnabled || !bridgeToken) return;
@@ -55,23 +55,23 @@ chrome.downloads.onCreated.addListener(async (item) => {
   if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) return;
 
   try {
-    // Verify VortexDM is running before cancelling Chrome's download
+    // Verify KestremDM is running before cancelling Chrome's download
     const health = await fetch(`${BRIDGE_BASE}/health`);
     if (!health.ok) return;
 
     const filename = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
-    await sendToVortex({ url, filename, referer: item.referrer });
+    await sendToKestrem({ url, filename, referer: item.referrer });
     chrome.downloads.cancel(item.id, () => {
       chrome.downloads.erase({ id: item.id });
     });
   } catch (err) {
-    console.warn('[VortexDM] Fallback to browser download:', err);
+    console.warn('[KestremDM] Fallback to browser download:', err);
   }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'SEND_URL') {
-    sendToVortex(msg.payload)
+    sendToKestrem(msg.payload)
       .then((task) => sendResponse({ ok: true, task }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
