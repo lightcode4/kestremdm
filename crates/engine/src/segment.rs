@@ -170,6 +170,7 @@ pub async fn probe_url(
                 .map(|s| s.to_string())
         })
         .unwrap_or_else(|| "download.bin".to_string());
+    let filename = sanitize_filename(&filename);
 
     Ok(UrlProbeResult {
         url: raw_url.to_string(),
@@ -180,6 +181,36 @@ pub async fn probe_url(
         content_type,
         is_stream,
     })
+}
+
+/// Reduce an untrusted filename (from `Content-Disposition`, the URL path, or the browser bridge)
+/// to a single safe path component so it can never escape the destination directory.
+pub fn sanitize_filename(raw: &str) -> String {
+    const FALLBACK: &str = "download.bin";
+    // Keep only the final component, treating both `/` and `\` as separators.
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = last
+        .chars()
+        .map(|c| match c {
+            c if c.is_control() => '_',
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c => c,
+        })
+        .collect();
+    // Strip leading dots/whitespace (blocks `.`, `..`, hidden dotfiles) and trailing dots/spaces
+    // (Windows silently drops them).
+    let trimmed = cleaned
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return FALLBACK.to_string();
+    }
+    // Cap length at 255 bytes on a char boundary.
+    let mut end = trimmed.len().min(255);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
 }
 
 fn parse_content_disposition_filename(header: &str) -> Option<String> {

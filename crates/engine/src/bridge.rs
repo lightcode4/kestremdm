@@ -257,6 +257,8 @@ const REMOTE_WEB_UI: &str = r#"<!doctype html>
     const tokEl = document.getElementById('tok');
     tokEl.value = localStorage.getItem('kestrem_token') || '';
     tokEl.addEventListener('input', () => localStorage.setItem('kestrem_token', tokEl.value.trim()));
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const num = (v) => Number.isFinite(Number(v)) ? Number(v) : 0;
     async function addUrl() {
       const url = document.getElementById('url').value.trim();
       if (!url) return;
@@ -281,9 +283,9 @@ const REMOTE_WEB_UI: &str = r#"<!doctype html>
             const tot = g.endByte >= g.startByte ? g.endByte - g.startByte + 1 : 0;
             const p = g.completed ? 100 : tot ? Math.min(100, (g.downloadedBytes / tot) * 100) : 0;
             const cls = g.completed ? 'done' : g.stolen ? 'stolen' : '';
-            return `<div class="seg"><div class="fill ${cls}" style="width:${p}%"></div></div>`;
+            return `<div class="seg"><div class="fill ${cls}" style="width:${num(p)}%"></div></div>`;
           }).join('');
-          return `<div class="row"><div class="top"><span>${d.filename}</span><span>${d.status.toUpperCase()} · ${pct}%</span></div><div class="segs">${segs}</div></div>`;
+          return `<div class="row"><div class="top"><span>${esc(d.filename)}</span><span>${esc(String(d.status).toUpperCase())} · ${esc(pct)}%</span></div><div class="segs">${segs}</div></div>`;
         }).join('');
       } catch {}
     }

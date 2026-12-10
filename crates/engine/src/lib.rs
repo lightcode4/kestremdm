@@ -23,7 +23,10 @@ use reqwest::Client;
 use rss::{fetch_feed_entries, RssFeed};
 use rules::{default_rules, match_rule, run_post_pipeline, RoutingRule};
 use updater::{check_for_update, UpdateCheckResult};
-use segment::{build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker};
+use segment::{
+    build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker,
+    sanitize_filename,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -424,7 +427,9 @@ impl DownloadEngine {
                 .ok()
                 .and_then(|u| u.host_str().map(String::from))
                 .unwrap_or_else(|| "stream".to_string());
-            let filename = req.filename.unwrap_or_else(|| format!("{host}_stream.mp4"));
+            let filename = sanitize_filename(
+                &req.filename.unwrap_or_else(|| format!("{host}_stream.mp4")),
+            );
             let matched = match_rule(&req.url, &filename, &rules_snapshot);
             let dir = req
                 .destination_dir
@@ -470,7 +475,7 @@ impl DownloadEngine {
             }
         } else {
             let probe = probe_url(&self.client, &req.url, &req.headers).await?;
-            let filename = req.filename.unwrap_or(probe.filename);
+            let filename = sanitize_filename(&req.filename.unwrap_or(probe.filename));
             let matched = match_rule(&req.url, &filename, &rules_snapshot);
             let dir = req
                 .destination_dir
@@ -1152,6 +1157,20 @@ mod tests {
             .expect("should parse aria2 progress");
         assert_eq!(prog.peers, 12);
         assert_eq!(prog.speed_bps, 5 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_sanitize_filename_blocks_traversal() {
+        assert_eq!(sanitize_filename("../../.zshrc"), "zshrc");
+        assert_eq!(sanitize_filename("/etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename("..\\..\\Windows\\evil.dll"), "evil.dll");
+        assert_eq!(sanitize_filename(".."), "download.bin");
+        assert_eq!(sanitize_filename(""), "download.bin");
+        assert_eq!(sanitize_filename("a/"), "download.bin");
+        assert_eq!(sanitize_filename("bad\0name:?.iso"), "bad_name__.iso");
+        assert_eq!(sanitize_filename("ubuntu-26.04.iso"), "ubuntu-26.04.iso");
+        let long = "é".repeat(200);
+        assert!(sanitize_filename(&long).len() <= 255);
     }
 
     #[test]
