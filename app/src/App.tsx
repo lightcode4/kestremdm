@@ -89,7 +89,7 @@ const EMPTY_SNAPSHOT: TelemetrySnapshot = {
   sidecars: { ytDlpAvailable: false, ffmpegAvailable: false, torrentBackend: null },
   queueConfig: {
     maxConcurrentDownloads: 4,
-    maxPerHost: 2,
+    maxPerHost: 4,
     scheduleStartHour: null,
     scheduleEndHour: null,
   },
@@ -97,6 +97,7 @@ const EMPTY_SNAPSHOT: TelemetrySnapshot = {
   rssFeeds: [],
   downloads: [],
   diagnoses: {},
+  hostBudgets: {},
 };
 
 // Cause → colour: amber for limits you chose or can work around, rose for problems,
@@ -1065,6 +1066,26 @@ export default function App() {
                 </div>
                 <div className="text-sm font-semibold break-all mt-1">{selected.filename}</div>
                 <div className="text-xs font-mono text-zinc-400 mt-1">{selected.host}</div>
+                {(() => {
+                  const budget = snapshot.hostBudgets?.[selected.host];
+                  if (!budget) return null;
+                  // The number the engine settled on for this host. A limit below
+                  // sixteen means the host pushed back and the engine is staying
+                  // under what it will take, which is the difference between a
+                  // slow download and a failed one.
+                  const pushedBack = budget.limit < 16;
+                  return (
+                    <div className="text-[11px] font-mono text-zinc-400 mt-1.5">
+                      <span className="uppercase">connections</span>{' '}
+                      <span className={pushedBack ? 'text-amber-400' : 'text-zinc-200'}>
+                        {budget.inFlight} / {budget.limit}
+                      </span>
+                      {pushedBack && (
+                        <span className="text-zinc-500"> · this host reset us above {budget.limit}</span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {(() => {

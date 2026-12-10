@@ -147,6 +147,13 @@ export interface SidecarStatus {
   torrentBackend: string | null;
 }
 
+/** How many sockets the engine will open to one host right now, and how many are
+ * open. Present only for hosts that have been tried. */
+export interface HostBudgetView {
+  limit: number;
+  inFlight: number;
+}
+
 export interface TelemetrySnapshot {
   totalSpeedBps: number;
   activeDownloads: number;
@@ -166,4 +173,5 @@ export interface TelemetrySnapshot {
   rssFeeds: RssFeed[];
   downloads: DownloadTask[];
   diagnoses: Record<string, Diagnosis>;
+  hostBudgets?: Record<string, HostBudgetView>;
 }
