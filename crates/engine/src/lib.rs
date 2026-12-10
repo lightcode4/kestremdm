@@ -198,6 +198,7 @@ impl DownloadEngine {
                             expected_sha256: None,
                             headers: HashMap::new(),
                             format_id: None,
+                            stream: false,
                         })
                         .await
                         .is_ok()
@@ -311,6 +312,7 @@ impl DownloadEngine {
                     expected_sha256: None,
                     headers: HashMap::new(),
                     format_id: None,
+                    stream: false,
                 })
                 .await;
             results.push(res);
@@ -413,6 +415,7 @@ impl DownloadEngine {
                     .collect(),
                 headers: req.headers,
                 format_id: None,
+                output_name: None,
                 matched_rule_id: None,
                 pipeline_note: None,
                 peers: Some(0),
@@ -422,14 +425,23 @@ impl DownloadEngine {
                 created_at: now,
                 updated_at: now,
             }
-        } else if req.format_id.is_some() || is_stream_url(&req.url) {
+        } else if req.stream || req.format_id.is_some() || is_stream_url(&req.url) {
             let host = url::Url::parse(&req.url)
                 .ok()
                 .and_then(|u| u.host_str().map(String::from))
                 .unwrap_or_else(|| "stream".to_string());
-            let filename = sanitize_filename(
-                &req.filename.unwrap_or_else(|| format!("{host}_stream.mp4")),
-            );
+            let output_name = req
+                .filename
+                .as_deref()
+                .map(sanitize_filename)
+                .map(|f| match f.rsplit_once('.') {
+                    Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+                    _ => f,
+                });
+            let filename = match &output_name {
+                Some(stem) => format!("{stem}.mp4"),
+                None => format!("{host}_stream.mp4"),
+            };
             let matched = match_rule(&req.url, &filename, &rules_snapshot);
             let dir = req
                 .destination_dir
@@ -464,6 +476,7 @@ impl DownloadEngine {
                 }],
                 headers: req.headers,
                 format_id: req.format_id,
+                output_name,
                 matched_rule_id: matched.map(|r| r.id.clone()),
                 pipeline_note: None,
                 peers: None,
@@ -523,6 +536,7 @@ impl DownloadEngine {
                 segments,
                 headers: req.headers,
                 format_id: None,
+                output_name: None,
                 matched_rule_id: matched.map(|r| r.id.clone()),
                 pipeline_note: None,
                 peers: None,
@@ -763,6 +777,8 @@ impl DownloadEngine {
             &task.url,
             &task.destination,
             task.format_id.as_deref(),
+            &task.headers,
+            task.output_name.as_deref(),
             cancel.clone(),
             |p| {
                 if let Ok(mut guard) = tasks_ref.try_write() {
@@ -1172,6 +1188,53 @@ mod tests {
         assert_eq!(sanitize_filename("ubuntu-26.04.iso"), "ubuntu-26.04.iso");
         let long = "é".repeat(200);
         assert!(sanitize_filename(&long).len() <= 255);
+    }
+
+    #[tokio::test]
+    async fn test_stream_flag_routes_any_page_to_ytdlp_with_requested_name() {
+        let dir = std::env::temp_dir().join(format!("kestrem-test-{}", Uuid::new_v4().simple()));
+        let engine = DownloadEngine::new(None, Some(dir.clone())).expect("engine init");
+        let mut headers = HashMap::new();
+        headers.insert("Referer".to_string(), "https://news.example.com/story".to_string());
+        let task = engine
+            .add_download(AddDownloadRequest {
+                url: "https://news.example.com/story".into(),
+                mirrors: Vec::new(),
+                destination_dir: Some(dir.clone()),
+                filename: Some("Launch Day: Recap.mp4".into()),
+                segments: None,
+                expected_sha256: None,
+                headers,
+                format_id: None,
+                stream: true,
+            })
+            .await
+            .expect("stream task queued without probing the page");
+        let _ = engine.remove(&task.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(task.kind, DownloadKind::Stream);
+        assert_eq!(task.output_name.as_deref(), Some("Launch Day_ Recap"));
+        assert_eq!(task.filename, "Launch Day_ Recap.mp4");
+        assert_eq!(task.headers.get("Referer").map(String::as_str), Some("https://news.example.com/story"));
+    }
+
+    #[test]
+    fn test_ytdlp_output_template_and_header_args() {
+        use crate::stream::{header_args, output_template_name};
+        assert_eq!(output_template_name(None), "%(title)s.%(ext)s");
+        assert_eq!(output_template_name(Some("  ")), "%(title)s.%(ext)s");
+        assert_eq!(output_template_name(Some("100% Real")), "100%% Real.%(ext)s");
+
+        let mut h = HashMap::new();
+        h.insert("Referer".to_string(), "https://site.example/watch".to_string());
+        h.insert("Cookie".to_string(), "a=1; b=2".to_string());
+        h.insert("X-Evil\r\nInjected".to_string(), "x".to_string());
+        h.insert("User-Agent".to_string(), "UA\r\nX-Injected: 1".to_string());
+        assert_eq!(
+            header_args(&h),
+            vec!["Cookie:a=1; b=2".to_string(), "Referer:https://site.example/watch".to_string()]
+        );
     }
 
     #[test]

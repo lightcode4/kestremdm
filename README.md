@@ -28,6 +28,7 @@ Most download managers are either stuck in 2005 UIs, Windows-only, ad-ridden, or
 - **Call Mode & True Auto Call Mode:** One-click 15 MB/s cap from the header or menubar tray—or arm **AUTO CALL** to throttle automatically whenever Zoom, FaceTime, Discord, Teams, or Webex is active.
 - **Smart Auto-Routing & Pipelines:** Route files by extension/domain (`Installers`, `Archives`, `Videos`, `Documents`, `ISOs`), auto-extract archives, and run custom post-download shell hooks.
 - **Unified Protocols:** HTTP/1.1 & HTTP/2, **YouTube/HLS/DASH streams** (`yt-dlp` + `ffmpeg` with format picker pills), **BitTorrent / Magnet links**, **Batch Pattern Expander** (`img_[001-100].png`), **Webpage Site Grabber**, and **RSS Auto-Downloader**.
+- **One-Click Video Grabber:** Hover any video for a `⬇ KestremDM` button. The extension spots MP4/WebM files and HLS/DASH streams on the page (badge count + popup list) and picks the best source automatically — YouTube, Vimeo, X, TikTok and other supported sites go through `yt-dlp` for full quality with merged audio, with your cookies and referer forwarded.
 - **Browser Extension Bridge (MV3):** Authenticated localhost bridge (`127.0.0.1:9420`) forwarding cookies & headers from Chrome, Brave, Arc, and Edge—plus **Expired Link Refresh** to resume broken CDN URLs from the exact byte offset.
 - **Headless NAS / Server Daemon:** Run `kestrem --daemon --port 9421` (or Docker) and manage transfers from any browser.
 

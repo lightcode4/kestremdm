@@ -66,6 +66,7 @@ async fn main() {
             expected_sha256: None,
             headers: HashMap::new(),
             format_id: None,
+            stream: false,
         })
         .await
     {

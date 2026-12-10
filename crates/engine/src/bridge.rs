@@ -19,6 +19,9 @@ struct BridgeDownloadPayload {
     user_agent: Option<String>,
     referer: Option<String>,
     segments: Option<usize>,
+    /// Send through the yt-dlp stream pipeline (video pages, HLS/DASH manifests).
+    #[serde(default)]
+    stream: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +236,7 @@ async fn handle_connection(mut stream: TcpStream, engine: DownloadEngine, expect
                             expected_sha256: None,
                             headers,
                             format_id: None,
+                            stream: payload.stream,
                         })
                         .await;
 
