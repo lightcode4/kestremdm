@@ -12,6 +12,7 @@ import type {
   StreamProbeResult,
   TelemetrySnapshot,
   UpdateCheckResult,
+  UrlProbeResult,
 } from './types';
 
 function formatBytes(bytes: number): string {
@@ -95,6 +96,15 @@ export default function App() {
   const [clipboardToastUrl, setClipboardToastUrl] = useState<string | null>(null);
   const lastClipRef = useRef<string>('');
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+
+  // Single error channel: nothing in this app fails silently
+  const [toast, setToast] = useState<{ tone: 'error' | 'info'; text: string } | null>(null);
+  const toastTimer = useRef<number | undefined>(undefined);
+
+  // Pre-flight probe — know size / resumability / type before queueing
+  const [preflight, setPreflight] = useState<UrlProbeResult | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [expectedHash, setExpectedHash] = useState('');
 
   // Rules, Queue & RSS modal state
   const [showSettings, setShowSettings] = useState(false);
@@ -198,6 +208,36 @@ export default function App() {
       .catch(() => setDuplicateTask(null));
   }, [newUrl, showAdd]);
 
+  // Pre-flight probe: debounce, then ask the server what this file actually is
+  useEffect(() => {
+    const trimmed = newUrl.trim();
+    if (!showAdd || addMode !== 'single' || !/^https?:\/\//i.test(trimmed)) {
+      setPreflight(null);
+      setProbing(false);
+      return;
+    }
+    let cancelled = false;
+    setPreflight(null);
+    setProbing(true);
+    const timer = window.setTimeout(() => {
+      invoke<UrlProbeResult>('probe_url', { url: trimmed })
+        .then((res) => {
+          if (!cancelled) setPreflight(res);
+        })
+        .catch(() => {
+          // Probe is advisory only — a failure here must not block the download
+        })
+        .finally(() => {
+          if (!cancelled) setProbing(false);
+        });
+    }, 450);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      setProbing(false);
+    };
+  }, [newUrl, showAdd, addMode]);
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
 
@@ -206,7 +246,7 @@ export default function App() {
         setSnapshot(snap);
         if (snap.downloads.length > 0) setSelectedId(snap.downloads[0].id);
       })
-      .catch(() => {});
+      .catch((e) => fail('Loading the queue', e));
 
     listen<TelemetrySnapshot>('telemetry:update', (event) => {
       const snap = event.payload;
@@ -216,7 +256,7 @@ export default function App() {
       .then((fn) => {
         unlisten = fn;
       })
-      .catch(() => {});
+      .catch((e) => fail('Subscribing to live updates', e));
 
     return () => {
       if (unlisten) unlisten();
@@ -253,6 +293,31 @@ export default function App() {
     ctx.lineWidth = 2;
     ctx.stroke();
   }, [history, snapshot.callMode]);
+
+  function notify(tone: 'error' | 'info', text: string) {
+    setToast({ tone, text });
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(
+      () => setToast(null),
+      tone === 'error' ? 7000 : 3500
+    );
+  }
+
+  function fail(action: string, e: unknown) {
+    const msg = typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
+    notify('error', `${action} failed — ${msg}`);
+  }
+
+  const callModeLabel: 'OFF' | 'AUTO' | 'FORCE' = snapshot.callMode
+    ? 'FORCE'
+    : snapshot.autoCallMode
+      ? 'AUTO'
+      : 'OFF';
+
+  const stolenCount = useMemo(
+    () => snapshot.downloads.reduce((n, d) => n + d.segments.filter((s) => s.stolen).length, 0),
+    [snapshot.downloads]
+  );
 
   const filteredDownloads = useMemo(() => {
     return snapshot.downloads.filter((d) => {
@@ -340,14 +405,19 @@ export default function App() {
             url: newUrl.trim(),
             mirrors,
             segments: newSegments,
-            filename: streamProbe ? `${streamProbe.title}.mp4` : undefined,
-            formatId: selectedFormatId ?? undefined,
+            destinationDir: null,
+            filename: streamProbe ? `${streamProbe.title}.mp4` : null,
+            formatId: selectedFormatId ?? null,
+            expectedSha256: expectedHash.trim() ? expectedHash.trim().toLowerCase() : null,
+            stream: false,
             headers: {},
           },
         });
         setSelectedId(task.id);
         setNewUrl('');
         setMirrorsText('');
+        setExpectedHash('');
+        setPreflight(null);
         setDuplicateTask(null);
         setStreamProbe(null);
         setSelectedFormatId(null);
@@ -355,6 +425,7 @@ export default function App() {
       }
     } catch (e) {
       setErrorMsg(String(e));
+      fail('Adding the download', e);
     }
   }
 
@@ -366,10 +437,22 @@ export default function App() {
   }
 
   async function handleSaveSettings() {
-    await invoke('save_rules', { rules: editRules }).catch(() => {});
-    await invoke('set_queue_config', { config: editQueue }).catch(() => {});
-    await invoke('save_rss_feeds', { feeds: editFeeds }).catch(() => {});
+    const failures: string[] = [];
+    await invoke('save_rules', { rules: editRules }).catch((e) =>
+      failures.push(`rules (${String(e)})`)
+    );
+    await invoke('set_queue_config', { config: editQueue }).catch((e) =>
+      failures.push(`queue (${String(e)})`)
+    );
+    await invoke('save_rss_feeds', { feeds: editFeeds }).catch((e) =>
+      failures.push(`feeds (${String(e)})`)
+    );
+    if (failures.length > 0) {
+      notify('error', `Could not save: ${failures.join(', ')}`);
+      return;
+    }
     setShowSettings(false);
+    notify('info', 'Settings saved');
   }
 
   function handleAddRssFeed() {
@@ -394,19 +477,31 @@ export default function App() {
     setNewFeedFilter('');
   }
 
-  async function toggleCallMode() {
-    await invoke('set_call_mode', { enabled: !snapshot.callMode }).catch(() => {});
-  }
-
-  async function toggleAutoCallMode() {
-    await invoke('set_auto_call_mode', { enabled: !snapshot.autoCallMode }).catch(() => {});
+  // One control, three states: OFF → AUTO → FORCE → OFF
+  async function cycleCallMode() {
+    try {
+      if (!snapshot.callMode && !snapshot.autoCallMode) {
+        await invoke('set_auto_call_mode', { enabled: true });
+        notify('info', 'Call Mode: AUTO — throttles only while Zoom/Meet/Discord is active');
+      } else if (snapshot.autoCallMode && !snapshot.callMode) {
+        await invoke('set_auto_call_mode', { enabled: false });
+        await invoke('set_call_mode', { enabled: true });
+        notify('info', 'Call Mode: FORCE — downloads throttled until you turn it off');
+      } else {
+        await invoke('set_call_mode', { enabled: false });
+        await invoke('set_auto_call_mode', { enabled: false });
+        notify('info', 'Call Mode: OFF — full speed on demand');
+      }
+    } catch (e) {
+      fail('Changing call mode', e);
+    }
   }
 
   async function toggleTask(task: DownloadTask) {
     if (task.status === 'active') {
-      await invoke('pause_download', { id: task.id }).catch(() => {});
+      await invoke('pause_download', { id: task.id }).catch((e) => fail('Pause', e));
     } else if (task.status === 'paused' || task.status === 'failed') {
-      await invoke('resume_download', { id: task.id }).catch(() => {});
+      await invoke('resume_download', { id: task.id }).catch((e) => fail('Resume', e));
     }
   }
 
@@ -419,20 +514,22 @@ export default function App() {
   }
 
   async function removeTask(id: string) {
-    await invoke('remove_download', { id }).catch(() => {});
+    await invoke('remove_download', { id }).catch((e) => fail('Removing from queue', e));
   }
 
   async function revealFile(path: string) {
-    await invoke('reveal_in_folder', { path }).catch(() => {});
+    await invoke('reveal_in_folder', { path }).catch((e) => fail('Revealing in folder', e));
   }
 
   async function openDownloadedFile(path: string) {
-    await invoke('open_file', { path }).catch(() => {});
+    await invoke('open_file', { path }).catch((e) => fail('Opening file', e));
   }
 
   async function handleRefreshUrl(id: string) {
     if (!refreshUrlInput.trim()) return;
-    await invoke('refresh_download_url', { id, newUrl: refreshUrlInput.trim() }).catch(() => {});
+    await invoke('refresh_download_url', { id, newUrl: refreshUrlInput.trim() }).catch((e) =>
+      fail('Resuming with new URL', e)
+    );
     setRefreshUrlInput('');
   }
 
@@ -462,7 +559,7 @@ export default function App() {
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
-      className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100 select-none relative"
+      className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100 relative"
     >
       {dragging && (
         <div className="fixed inset-0 bg-zinc-950/85 border-2 border-dashed border-cyan-400 z-50 flex items-center justify-center pointer-events-none">
@@ -472,7 +569,7 @@ export default function App() {
         </div>
       )}
       {/* Header */}
-      <header className="border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5 flex items-center justify-between gap-3">
+      <header className="border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5 flex items-center justify-between gap-3 select-none">
         <div className="flex items-center gap-3">
           <img
             src="/kestrel-icon.png"
@@ -480,9 +577,6 @@ export default function App() {
             className="h-6 w-6 rounded-md border border-zinc-700/80"
           />
           <span className="font-semibold text-sm tracking-tight">KestremDM</span>
-          <span className="font-mono text-xs px-1.5 py-0.5 rounded border border-zinc-800 text-zinc-400">
-            TELEMETRY PRO
-          </span>
           {updateInfo?.updateAvailable && (
             <button
               onClick={() => openDownloadedFile(updateInfo.releaseUrl)}
@@ -517,30 +611,25 @@ export default function App() {
             RULES & QUEUE
           </button>
           <button
-            onClick={toggleAutoCallMode}
-            title="Automatically throttle when Zoom, Meet, Discord, or FaceTime is active"
+            onClick={cycleCallMode}
+            title="Throttle downloads during calls — click to cycle OFF → AUTO (detect Zoom/Meet/Discord) → FORCE (always throttled)"
             className={`px-2.5 py-1 rounded border font-mono cursor-pointer transition ${
-              snapshot.autoCallMode
-                ? snapshot.detectedCallApp
-                  ? 'border-amber-400 text-amber-400 bg-amber-400/15'
-                  : 'border-emerald-400/70 text-emerald-400 bg-emerald-400/10'
-                : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-emerald-400'
+              callModeLabel === 'FORCE'
+                ? 'border-amber-400 text-amber-400 bg-amber-400/15'
+                : callModeLabel === 'AUTO'
+                  ? 'border-emerald-400/70 text-emerald-400 bg-emerald-400/10'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-emerald-400'
             }`}
           >
-            AUTO CALL {snapshot.detectedCallApp ? `(${snapshot.detectedCallApp})` : snapshot.autoCallMode ? 'ON' : 'OFF'}
+            CALL · {callModeLabel}
+            {snapshot.detectedCallApp ? ` (${snapshot.detectedCallApp})` : ''}
           </button>
           <button
-            onClick={toggleCallMode}
-            className={`px-2.5 py-1 rounded border font-mono cursor-pointer transition ${
-              snapshot.callMode
-                ? 'border-amber-400 text-amber-400 bg-amber-400/10'
-                : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-amber-400'
-            }`}
-          >
-            CALL MODE {snapshot.callMode ? 'ON' : 'OFF'}
-          </button>
-          <button
-            onClick={() => invoke('pause_all').catch(() => {})}
+            onClick={() =>
+              invoke('pause_all')
+                .then(() => notify('info', 'All downloads paused'))
+                .catch((e) => fail('Pausing everything', e))
+            }
             className="px-2.5 py-1 rounded border border-zinc-800 bg-zinc-900 hover:border-cyan-400 font-mono cursor-pointer"
           >
             PAUSE ALL
@@ -589,9 +678,9 @@ export default function App() {
       {/* Main 3-Pane Workspace */}
       <div className="flex-1 grid grid-cols-12 min-h-0">
         {/* Sidebar */}
-        <aside className="col-span-2 border-r border-zinc-800 bg-zinc-900/40 p-3 flex flex-col justify-between gap-4">
+        <aside className="col-span-2 border-r border-zinc-800 bg-zinc-900/40 p-3 flex flex-col justify-between gap-4 min-h-0 overflow-y-auto">
           <nav className="space-y-1 text-xs">
-            {(['all', 'active', 'queued', 'paused', 'completed', 'failed'] as const).map(
+            {(['all', 'active', 'verifying', 'queued', 'paused', 'completed', 'failed'] as const).map(
               (status) => (
                 <button
                   key={status}
@@ -611,7 +700,9 @@ export default function App() {
           <div className="border-t border-zinc-800 pt-3 font-mono text-[11px] text-zinc-500 space-y-1.5">
             <div className="flex justify-between">
               <span>WORK-STEAL</span>
-              <span className="text-amber-400">AUTO</span>
+              <span className={stolenCount > 0 ? 'text-amber-400' : 'text-zinc-600'}>
+                {stolenCount > 0 ? `${stolenCount} STOLEN` : 'IDLE'}
+              </span>
             </div>
             <div className="flex justify-between">
               <span>yt-dlp</span>
@@ -731,7 +822,7 @@ export default function App() {
                   </div>
 
                   {/* Segmented Bar */}
-                  <div className="flex gap-[2px] mb-1.5">
+                  <div className="flex gap-[1px] mb-1.5">
                     {d.segments.map((s) => {
                       const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
                       const sp = s.completed
@@ -742,7 +833,7 @@ export default function App() {
                       return (
                         <div
                           key={s.index}
-                          className="flex-1 h-2 bg-zinc-900 rounded-[1px] overflow-hidden border border-zinc-800"
+                          className="flex-1 h-1.5 bg-zinc-900 overflow-hidden"
                         >
                           <div
                             className={`h-full ${
@@ -766,6 +857,11 @@ export default function App() {
                       {d.segments.some((s) => s.stolen)
                         ? ` (${d.segments.filter((s) => s.stolen).length} stolen)`
                         : ''}
+                      {d.status !== 'completed' && (
+                        <span className={d.resumable ? 'text-zinc-500' : 'text-amber-500'}>
+                          {d.resumable ? ' · resumable' : ' · no-resume'}
+                        </span>
+                      )}
                     </span>
                     <span>
                       {formatBytes(d.downloadedBytes)} /{' '}
@@ -864,7 +960,7 @@ export default function App() {
                     </span>
                   )}
                 </div>
-                <div className="break-all text-zinc-300">{selected.destination}</div>
+                <div className="break-words text-zinc-300">{selected.destination}</div>
                 {selected.mirrors && selected.mirrors.length > 0 && (
                   <>
                     <div className="text-zinc-500 pt-1">MIRROR POOL</div>
@@ -881,8 +977,35 @@ export default function App() {
                   </>
                 )}
                 <div className="text-zinc-500 pt-1">SHA-256</div>
-                <div className="break-all text-emerald-400">
-                  {selected.sha256 ?? (selected.kind === 'http' ? 'Pending...' : 'N/A')}
+                <div
+                  className={`break-all ${
+                    !selected.sha256
+                      ? 'text-zinc-500'
+                      : selected.expectedSha256 && selected.sha256 !== selected.expectedSha256
+                        ? 'text-rose-400'
+                        : 'text-emerald-400'
+                  }`}
+                >
+                  {selected.sha256
+                    ? selected.expectedSha256 && selected.sha256 !== selected.expectedSha256
+                      ? `✗ mismatch · ${selected.sha256}`
+                      : selected.expectedSha256
+                        ? `✓ verified · ${selected.sha256}`
+                        : selected.sha256
+                    : selected.kind === 'http'
+                      ? 'pending…'
+                      : 'n/a'}
+                </div>
+                {selected.expectedSha256 && !selected.sha256 && (
+                  <div className="text-zinc-500 text-[11px]">
+                    expected {selected.expectedSha256.slice(0, 16)}…
+                  </div>
+                )}
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-zinc-500">RESUME</span>
+                  <span className={selected.resumable ? 'text-cyan-400' : 'text-amber-400'}>
+                    {selected.resumable ? 'SEGMENTED' : 'RESTART ONLY'}
+                  </span>
                 </div>
                 {selected.error && (
                   <div className="text-rose-400 pt-1">ERROR: {selected.error}</div>
@@ -1034,6 +1157,35 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="space-y-2">
+                    {probing && !preflight && (
+                      <div className="text-[11px] font-mono text-zinc-500">Probing server…</div>
+                    )}
+                    {preflight && (
+                      <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950 font-mono text-[11px] space-y-1">
+                        <div className="flex justify-between gap-3">
+                          <span className="text-zinc-500 shrink-0">FILE</span>
+                          <span className="text-zinc-200 truncate">{preflight.filename}</span>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <span className="text-zinc-500">SIZE</span>
+                          <span className="text-zinc-200 tabular-nums">
+                            {preflight.totalBytes ? formatBytes(preflight.totalBytes) : 'unknown'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <span className="text-zinc-500">RESUME</span>
+                          <span className={preflight.resumable ? 'text-cyan-400' : 'text-amber-400'}>
+                            {preflight.resumable ? 'SEGMENTED' : 'RESTART ONLY (no range support)'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <span className="text-zinc-500">TYPE</span>
+                          <span className="text-zinc-400 truncate">
+                            {preflight.contentType ?? 'unknown'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between text-xs font-mono">
                       <span className="text-zinc-400">SEGMENTS (AUTO WORK-STEAL)</span>
                       <select
@@ -1054,6 +1206,27 @@ export default function App() {
                       placeholder="Optional mirror URLs (one per line) for multi-mirror acceleration..."
                       className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px] focus:outline-none focus:border-cyan-400"
                     />
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-mono text-zinc-400">
+                        EXPECTED SHA-256 <span className="text-zinc-600">(optional · verified on completion)</span>
+                      </div>
+                      <input
+                        value={expectedHash}
+                        onChange={(e) => setExpectedHash(e.target.value)}
+                        placeholder="paste a 64-char hash to verify the finished file"
+                        spellCheck={false}
+                        className={`w-full bg-zinc-950 border rounded px-2 py-1.5 font-mono text-[11px] focus:outline-none ${
+                          expectedHash.trim() && !/^[a-fA-F0-9]{64}$/.test(expectedHash.trim())
+                            ? 'border-rose-400/70 focus:border-rose-400'
+                            : 'border-zinc-800 focus:border-cyan-400'
+                        }`}
+                      />
+                      {expectedHash.trim() && !/^[a-fA-F0-9]{64}$/.test(expectedHash.trim()) && (
+                        <div className="text-[11px] font-mono text-rose-400">
+                          Not a valid SHA-256 — needs exactly 64 hex characters.
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </>
@@ -1242,7 +1415,11 @@ export default function App() {
                   RSS Auto-Downloader Feeds
                 </span>
                 <button
-                  onClick={() => invoke('poll_rss_feeds').catch(() => {})}
+                  onClick={() =>
+                    invoke('poll_rss_feeds')
+                      .then((n) => notify('info', `Checked feeds — ${n} new item(s)`))
+                      .catch((e) => fail('Checking feeds', e))
+                  }
                   className="px-2 py-0.5 rounded border border-zinc-700 text-[11px] font-mono text-cyan-400 hover:border-cyan-400 cursor-pointer"
                 >
                   Check Feeds Now
@@ -1344,6 +1521,27 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* Failure / status toast — the single channel for anything that goes wrong */}
+      {toast && (
+        <div
+          className={`fixed bottom-4 left-4 z-[60] max-w-md rounded-lg border px-3 py-2 font-mono text-xs shadow-2xl ${
+            toast.tone === 'error'
+              ? 'bg-rose-950/95 border-rose-400/60 text-rose-100'
+              : 'bg-zinc-900 border-cyan-400/60 text-zinc-200'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            <span className="flex-1 whitespace-pre-wrap break-words">{toast.text}</span>
+            <button
+              onClick={() => setToast(null)}
+              className="text-zinc-500 hover:text-zinc-100 cursor-pointer shrink-0"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Command Palette (Cmd+K) & Time Machine Search */}
       {showPalette && (
         <div
@@ -1374,21 +1572,12 @@ export default function App() {
                 </button>
                 <button
                   onClick={() => {
-                    toggleCallMode();
+                    cycleCallMode();
                     setShowPalette(false);
                   }}
                   className="px-2.5 py-1 rounded border border-zinc-800 hover:border-amber-400 cursor-pointer"
                 >
-                  Toggle Call Mode
-                </button>
-                <button
-                  onClick={() => {
-                    toggleAutoCallMode();
-                    setShowPalette(false);
-                  }}
-                  className="px-2.5 py-1 rounded border border-zinc-800 hover:border-emerald-400 cursor-pointer"
-                >
-                  Toggle Auto Call
+                  Cycle Call Mode ({callModeLabel})
                 </button>
                 <button
                   onClick={() => {
