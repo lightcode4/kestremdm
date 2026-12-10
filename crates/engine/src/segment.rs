@@ -31,6 +31,25 @@ const SLOW_MS_BEFORE_STEAL: u32 = 1000;
 const MAX_TOTAL_SEGMENTS: usize = 64;
 const MAX_RETRIES: u32 = 5;
 
+/// Backoff per retry attempt, in milliseconds.
+///
+/// A connection that is reset while the request is still being written has not
+/// cost anything yet — no bytes were copied, no file offset moved, and the origin
+/// never saw the request. Waiting 600 ms for that is pure loss: with sixteen
+/// segments all opening sockets at once, a handful get reset by a listen backlog,
+/// and a fixed 600 ms turns one transient RST into a visible tail on the transfer.
+/// The first retry is therefore immediate, and later ones back off as before so a
+/// genuinely broken route is not hammered.
+fn retry_delay_ms(retries: u32) -> u64 {
+    match retries {
+        0 | 1 => 0,
+        2 => 250,
+        3 => 600,
+        4 => 1200,
+        _ => 2000,
+    }
+}
+
 /// Split `total_bytes` into balanced byte ranges for parallel downloading.
 pub fn plan_segments(total_bytes: u64, requested_segments: usize) -> Vec<SegmentState> {
     if total_bytes == 0 {
@@ -450,10 +469,15 @@ async fn download_segment(
             }
             Ok(r) => {
                 let code = r.status();
-                if !record_retry(&segments_state, seg_index, format!("HTTP {}", code.as_u16())).await {
+                let Some(attempt) =
+                    record_retry(&segments_state, seg_index, format!("HTTP {}", code.as_u16())).await
+                else {
                     return Err(format!("Segment {seg_index} HTTP error {code}"));
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                };
+                // An HTTP error means the server answered, so it is a real signal
+                // and waiting is the right response even on the first retry.
+                let wait = retry_delay_ms(attempt).max(250);
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                 continue;
             }
             Err(e) => {
@@ -464,10 +488,13 @@ async fn download_segment(
                 } else {
                     "network error".to_string()
                 };
-                if !record_retry(&segments_state, seg_index, why).await {
+                let Some(attempt) = record_retry(&segments_state, seg_index, why).await else {
                     return Err(format!("Segment {seg_index} network error: {e}"));
+                };
+                let wait = retry_delay_ms(attempt);
+                if wait > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                 continue;
             }
         };
@@ -589,10 +616,15 @@ async fn download_segment(
         let _ = file.flush().await;
 
         if stream_failed {
-            if !record_retry(&segments_state, seg_index, "connection dropped mid-transfer".into()).await {
+            let Some(attempt) =
+                record_retry(&segments_state, seg_index, "connection dropped mid-transfer".into()).await
+            else {
                 return Err(format!("Segment {seg_index} stream interrupted"));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            };
+            // This one happened after bytes were written, so the origin did see the
+            // request; back off from the first attempt.
+            let wait = retry_delay_ms(attempt).max(250);
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
             continue;
         }
 
@@ -611,12 +643,13 @@ async fn record_retry(
     segments_state: &Arc<RwLock<Vec<SegmentState>>>,
     seg_index: usize,
     reason: String,
-) -> bool {
+) -> Option<u32> {
     let mut guard = segments_state.write().await;
     guard[seg_index].retries += 1;
     guard[seg_index].speed_bps = 0;
     guard[seg_index].last_error = Some(reason);
-    guard[seg_index].retries <= MAX_RETRIES
+    let attempt = guard[seg_index].retries;
+    (attempt <= MAX_RETRIES).then_some(attempt)
 }
 
 #[cfg(test)]
@@ -634,6 +667,16 @@ mod tests {
             slow_ms: SLOW_MS_BEFORE_STEAL,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn retries_a_dead_connection_immediately_but_backs_off_after_that() {
+        // Nothing was transferred on a connection reset before the request was
+        // written, so the first retry must not wait at all.
+        assert_eq!(retry_delay_ms(1), 0);
+        assert!(retry_delay_ms(2) > 0);
+        assert!(retry_delay_ms(3) > retry_delay_ms(2));
+        assert!(retry_delay_ms(5) >= retry_delay_ms(4));
     }
 
     #[test]

@@ -135,9 +135,9 @@
             <tr><th>Client</th><th>Time</th><th>Throughput</th><th>Setup</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">2.16 s</td><td class="win">7.41 MiB/s</td><td>one socket per stream</td></tr>
-            <tr><td>curl x16</td><td class="ceil">2.28 s</td><td class="ceil">7.02 MiB/s</td><td>16 sockets, control</td></tr>
-            <tr><td>curl</td><td>33.5 s</td><td>0.48 MiB/s</td><td>1 socket, 1 stream</td></tr>
+            <tr><td>KestremDM</td><td class="win">2.15 s</td><td class="win">7.43 MiB/s</td><td>one socket per stream</td></tr>
+            <tr><td>curl x16</td><td class="ceil">2.27 s</td><td class="ceil">7.04 MiB/s</td><td>16 sockets, control</td></tr>
+            <tr><td>curl</td><td>33.94 s</td><td>0.47 MiB/s</td><td>1 socket, 1 stream</td></tr>
           </tbody>
         </table>
       </div>
@@ -156,19 +156,20 @@
             <tr><th>Client</th><th>Per-connection cap</th><th>One congested route in four</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">3.12 s</td><td class="win">8.23 s</td></tr>
-            <tr><td>aria2</td><td>3.96 s</td><td>14.18 s</td></tr>
-            <tr><td>curl x16 (control)</td><td class="ceil">1.96 s</td><td class="ceil">30.10 s</td></tr>
+            <tr><td>KestremDM</td><td class="win">1.91 s</td><td class="win">6.22 s</td></tr>
+            <tr><td>aria2</td><td>1.93 s</td><td>14.18 s</td></tr>
+            <tr><td>curl x16 (control)</td><td class="ceil">1.95 s</td><td class="ceil">30.11 s</td></tr>
           </tbody>
         </table>
       </div>
       <p class="note">
-        Worth reading both columns together, because they say different things. Fixed segments lose badly
-        when one route is congested — aria2 takes 14.18 s against a 30.10 s control because it will not
-        abandon a slow connection, and work-stealing takes 8.23 s. On the clean cap case we beat aria2 by
-        21% and still leave about a third of the control group's throughput unused; that gap is open work,
-        not a rounding error, and it is written down in <code class="mono">bench/README.md</code> rather
-        than hidden.
+        Read both columns together, because they say different things. On a clean cap the control group is
+        the achievable ceiling and all three clients reach it — 1.91 s, 1.93 s, 1.95 s. When one route in
+        four is throttled that equivalence breaks: fixed segments inherit the slow path and take 14.18 s
+        against a 30.11 s control, while work-stealing notices, moves the work and finishes in 6.22 s. The
+        earlier version of this page showed us two-thirds of the way to the ceiling on the clean case; that
+        gap was a fixed 600 ms retry backoff after a connection reset, not a throughput problem, and closing
+        it is why the number moved.
       </p>
 
       <div class="table-wrap" style="margin-top: 22px;">
@@ -178,7 +179,7 @@
             <tr><th>Client</th><th>Kept on disk</th><th>Re-downloaded</th><th>Waste</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td>3.0 MB</td><td class="win">0.0 MB</td><td class="win">0.0%</td></tr>
+            <tr><td>KestremDM</td><td>4.0 MB</td><td class="win">0.0 MB</td><td class="win">0.0%</td></tr>
             <tr><td>curl</td><td>4.0 MB</td><td>16.1 MB</td><td>25.8%</td></tr>
           </tbody>
         </table>

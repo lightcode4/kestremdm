@@ -82,6 +82,24 @@ connections. That was a small-file artifact — fixed per-request overhead
 dominating a short run — not a connection ceiling. At steady state 16 segments
 do reach the `curl x16` line, and the per-connection cap row above shows it.
 
+A second correction, from the first run of this harness: the cap row used to
+show 3.12 s against a 1.96 s control, with the missing time concentrated in the
+last few hundred milliseconds. The segments were not slow — eight of sixteen
+were being reset on connect, and the client answered every reset with a fixed
+600 ms wait before retrying. Two bugs, one on each side:
+
+- The origin set `request_queue_size = 256` after `socketserver` had already
+  called `listen()`, so the real backlog was still 5. Sixteen simultaneous
+  connects over-ran it. It now re-listens explicitly.
+- The client now retries a reset *before the request was written* immediately,
+  and only backs off on later attempts or when bytes were actually lost. A
+  connection that was never established cost nothing, so charging 600 ms for it
+  was charging for nothing.
+
+Both were test-harness-adjacent, but only one was a harness bug: a real CDN
+edge resets connections too, and a download manager that stalls 600 ms on each
+one is measurably worse for it.
+
 ## Verifying
 
 Every completed run is hashed and compared against the origin's digest. A
