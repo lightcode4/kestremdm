@@ -336,6 +336,57 @@ def run_curl(url, workdir: Path, timeout: float) -> Result:
     return Result("curl", seconds, cpu, out.stat().st_size, True, "single connection")
 
 
+def run_kestrem_mirror(primary, mirror, workdir: Path, timeout: float) -> Result:
+    """The primary URL is dead; one mirror answers."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    proc = subprocess.run(
+        [str(KESTREM), primary, "16", str(workdir), "--mirror", mirror, "--json"],
+        capture_output=True, text=True, timeout=timeout,
+        env=kestrem_env(workdir),
+    )
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    if os.environ.get("BENCH_DEBUG"):
+        print("--- kestrem stdout ---\n" + proc.stdout[-1500:])
+        print("--- kestrem stderr ---\n" + proc.stderr[-800:])
+    events = [json.loads(l) for l in proc.stdout.splitlines() if l.strip().startswith("{")]
+    done = next((e for e in events if e.get("event") == "completed"), None)
+    failed = next((e for e in events if e.get("event") == "failed"), None)
+    if not done:
+        return Result("kestrem", seconds, cpu, 0, False, (failed or {}).get("error", "no completion event"))
+    path = Path(done["path"])
+    ok = path.exists() and done.get("sha256") == sha256_of(path)
+    return Result("kestrem", seconds, cpu, path.stat().st_size, ok, "primary dead, mirror used")
+
+
+def run_aria2_mirror(primary, mirror, workdir: Path, timeout: float) -> Result:
+    """aria2 with both URIs listed. It selects per connection, as we do."""
+    if not shutil.which("aria2c"):
+        return Result("aria2", 0, 0, 0, False, "not installed")
+    workdir.mkdir(parents=True, exist_ok=True)
+    out = workdir / mirror.rsplit("/", 1)[-1]
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    proc = subprocess.run(
+        [
+            "aria2c", "-x16", "-s16", "-k1M",
+            "--file-allocation=none", "--allow-overwrite=true",
+            "--auto-file-renaming=false", "--console-log-level=error",
+            "--summary-interval=0", "--download-result=hide",
+            "--max-tries=1", "--timeout=10",
+            "-d", str(workdir), "-o", out.name, primary, mirror,
+        ],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    if proc.returncode != 0 or not out.exists():
+        return Result("aria2", seconds, cpu, 0, False, f"exit {proc.returncode}")
+    return Result("aria2", seconds, cpu, out.stat().st_size, True, "both URIs listed")
+
+
 def run_curl16(url, workdir: Path, timeout: float) -> Result:
     """Control group: 16 independent curls, one byte range each.
 
@@ -697,6 +748,67 @@ def run_h2_scenario(size_mb, per_conn, latency, timeout, reps=1):
     }
 
 
+def run_mirror_scenario(size_mb, per_conn, latency, timeout, reps=1):
+    """One origin, plus a URL that is not there at all.
+
+    Everything below downloads the same bytes. What differs is whether the tool
+    survives being handed a dead address, and what that costs: a client that pins
+    each connection to one URL either fails outright or spends its whole retry
+    budget on the dead host before noticing the other one.
+    """
+    # A port that was open a moment ago and now is not: connecting is refused
+    # immediately, the way a retired CDN edge behaves.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    dead_port = probe.getsockname()[1]
+    probe.close()
+    dead = f"http://127.0.0.1:{dead_port}/bench.bin"
+
+    runs = []
+    with Origin(size_mb, per_conn, latency, False) as origin:
+        live = origin.info["url"]
+        for rep in range(reps):
+            for tool, fn in (("kestrem", run_kestrem_mirror), ("aria2", run_aria2_mirror)):
+                workdir = TMP_ROOT / f"mirror-{tool}-{rep}"
+                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    res = fn(dead, live, workdir, timeout)
+                except subprocess.TimeoutExpired:
+                    res = Result(tool, None, 0, 0, False, "timed out")
+                runs.append(res)
+
+    by_tool = {}
+    for r in runs:
+        by_tool.setdefault(r.tool, []).append(r)
+    rows = []
+    for tool, rs in by_tool.items():
+        ok = [r for r in rs if r.seconds is not None]
+        if not ok:
+            rows.append({"tool": tool, "seconds": None, "mbs": None, "cpu": 0,
+                         "verified": False, "note": rs[0].note})
+            continue
+        best = sorted(ok, key=lambda r: r.seconds)[len(ok) // 2]
+        rows.append({
+            "tool": tool,
+            "seconds": round(best.seconds, 2),
+            "mbs": round(best.mbs, 2),
+            "cpu": round(best.cpu, 2),
+            "verified": all(r.ok for r in ok),
+            "note": best.note,
+        })
+
+    return {
+        "scenario": "mirror",
+        "title": "A dead primary URL with one working mirror",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "straggler": False,
+        "reps": reps,
+        "rows": rows,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # reporting
 # --------------------------------------------------------------------------- #
@@ -762,7 +874,7 @@ def aria2_version() -> str:
 def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
     ap.add_argument("--scenario", default="all",
-                    choices=["all", "segment-cap", "straggler", "resume", "h2"])
+                    choices=["all", "segment-cap", "straggler", "resume", "h2", "mirror"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -795,6 +907,9 @@ def main():
                                              args.timeout, args.reps))
         else:
             print("skipping h2 scenario: node not found", file=sys.stderr)
+    if args.scenario in ("all", "mirror"):
+        scenarios.append(run_mirror_scenario(
+            args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "resume"):
         scenarios.append(run_resume_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout))

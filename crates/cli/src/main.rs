@@ -25,7 +25,7 @@ const USAGE: &str = "\
 kestrem — segmented download manager (the KestremDM engine, headless)
 
 USAGE
-    kestrem <url> [segments] [output_dir] [--json]
+    kestrem <url> [segments] [output_dir] [--mirror <url>]... [--json]
     kestrem --daemon [--port 9421] [--bind 0.0.0.0] [--json]
     kestrem --register-native-host
     kestrem --help | --version
@@ -36,6 +36,8 @@ ARGS
     [output_dir]    where to save it (default: engine default folder)
 
 OPTIONS
+    --mirror <url>  another URL for the same file; repeatable, and workers fall
+                    back to a healthy one instead of failing on a dead host
     --json          emit newline-delimited JSON events instead of a live line
     --daemon        run the headless server + remote web console
     --port <n>      daemon port (default 9421)
@@ -121,6 +123,7 @@ async fn main() {
     let mut port: u16 = 9421;
     let mut bind = "0.0.0.0".to_string();
     let mut positional: Vec<String> = Vec::new();
+    let mut mirrors: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -150,6 +153,15 @@ async fn main() {
                     Ok(p) => p,
                     Err(_) => die_usage(&format!("--port is not a valid port: {v}")),
                 };
+                i += 2;
+            }
+            // Repeatable: `--mirror a --mirror b`. Workers use whichever URL is
+            // healthy, so a dead mirror costs one retry instead of the download.
+            "--mirror" => {
+                let Some(v) = args.get(i + 1) else {
+                    die_usage("--mirror needs a URL");
+                };
+                mirrors.push(v.clone());
                 i += 2;
             }
             "--bind" => {
@@ -268,7 +280,7 @@ async fn main() {
     let task = match engine
         .add_download(AddDownloadRequest {
             url,
-            mirrors: Vec::new(),
+            mirrors,
             destination_dir,
             filename: None,
             segments: Some(segments),

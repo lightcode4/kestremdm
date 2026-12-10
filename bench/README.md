@@ -13,6 +13,7 @@ python3 bench/run.py                 # all scenarios, 16 MB, median of 1
 python3 bench/run.py --reps 3        # median of 3
 python3 bench/run.py --scenario resume
 python3 bench/run.py --scenario h2   # needs node (built-in http2 module)
+python3 bench/run.py --scenario mirror
 ```
 
 Results land in `bench/results/latest.md` and a timestamped JSON next to it.
@@ -65,6 +66,13 @@ measurement is broken, not that the tool is magic.
 **straggler** — the first four range requests crawl at 1/8 speed. A fixed-N
 client stays on those connections and its last chunk takes forever. Reconnecting
 escapes the penalty, which is exactly what work-stealing is supposed to exploit.
+
+**mirror** — one live origin and one URL on a port that is refused. Both tools
+are given the dead address first and the working one second. A client that pins
+connections to the URL it was handed either fails or spends its retry budget on
+the dead host; the file is on disk either way, but only one of those is a
+download. This is the scenario that caught a real bug: rotating the URL also
+rotated the *segment index*, so the worker wrote the wrong byte range.
 
 **h2** — the same file over TLS + ALPN, where a fixed segment count no longer
 implies a connection count. A client that puts every segment on one socket is

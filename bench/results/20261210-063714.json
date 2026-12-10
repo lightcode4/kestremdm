@@ -1,0 +1,35 @@
+{
+  "generated": "2026-12-10 11:37 UTC",
+  "host": "Darwin arm64",
+  "kestrem_version": "kestrem 0.3.0",
+  "aria2_version": "aria2 version 1.37.0",
+  "scenarios": [
+    {
+      "scenario": "mirror",
+      "title": "A dead primary URL with one working mirror",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 1.93,
+          "mbs": 8.31,
+          "cpu": 0.14,
+          "verified": true,
+          "note": "primary dead, mirror used"
+        },
+        {
+          "tool": "aria2",
+          "seconds": 1.92,
+          "mbs": 8.33,
+          "cpu": 0.09,
+          "verified": true,
+          "note": "both URIs listed"
+        }
+      ]
+    }
+  ]
+}

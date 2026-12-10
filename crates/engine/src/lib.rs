@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod connpool;
 pub mod grabber;
 pub mod hash;
+pub mod mirrors;
 pub mod models;
 pub mod diagnose;
 pub mod native_host;
@@ -642,7 +643,29 @@ impl DownloadEngine {
             let sidecar = tokio::spawn(async move {
                 probe_auto_sha256(&sidecar_client, &sidecar_url).await
             });
-            let probe = probe_url(&self.client, &req.url, &req.headers).await?;
+            // The primary URL is what the user pasted, not necessarily what is
+            // reachable. If a mirror answers, the file is still downloadable, so
+            // probe the primary first and then fall back rather than failing on
+            // the one URL that happens to be dead.
+            let probe = match probe_url(&self.client, &req.url, &req.headers).await {
+                Ok(p) => p,
+                Err(primary_err) => {
+                    let mut found = None;
+                    for mirror in req.mirrors.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+                        match probe_url(&self.client, mirror, &req.headers).await {
+                            Ok(p) => {
+                                found = Some(p);
+                                break;
+                            }
+                            Err(e) => tracing::warn!("mirror probe failed for {mirror}: {e}"),
+                        }
+                    }
+                    match found {
+                        Some(p) => p,
+                        None => return Err(primary_err),
+                    }
+                }
+            };
             let filename = sanitize_filename(&req.filename.unwrap_or(probe.filename));
             let matched = match_rule(&req.url, &filename, &rules_snapshot);
             let dir = req
@@ -1069,6 +1092,17 @@ impl DownloadEngine {
             None
         };
 
+        // One health record per distinct URL, shared by every worker, so a host
+        // that just reset a connection is skipped by the other fifteen too.
+        let mirror_health = Arc::new(mirrors::MirrorHealth::new(url_pool.len()));
+        // With somewhere else to go, a URL that fails does not deserve five
+        // retries: rotate first, and only spend the full budget when there is no
+        // alternative. A dead mirror then costs one short delay, not four seconds.
+        // One immediate retry, then rotate. The backoff exists to give a single
+        // flaky route time to recover; when other routes exist, rotating is the
+        // faster recovery, so waiting is the wrong move.
+        let retry_budget = if url_pool.len() > 1 { 1 } else { segment::MAX_RETRIES };
+
         let mut handles = Vec::new();
         for i in 0..task.segments.len() {
             let client = self.client.clone();
@@ -1079,8 +1113,12 @@ impl DownloadEngine {
             let limiter = self.limiter.clone();
             let tok = cancel.clone();
             let pool = pool.clone();
+            let health = mirror_health.clone();
             handles.push(tokio::spawn(async move {
-                run_segment_worker(client, pool, urls, &dest, i, segs, hdrs, limiter, tok, use_range)
+                run_segment_worker(
+                    client, pool, urls, health, &dest, i, segs, hdrs, limiter, tok, use_range,
+                    retry_budget,
+                )
                     .await
             }));
         }

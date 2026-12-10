@@ -174,6 +174,26 @@
 
       <div class="table-wrap" style="margin-top: 22px;">
         <table>
+          <caption class="mono">One dead address and one working mirror · 16 MB</caption>
+          <thead>
+            <tr><th>Client</th><th>Time</th><th>Throughput</th><th>File</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>KestremDM</td><td class="win">1.93 s</td><td class="win">8.28 MiB/s</td><td class="win">verified</td></tr>
+            <tr><td>aria2</td><td>1.93 s</td><td>8.28 MiB/s</td><td>verified</td></tr>
+            <tr><td>curl</td><td>—</td><td>—</td><td>cannot take a mirror</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        Both URLs are passed, the dead one first. Neither tool is faster here — the
+        point is that the file arrives at all, at the same speed as if the address
+        had been correct, because a URL that fails is skipped instead of eaten by
+        the retry budget.
+      </p>
+
+      <div class="table-wrap" style="margin-top: 22px;">
+        <table>
           <caption class="mono">SIGKILL at 25%, restart, count the bytes fetched twice</caption>
           <thead>
             <tr><th>Client</th><th>Kept on disk</th><th>Re-downloaded</th><th>Waste</th></tr>

@@ -1,3 +1,4 @@
+use crate::mirrors::MirrorHealth;
 use crate::models::{SegmentState, UrlProbeResult};
 use crate::stream::is_stream_url;
 use crate::throttle::BandwidthLimiter;
@@ -29,7 +30,7 @@ const MIN_STEAL_REMAINING: u64 = MIN_STEAL_CHUNK * 2; // 256 KiB before splittin
 /// How long a segment must stay behind before it counts as congested.
 const SLOW_MS_BEFORE_STEAL: u32 = 1000;
 const MAX_TOTAL_SEGMENTS: usize = 64;
-const MAX_RETRIES: u32 = 5;
+pub const MAX_RETRIES: u32 = 5;
 
 /// Backoff per retry attempt, in milliseconds.
 ///
@@ -335,12 +336,17 @@ pub fn parse_sha256_token(text: &str) -> Option<String> {
     None
 }
 
-/// Worker loop: downloads its initial segment (round-robin across primary + mirror URLs),
-/// then dynamically steals work from the slowest remaining segment until all ranges are complete.
+/// Worker loop: downloads its initial segment, then dynamically steals work from
+/// the slowest remaining segment until all ranges are complete.
+///
+/// When the file is reachable from several URLs the segment is not pinned to one
+/// of them: a failure rotates to the next healthy URL and only fails the worker
+/// once every URL has been tried at least once. See [`crate::mirrors`].
 pub async fn run_segment_worker(
     client: Client,
     pool: Option<Arc<crate::connpool::ConnPool>>,
     urls: Vec<String>,
+    health: Arc<MirrorHealth>,
     dest_path: &Path,
     initial_index: usize,
     segments_state: Arc<RwLock<Vec<SegmentState>>>,
@@ -348,12 +354,22 @@ pub async fn run_segment_worker(
     limiter: BandwidthLimiter,
     cancel: CancellationToken,
     use_range: bool,
+    retry_budget: u32,
 ) -> Result<(), String> {
-    let mut current_index = initial_index;
+    // Two cursors, and keeping them apart matters: the segment this worker is
+    // responsible for only changes when it steals, while the URL only changes
+    // when one fails. Conflating them once downloaded the wrong byte range.
+    let mut seg_index = initial_index;
+    let mut url_cursor = initial_index;
     let url_count = urls.len().max(1);
+    // How many distinct URLs this segment has already been given to. Only counts
+    // a URL once, so a two-mirror file tries both and then gives up rather than
+    // cycling until the retry budget runs out.
+    let mut urls_tried: u32 = 0;
 
     loop {
-        let url = urls[current_index % url_count].clone();
+        let url_index = health.pick(url_cursor % url_count);
+        let url = urls[url_index % url_count].clone();
         // On HTTP/2 a worker asks for a stream slot rather than assuming it owns a
         // socket; the pool decides which connection carries it. Releasing the slot
         // when the segment is done is what lets a waiting worker start early
@@ -369,16 +385,36 @@ pub async fn run_segment_worker(
             worker_client,
             url,
             dest_path,
-            current_index,
+            seg_index,
             segments_state.clone(),
             extra_headers.clone(),
             limiter.clone(),
             cancel.clone(),
             use_range,
+            retry_budget,
         )
         .await;
         drop(slot);
-        result?;
+
+        match result {
+            // No reset of urls_tried here: the only place the loop can go next is
+            // the steal branch below, which resets it when it takes new work.
+            Ok(()) => health.record_success(url_index),
+            Err(e) => {
+                health.record_failure(url_index);
+                urls_tried += 1;
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                // Every URL has had a turn: this is not one bad mirror, it is the
+                // file. Report the error rather than looping on a dead host.
+                if urls_tried as usize >= url_count {
+                    return Err(e);
+                }
+                url_cursor = url_index + 1;
+                continue;
+            }
+        }
 
         if cancel.is_cancelled() || !use_range {
             return Ok(());
@@ -401,7 +437,11 @@ pub async fn run_segment_worker(
         };
 
         match stolen {
-            Some(next_idx) => current_index = next_idx,
+            Some(next_idx) => {
+                seg_index = next_idx;
+                url_cursor = next_idx;
+                urls_tried = 0;
+            }
             None => return Ok(()),
         }
     }
@@ -419,6 +459,7 @@ async fn download_segment(
     limiter: BandwidthLimiter,
     cancel: CancellationToken,
     use_range: bool,
+    retry_budget: u32,
 ) -> Result<(), String> {
     loop {
         if cancel.is_cancelled() {
@@ -470,7 +511,7 @@ async fn download_segment(
             Ok(r) => {
                 let code = r.status();
                 let Some(attempt) =
-                    record_retry(&segments_state, seg_index, format!("HTTP {}", code.as_u16())).await
+                    record_retry(&segments_state, seg_index, format!("HTTP {}", code.as_u16()), retry_budget).await
                 else {
                     return Err(format!("Segment {seg_index} HTTP error {code}"));
                 };
@@ -488,7 +529,7 @@ async fn download_segment(
                 } else {
                     "network error".to_string()
                 };
-                let Some(attempt) = record_retry(&segments_state, seg_index, why).await else {
+                let Some(attempt) = record_retry(&segments_state, seg_index, why, retry_budget).await else {
                     return Err(format!("Segment {seg_index} network error: {e}"));
                 };
                 let wait = retry_delay_ms(attempt);
@@ -617,7 +658,13 @@ async fn download_segment(
 
         if stream_failed {
             let Some(attempt) =
-                record_retry(&segments_state, seg_index, "connection dropped mid-transfer".into()).await
+                record_retry(
+                    &segments_state,
+                    seg_index,
+                    "connection dropped mid-transfer".into(),
+                    retry_budget,
+                )
+                .await
             else {
                 return Err(format!("Segment {seg_index} stream interrupted"));
             };
@@ -643,13 +690,14 @@ async fn record_retry(
     segments_state: &Arc<RwLock<Vec<SegmentState>>>,
     seg_index: usize,
     reason: String,
+    budget: u32,
 ) -> Option<u32> {
     let mut guard = segments_state.write().await;
     guard[seg_index].retries += 1;
     guard[seg_index].speed_bps = 0;
     guard[seg_index].last_error = Some(reason);
     let attempt = guard[seg_index].retries;
-    (attempt <= MAX_RETRIES).then_some(attempt)
+    (attempt <= budget).then_some(attempt)
 }
 
 #[cfg(test)]
