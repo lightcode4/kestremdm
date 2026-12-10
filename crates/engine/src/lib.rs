@@ -17,7 +17,8 @@ pub mod updater;
 use chrono::{Local, Timelike, Utc};
 use grabber::{grab_links_from_page, GrabbedLink};
 use models::{
-    AddDownloadRequest, DownloadKind, DownloadStatus, DownloadTask, QueueConfig, SegmentState,
+    AddDownloadRequest, BridgeStatus, DownloadKind, DownloadStatus, DownloadTask, QueueConfig,
+    SegmentState,
     SidecarStatus, StreamProbeResult, TelemetrySnapshot, UrlProbeResult,
 };
 use reqwest::Client;
@@ -30,7 +31,7 @@ use segment::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use store::DownloadStore;
 use stream::{detect_sidecars, download_stream, is_stream_url, probe_stream};
@@ -57,11 +58,15 @@ pub struct DownloadEngine {
     queue_config: Arc<RwLock<QueueConfig>>,
     limiter: BandwidthLimiter,
     call_mode: Arc<AtomicBool>,
+    /// The cap the user chose (0 = unlimited). Call Mode lowers the effective cap temporarily
+    /// and restores this one when it ends.
+    user_speed_limit_bps: Arc<AtomicU64>,
     auto_call_mode: Arc<AtomicBool>,
     detected_call_app: Arc<RwLock<Option<String>>>,
     default_dir: PathBuf,
     bridge_port: u16,
     bridge_token: String,
+    bridge_status: Arc<std::sync::RwLock<BridgeStatus>>,
     sidecars: SidecarStatus,
     schedule_notify: Arc<Notify>,
     telemetry_tx: broadcast::Sender<TelemetrySnapshot>,
@@ -123,11 +128,13 @@ impl DownloadEngine {
             queue_config: Arc::new(RwLock::new(QueueConfig::default())),
             limiter: BandwidthLimiter::new(None),
             call_mode: Arc::new(AtomicBool::new(false)),
+            user_speed_limit_bps: Arc::new(AtomicU64::new(0)),
             auto_call_mode: Arc::new(AtomicBool::new(false)),
             detected_call_app: Arc::new(RwLock::new(None)),
             default_dir,
             bridge_port: bridge::DEFAULT_BRIDGE_PORT,
             bridge_token,
+            bridge_status: Arc::new(std::sync::RwLock::new(BridgeStatus::NotStarted)),
             sidecars: detect_sidecars(),
             schedule_notify: Arc::new(Notify::new()),
             telemetry_tx,
@@ -344,10 +351,16 @@ impl DownloadEngine {
             active_downloads,
             active_sockets,
             speed_limit_bps: self.limiter.limit_bps(),
+            user_speed_limit_bps: self.user_speed_limit(),
             call_mode: self.call_mode.load(Ordering::Relaxed),
             auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
             detected_call_app: self.detected_call_app.read().await.clone(),
             bridge_port: self.bridge_port,
+            bridge_listening: matches!(self.bridge_status(), BridgeStatus::Listening),
+            bridge_error: match self.bridge_status() {
+                BridgeStatus::Failed(e) => Some(e),
+                _ => None,
+            },
             bridge_token: self.bridge_token.clone(),
             sidecars: self.sidecars.clone(),
             queue_config: self.queue_config.read().await.clone(),
@@ -359,16 +372,45 @@ impl DownloadEngine {
 
     pub fn set_call_mode(&self, enabled: bool) {
         self.call_mode.store(enabled, Ordering::Relaxed);
-        if enabled {
-            self.limiter.set_limit_bps(Some(CALL_MODE_CAP_BPS));
-        } else {
-            self.limiter.set_limit_bps(None);
+        self.apply_effective_limit();
+    }
+
+    /// Set the user's own bandwidth cap (`None` or `Some(0)` = unlimited). Call Mode, when on,
+    /// still wins if it is stricter; turning it off falls back to this cap, not to unlimited.
+    pub fn set_speed_limit_bps(&self, limit_bps: Option<u64>) {
+        self.user_speed_limit_bps
+            .store(limit_bps.unwrap_or(0), Ordering::Relaxed);
+        self.apply_effective_limit();
+    }
+
+    pub fn user_speed_limit(&self) -> Option<u64> {
+        match self.user_speed_limit_bps.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(v),
         }
     }
 
-    pub fn set_speed_limit_bps(&self, limit_bps: Option<u64>) {
-        self.call_mode.store(false, Ordering::Relaxed);
-        self.limiter.set_limit_bps(limit_bps);
+    fn apply_effective_limit(&self) {
+        let user = self.user_speed_limit();
+        let effective = if self.call_mode.load(Ordering::Relaxed) {
+            Some(user.map_or(CALL_MODE_CAP_BPS, |u| u.min(CALL_MODE_CAP_BPS)))
+        } else {
+            user
+        };
+        self.limiter.set_limit_bps(effective);
+    }
+
+    pub fn bridge_status(&self) -> BridgeStatus {
+        self.bridge_status
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or(BridgeStatus::NotStarted)
+    }
+
+    pub(crate) fn set_bridge_status(&self, status: BridgeStatus) {
+        if let Ok(mut s) = self.bridge_status.write() {
+            *s = status;
+        }
     }
 
     pub async fn add_download(&self, req: AddDownloadRequest) -> Result<DownloadTask, String> {
@@ -1273,5 +1315,71 @@ mod tests {
         let snap = engine.snapshot().await;
         assert!(snap.call_mode);
         assert_eq!(snap.speed_limit_bps, Some(CALL_MODE_CAP_BPS));
+    }
+
+    #[tokio::test]
+    async fn test_user_speed_limit_survives_call_mode() {
+        let engine = DownloadEngine::new(None, None).expect("engine init");
+        let mb = 1024 * 1024;
+
+        // A user cap looser than Call Mode: Call Mode tightens it, then hands it back
+        engine.set_speed_limit_bps(Some(50 * mb));
+        assert_eq!(engine.snapshot().await.speed_limit_bps, Some(50 * mb));
+        engine.set_call_mode(true);
+        let snap = engine.snapshot().await;
+        assert_eq!(snap.speed_limit_bps, Some(CALL_MODE_CAP_BPS));
+        assert_eq!(snap.user_speed_limit_bps, Some(50 * mb));
+        engine.set_call_mode(false);
+        assert_eq!(engine.snapshot().await.speed_limit_bps, Some(50 * mb));
+
+        // A user cap stricter than Call Mode always wins
+        engine.set_speed_limit_bps(Some(2 * mb));
+        engine.set_call_mode(true);
+        assert_eq!(engine.snapshot().await.speed_limit_bps, Some(2 * mb));
+        engine.set_call_mode(false);
+
+        // Clearing the cap means unlimited
+        engine.set_speed_limit_bps(None);
+        let snap = engine.snapshot().await;
+        assert_eq!(snap.speed_limit_bps, None);
+        assert_eq!(snap.user_speed_limit_bps, None);
+    }
+
+    #[tokio::test]
+    async fn test_bridge_status_reflects_real_bind() {
+        // Occupy a port first, so the bridge must report failure instead of pretending
+        let squatter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy = squatter.local_addr().unwrap().port();
+
+        let engine = DownloadEngine::new(None, None).expect("engine init");
+        assert!(!engine.snapshot().await.bridge_listening);
+        bridge::spawn_extension_bridge(engine.clone(), busy, "t".into());
+        let mut snap = engine.snapshot().await;
+        for _ in 0..50 {
+            if snap.bridge_error.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            snap = engine.snapshot().await;
+        }
+        assert!(!snap.bridge_listening);
+        assert!(snap.bridge_error.unwrap().contains("already in use"));
+
+        // A free port: listening becomes true
+        let free = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let engine = DownloadEngine::new(None, None).expect("engine init");
+        bridge::spawn_extension_bridge(engine.clone(), free, "t".into());
+        for _ in 0..50 {
+            if engine.snapshot().await.bridge_listening {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let snap = engine.snapshot().await;
+        assert!(snap.bridge_listening);
+        assert_eq!(snap.bridge_error, None);
     }
 }

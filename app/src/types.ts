@@ -124,10 +124,13 @@ export interface TelemetrySnapshot {
   activeDownloads: number;
   activeSockets: number;
   speedLimitBps: number | null;
+  userSpeedLimitBps: number | null;
   callMode: boolean;
   autoCallMode: boolean;
   detectedCallApp: string | null;
   bridgePort: number;
+  bridgeListening: boolean;
+  bridgeError: string | null;
   bridgeToken: string;
   sidecars: SidecarStatus;
   queueConfig: QueueConfig;

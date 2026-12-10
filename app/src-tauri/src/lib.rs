@@ -157,6 +157,13 @@ async fn set_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), 
     Ok(())
 }
 
+/// User bandwidth cap in bytes/second; `None` or 0 removes it.
+#[tauri::command]
+async fn set_speed_limit(state: State<'_, AppState>, bps: Option<u64>) -> Result<(), String> {
+    state.engine.set_speed_limit_bps(bps.filter(|v| *v > 0));
+    Ok(())
+}
+
 #[tauri::command]
 async fn set_auto_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.engine.set_auto_call_mode(enabled);
@@ -397,6 +404,7 @@ pub fn run() {
             pause_all,
             set_call_mode,
             set_auto_call_mode,
+            set_speed_limit,
             check_duplicate,
             get_rules,
             save_rules,
