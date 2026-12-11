@@ -100,9 +100,9 @@ edge.
 
 | tool | done in (s) | completed |
 | --- | --- | --- |
-| kestrem | 4.36 | yes |
-| curl x8 (h2) | 4.33 | yes |
-| curl x16 (h2) | 2.19 | no — 8 ranges never arrive |
+| kestrem | 4.26 | yes |
+| curl x8 (h2) | 4.26 | yes |
+| curl x16 (h2) | 2.16 | no — 8 ranges never arrive |
 
 The wall is 4 s: eight sockets at 0.5 MiB/s is 4 MiB/s, and the file is 16 MB. The
 first implementation of this scenario failed the download at 93.75% with 174 refused
@@ -130,10 +130,10 @@ a limit derived from how many connections the host just accepted.
 
 | ceiling | kestrem | aria2 |
 | --- | --- | --- |
-| none | 4.07 s, 4/4 | 4.01 s, 4/4 |
-| 32 | 8.08 s, 4/4 | 63.91 s, 2-4/4 |
-| 16 | 16.09 s, 4/4 | 63.95 s, 2-4/4 |
-| 8 | 32.25 s, 4/4 | 63.97 s, 2-4/4 |
+| none | 4.08 s, 4/4 | 4.00 s, 4/4 |
+| 32 | 8.06 s, 4/4 | 63.93 s, 2-4/4 |
+| 16 | 16.10 s, 4/4 | 63.92 s, 2-4/4 |
+| 8 | 32.25 s, 4/4 | 63.93 s, 1-4/4 |
 
 The walls are set by the ceiling, not by the client: at 16 the host gives at most
 8 MiB/s, so 128 MB cannot finish faster than 16 s, and 32.2 s at a ceiling of 8 is
@@ -158,6 +158,60 @@ A fourth was in the waiting itself: a blocked worker only woke when a slot was
 released, so a worker one slot short of demand slept for a whole segment — 4 s —
 before it could ask to grow. It now re-checks every 100 ms, which is the difference
 between 12.0 s and 8.6 s at a ceiling of exactly 32.
+
+**ipthrottle** — one address, one token bucket. The origin gives the whole
+address 8 MiB/s and takes another 20% away for every connection past the first,
+which is the shape `proof.ovh.net` showed: sixteen sockets are accepted, each gets
+a sixteenth of the budget, and the handshakes and slow-starts cost more than the
+extra parallelism buys. Nothing in the response says a word about it.
+
+| connections | kestrem | plain curl x n | floor |
+| --- | --- | --- | --- |
+| 1 | 2.15 s | 2.07 s | 2.00 s |
+| 4 | 3.27 s | 3.20 s | 2.00 s |
+| 8 | 4.67 s | 4.63 s | 2.00 s |
+| 16 | 5.10 s | 7.19 s | 2.00 s |
+
+`floor` is the file divided by the whole bucket, and it is the same on every row
+on purpose: no arrangement of sockets can beat it. `curl x n` is the honest
+control — it does exactly what it is told, so its column is what the handicap
+costs. kestrem tracks it to eight and then stops tracking it: at sixteen it
+measures 5.10 s, the rate it already had at eight, because it spent the run
+finding that out and then stayed there.
+
+The engine change this drove is a throughput probe in the host budget. Every
+250 ms it samples bytes and keeps an EWMA of the rate. When the remaining file is
+worth at least four windows of transfer it halves the pool for 700 ms: if the rate
+holds at 85% or better the smaller pool is kept, and if it drops the cap goes back.
+Yielding is cooperative — the segment loop flushes at a chunk boundary, writes
+back what it has, and hands its slot back, so no bytes and no retries are thrown
+away.
+
+Two details were not obvious, and both were ten-times-slower bugs first:
+
+- The ceiling has to come down with the cap, and it has to be clamped to the *new*
+  cap. Growth is bounded by the ceiling alone, and the pre-refusal fast start
+  regrows 8 to 16 inside a single tick, so a ceiling left at sixteen undid every
+  probe the instant it fired.
+- The limit has to come down with the cap too, or a yielded worker re-acquires its
+  permit immediately and sixteen workers thrash in lockstep. The first version of
+  this probe ran in 76.66 s against a 7.29 s baseline.
+
+The probe also had to learn when not to run. Against a host that refuses
+connections it is a pure loss: four downloads behind a per-IP ceiling spend the
+whole transfer being reset, so the probe's 700 ms half-pool window buys nothing
+and costs a second per download. The first version of this table was 9.75 / 17.87
+/ 34.00 s against the 8.06 / 16.10 / 32.25 s above — the entire regression was the
+probe asking a question the host had already answered with a TCP reset. It now
+skips a host that refused anything in the last ten seconds, and skips a ceiling a
+previous probe established. The token bucket above never refuses, so it still
+gets probed; the connection ceiling below never stops refusing, so it never does.
+
+Because the horizon check needs four windows of transfer to be worth a probe, a
+16 MB file at 5.4 MiB/s runs out of runway at four connections, which is why the
+table stops at 5.10 s instead of walking down to the 2.15 s single-connection
+number. That is a deliberate trade: hosts that do not throttle never see the probe
+at all.
 
 **resume-h2** — the same kill and restart over TLS + HTTP/2. Resume is the one
 place where protocol and connection count are independent: the offsets live in
@@ -250,8 +304,12 @@ One warning came out of the same exercise. `proof.ovh.net` rate-limits per addre
 a 100 MB transfer with 16 connections took 140 s there, aria2c -x16 did not finish
 inside 300 s, and afterwards a single-stream `curl` was refused outright for a
 while. Sixteen connections to an edge that meters per IP can be far slower than
-one, and nothing in the response says so — the requests simply get slower. This is
-not covered by any scenario yet; the connection budget reacts to resets, not to a
-host that quietly accepts sixteen sockets and gives each one a sixteenth of the
-bandwidth. If a future measurement shows that shape, the response is a
-throughput-per-connection check, not more retries.
+one, and nothing in the response says so — the requests simply get slower.
+
+That shape is now the `ipthrottle` scenario, and the engine answers it with a
+throughput probe instead of more retries: measure the rate at the current pool,
+try half of it, keep the smaller pool when the rate holds. Against a local origin
+shaped like OVH it turns 7.20 s into 4.76 s at sixteen connections. The caveat is
+that a probe costs a window of transfer, so it is only spent when the remaining
+bytes are worth several — a host that throttles for the last kilobyte of a large
+file is still not measured.
