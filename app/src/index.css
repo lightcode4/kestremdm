@@ -1,5 +1,2 @@
 @import "tailwindcss";
-
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
+@import "./theme.css";
