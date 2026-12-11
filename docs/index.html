@@ -126,7 +126,10 @@
         Every number below is produced by <code class="mono">bench/run.py</code>: a local origin throttled to
         0.5 MiB/s per connection with 30 ms time-to-first-byte, median of three runs, every transfer
         verified against the server's SHA-256. <code class="mono">curl x16</code> is the control group —
-        sixteen uncoordinated downloads, i.e. the most any client could take from that server.
+        sixteen uncoordinated downloads, i.e. the most any client could take from that server. Against a
+        real CDN the same engine is network-bound and level with aria2: 140 MB from
+        <code class="mono">cdn.kernel.org</code> took 27.0 s and 26.7 s, against 26.3 s and 33.5 s, both
+        files byte-identical.
       </p>
       <div class="table-wrap">
         <table>
@@ -135,9 +138,9 @@
             <tr><th>Client</th><th>Time</th><th>Throughput</th><th>Setup</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">2.29 s</td><td class="win">6.98 MiB/s</td><td>one socket per stream</td></tr>
-            <tr><td>curl x16</td><td class="ceil">2.34 s</td><td class="ceil">6.82 MiB/s</td><td>16 sockets, control</td></tr>
-            <tr><td>curl</td><td>35.18 s</td><td>0.45 MiB/s</td><td>1 socket, 1 stream</td></tr>
+            <tr><td>KestremDM</td><td class="win">2.23 s</td><td class="win">7.18 MiB/s</td><td>one socket per stream</td></tr>
+            <tr><td>curl x16</td><td class="ceil">2.27 s</td><td class="ceil">7.04 MiB/s</td><td>16 sockets, control</td></tr>
+            <tr><td>curl</td><td>33.94 s</td><td>0.47 MiB/s</td><td>1 socket, 1 stream</td></tr>
           </tbody>
         </table>
       </div>
@@ -156,9 +159,9 @@
             <tr><th>Client</th><th>Time</th><th>File</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">4.49 s</td><td class="win">verified</td></tr>
-            <tr><td>curl x8 (h2)</td><td class="ceil">4.45 s</td><td class="ceil">control</td></tr>
-            <tr><td>curl x16 (h2)</td><td>2.29 s</td><td>8 ranges never arrive</td></tr>
+            <tr><td>KestremDM</td><td class="win">4.36 s</td><td class="win">verified</td></tr>
+            <tr><td>curl x8 (h2)</td><td class="ceil">4.33 s</td><td class="ceil">control</td></tr>
+            <tr><td>curl x16 (h2)</td><td>2.19 s</td><td>8 ranges never arrive</td></tr>
           </tbody>
         </table>
       </div>
@@ -179,7 +182,7 @@
             <tr><th>Client</th><th>Per-connection cap</th><th>One congested route in four</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">1.92 s</td><td class="win">6.23 s</td></tr>
+            <tr><td>KestremDM</td><td class="win">1.92 s</td><td class="win">6.24 s</td></tr>
             <tr><td>aria2</td><td>1.93 s</td><td>14.17 s</td></tr>
             <tr><td>curl x16 (control)</td><td class="ceil">1.96 s</td><td class="ceil">30.12 s</td></tr>
           </tbody>
@@ -223,8 +226,8 @@
             <tr><th>Client</th><th>Time</th><th>Throughput</th><th>File</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">1.94 s</td><td class="win">8.26 MiB/s</td><td class="win">verified</td></tr>
-            <tr><td>aria2</td><td>1.93 s</td><td>8.28 MiB/s</td><td>verified</td></tr>
+            <tr><td>KestremDM</td><td class="win">1.93 s</td><td class="win">8.30 MiB/s</td><td class="win">verified</td></tr>
+            <tr><td>aria2</td><td>1.92 s</td><td>8.32 MiB/s</td><td>verified</td></tr>
             <tr><td>curl</td><td>—</td><td>—</td><td>cannot take a mirror</td></tr>
           </tbody>
         </table>
@@ -245,9 +248,9 @@
           </thead>
           <tbody>
             <tr><td>no ceiling</td><td class="win">4.08 s · 4 of 4</td><td>4.01 s · 4 of 4</td></tr>
-            <tr><td>32 connections</td><td class="win">8.10 s · 4 of 4</td><td>63.94 s · 4 of 4</td></tr>
-            <tr><td>16 connections</td><td class="win">16.11 s · 4 of 4</td><td>63.94 s · 2 of 4</td></tr>
-            <tr><td>8 connections</td><td class="win">32.28 s · 4 of 4</td><td>63.95 s · 4 of 4</td></tr>
+            <tr><td>32 connections</td><td class="win">8.08 s · 4 of 4</td><td>63.91 s · 2–4 of 4</td></tr>
+            <tr><td>16 connections</td><td class="win">16.09 s · 4 of 4</td><td>63.95 s · 2–4 of 4</td></tr>
+            <tr><td>8 connections</td><td class="win">32.25 s · 4 of 4</td><td>63.97 s · 2–4 of 4</td></tr>
           </tbody>
         </table>
       </div>
@@ -258,9 +261,9 @@
         host that allows sixty-four. KestremDM starts by meeting demand, and the first reset switches it to
         a limit derived from how many connections the host just accepted: a burst of refusals at a ceiling
         of eight lands the budget on eight, not on one. The times are set by the ceiling — at sixteen
-        connections the host gives 8 MiB/s and 128 MB cannot finish sooner. aria2's row is not monotone —
-        it loses two of four at sixteen connections and wins all four at eight — because every one of its
-        runs lands at 63.9 s, on the edge of its own retry limit, and whether a file makes it is luck.
+        connections the host gives 8 MiB/s and 128 MB cannot finish sooner. aria2 finishes every one of its runs at 63.9 s — its own retry limit —
+        so which files arrive is luck: two of three full runs lost files, one lost none. That is what
+        spending a retry budget on connections the server already refused looks like.
       </p>
 
       <div class="table-wrap" style="margin-top: 22px;">
@@ -271,6 +274,7 @@
           </thead>
           <tbody>
             <tr><td>KestremDM</td><td>4.0 MB</td><td class="win">0.0 MB</td><td class="win">0.0%</td></tr>
+            <tr><td>KestremDM · HTTP/2 after the kill</td><td>2.2 MB</td><td class="win">0.0 MB</td><td class="win">0.0%</td></tr>
             <tr><td>curl</td><td>4.0 MB</td><td>16.1 MB</td><td>25.8%</td></tr>
           </tbody>
         </table>
@@ -278,7 +282,8 @@
       <p class="note">
         Offsets are written to SQLite as they are acknowledged, so a killed process leaves a file the next
         run can continue from — and a completed transfer still has to match the origin's hash before it
-        counts as finished.
+        counts as finished. The h2 row is the harder case: no socket survives the kill, so the restart
+        rebuilds its connection pool around segments that are already a quarter on disk.
         <a href="https://github.com/lightcode4/kestremdm/blob/main/bench/README.md" style="color: var(--cyan);">Method and limitations →</a>
       </p>
     </section>

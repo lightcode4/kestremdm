@@ -12,6 +12,7 @@ cargo build --release -p kestrem-cli
 python3 bench/run.py                 # all scenarios, 16 MB, median of 1
 python3 bench/run.py --reps 3        # median of 3
 python3 bench/run.py --scenario resume
+python3 bench/run.py --scenario resume-h2     # kill and restart over HTTP/2
 python3 bench/run.py --scenario h2   # needs node (built-in http2 module)
 python3 bench/run.py --scenario mirror
 python3 bench/run.py --scenario tamper
@@ -99,9 +100,9 @@ edge.
 
 | tool | done in (s) | completed |
 | --- | --- | --- |
-| kestrem | 4.49 | yes |
-| curl x8 (h2) | 4.45 | yes |
-| curl x16 (h2) | 2.29 | no — 8 ranges never arrive |
+| kestrem | 4.36 | yes |
+| curl x8 (h2) | 4.33 | yes |
+| curl x16 (h2) | 2.19 | no — 8 ranges never arrive |
 
 The wall is 4 s: eight sockets at 0.5 MiB/s is 4 MiB/s, and the file is 16 MB. The
 first implementation of this scenario failed the download at 93.75% with 174 refused
@@ -129,18 +130,17 @@ a limit derived from how many connections the host just accepted.
 
 | ceiling | kestrem | aria2 |
 | --- | --- | --- |
-| none | 4.08 s, 4/4 | 4.01 s, 4/4 |
-| 32 | 8.10 s, 4/4 | 63.94 s, 4/4 |
-| 16 | 16.11 s, 4/4 | 63.94 s, 2/4 |
-| 8 | 32.28 s, 4/4 | 63.95 s, 4/4 |
+| none | 4.07 s, 4/4 | 4.01 s, 4/4 |
+| 32 | 8.08 s, 4/4 | 63.91 s, 2-4/4 |
+| 16 | 16.09 s, 4/4 | 63.95 s, 2-4/4 |
+| 8 | 32.25 s, 4/4 | 63.97 s, 2-4/4 |
 
 The walls are set by the ceiling, not by the client: at 16 the host gives at most
 8 MiB/s, so 128 MB cannot finish faster than 16 s, and 32.2 s at a ceiling of 8 is
 the floor plus the retries the refusals cost. The point of the table is that every
-kestrem row ends with all four files hash-verified. aria2's rows are not monotone —
-it loses two of four at a ceiling of sixteen and wins all four at eight — because
-every one of its runs ends at 63.9 s, at its own retry limit, and which file makes
-it is luck.
+kestrem row ends with all four files hash-verified. Every aria2 run ends at 63.9 s —
+its own retry limit — so which files arrive is luck: across three full runs it lost
+two of four once, three of four once, and none once. The 2-4 column is that spread.
 
 Three things this scenario caught, all of them wrong in the first implementation:
 
@@ -158,6 +158,14 @@ A fourth was in the waiting itself: a blocked worker only woke when a slot was
 released, so a worker one slot short of demand slept for a whole segment — 4 s —
 before it could ask to grow. It now re-checks every 100 ms, which is the difference
 between 12.0 s and 8.6 s at a ceiling of exactly 32.
+
+**resume-h2** — the same kill and restart over TLS + HTTP/2. Resume is the one
+place where protocol and connection count are independent: the offsets live in
+SQLite and no socket survives the kill, so the restart has to rebuild a pool around
+segments that are already a quarter done. Measured: killed at 14% with 2.2 MB on
+disk, restarted, 0.0 MB re-fetched, hash verified. The same holds behind the
+eight-session ceiling (killed at 21.4%, 0.0 MB re-fetched), which is the combination
+that would break if the pool's new parking state were not rebuilt per run.
 
 **resume** — download, `SIGKILL` at 25% of *bytes served*, restart with the same
 command, and count how many bytes the origin had to send twice. Waste of 0%
@@ -220,3 +228,30 @@ The control row is the reference for everything else:
   number says nothing about the client.
 - kestrem well below control → the client is leaving capacity on the table. That
   is the finding worth writing a test for.
+
+
+## Beyond the local origin
+
+Everything above runs against an origin on 127.0.0.1 so that the server never
+changes. That control has a cost: a real CDN has its own queueing, its own TLS
+handshake, and its own opinion about how many connections one address may hold.
+Two checks against the public internet, both with 16 segments and both hash-verified:
+
+| origin | kestrem | aria2c -x16 -s16 | file |
+| --- | --- | --- | --- |
+| cdn.kernel.org, 140 MB tarball | 27.03 s / 26.68 s | 26.32 s / 33.54 s | identical SHA-256 from both |
+
+Against a real edge there is nothing to win: both clients are network-bound at
+about 5 MiB/s and the two files are byte-identical. The value of the check is
+negative — the engine does not lose to aria2 once the origin is real, and the TLS
+path (custom root, h2, 16 sockets) works outside the harness.
+
+One warning came out of the same exercise. `proof.ovh.net` rate-limits per address:
+a 100 MB transfer with 16 connections took 140 s there, aria2c -x16 did not finish
+inside 300 s, and afterwards a single-stream `curl` was refused outright for a
+while. Sixteen connections to an edge that meters per IP can be far slower than
+one, and nothing in the response says so — the requests simply get slower. This is
+not covered by any scenario yet; the connection budget reacts to resets, not to a
+host that quietly accepts sixteen sockets and gives each one a sixteenth of the
+bandwidth. If a future measurement shows that shape, the response is a
+throughput-per-connection check, not more retries.

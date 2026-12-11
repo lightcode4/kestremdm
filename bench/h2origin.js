@@ -143,7 +143,9 @@ function serve(stream, session, headers) {
     "accept-ranges": "bytes",
   });
   if (range) {
-    recent.push({ start, end });
+    // Same shape as the h1 origin's `recent_ranges`: [start, end], so the harness
+    // can compare them without knowing which origin produced them.
+    recent.push([start, end]);
     if (recent.length > 400) recent.shift();
   }
 

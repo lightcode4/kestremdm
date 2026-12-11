@@ -163,6 +163,10 @@ class H2Origin:
         with urllib.request.urlopen(self.info["stats"] + "/__stats", timeout=5) as r:
             return json.loads(r.read())
 
+    def reset(self) -> None:
+        with urllib.request.urlopen(self.info["stats"] + "/__reset", timeout=5) as r:
+            r.read()
+
 
 # --------------------------------------------------------------------------- #
 # tools
@@ -590,13 +594,22 @@ def run_transfer_scenario(name, title, size_mb, per_conn, latency, straggler, re
     }
 
 
-def run_resume_scenario(size_mb, per_conn, latency, timeout):
-    """SIGKILL at ~25%, restart, and count the bytes the origin had to serve twice."""
-    name = "resume"
+def run_resume_scenario(size_mb, per_conn, latency, timeout, tls=False):
+    """SIGKILL at ~25%, restart, and count the bytes the origin had to serve twice.
+
+    `tls` runs the same test over HTTP/2 against the TLS origin. Resume is the one
+    feature where protocol and connection count are independent: the offsets live in
+    SQLite and the sockets do not survive the kill, so an h2 restart has to rebuild a
+    pool around segments that are already a quarter done — a case the h1 test cannot
+    reach.
+    """
+    name = "resume-h2" if tls else "resume"
     rows = []
-    with Origin(size_mb, per_conn, latency, False) as origin:
+    origin_cm = H2Origin(size_mb, per_conn, latency) if tls else Origin(size_mb, per_conn, latency, False)
+    with origin_cm as origin:
         expected = origin.info["sha256"]
         url = origin.info["url"]
+        cert = origin.info.get("cert")
 
         workdir = TMP_ROOT / f"{name}-kestrem"
         if workdir.exists():
@@ -609,10 +622,11 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
             if leftover.exists():
                 leftover.unlink()
 
+        env = kestrem_env_tls(workdir, cert) if tls else kestrem_env(workdir)
         proc = subprocess.Popen(
             [str(KESTREM), url, "16", str(workdir), "--json"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=kestrem_env(workdir),
+            env=env,
         )
         # Trigger on bytes the origin actually served, not on file size: the
         # engine preallocates the destination, so size jumps to 100% immediately.
@@ -628,11 +642,11 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
         proc.wait(timeout=10)
 
         before = quiesce(origin.stats)
-        spans = recorded_spans(Path(kestrem_env(workdir)["KESTREMDM_DB"]))
+        spans = recorded_spans(Path(env["KESTREMDM_DB"]))
         recorded = sum(e - s + 1 for s, e in spans)
         origin.reset()
         start = time.perf_counter()
-        res = run_kestrem(url, workdir, timeout)
+        res = run_kestrem_tls(url, workdir, timeout, cert) if tls else run_kestrem(url, workdir, timeout)
         seconds = time.perf_counter() - start
         stats = origin.stats()
         refetched = re_downloaded(stats["recent_ranges"], spans)
@@ -641,7 +655,7 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
         verified = bool(path and sha256_of(path) == expected)
         remaining = origin.info["size_bytes"] - recorded
         rows.append({
-            "tool": "kestrem",
+            "tool": "kestrem (h2)" if tls else "kestrem",
             "killed_at_bytes": recorded,
             "killed_at_pct": round(100 * recorded / origin.info["size_bytes"], 1),
             "recorded_bytes": recorded,
@@ -654,6 +668,10 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
         })
         shutil.rmtree(workdir, ignore_errors=True)
 
+        if tls:
+            return {"scenario": name, "title": "Kill at 25% over HTTP/2, restart, count re-fetched bytes",
+                    "size_mb": size_mb, "per_conn_mbs": per_conn, "latency_ms": latency,
+                    "straggler": False, "reps": 1, "rows": rows}
         # curl has no resume story without the caller tracking offsets.
         workdir = TMP_ROOT / f"{name}-curl"
         if workdir.exists():
@@ -1251,7 +1269,7 @@ def render_markdown(report) -> str:
             lines.append("")
             lines.append("`curl x16` is what an unmanaged client does: it opens sixteen, eight are")
             lines.append("closed, and the eight closed ranges never arrive.")
-        elif sc["scenario"] == "resume":
+        elif sc["scenario"] in ("resume", "resume-h2"):
             lines.append("| tool | killed at | kept on disk | re-downloaded | ideal remaining | waste | verified |")
             lines.append("| --- | --- | --- | --- | --- | --- | --- |")
             for r in sc["rows"]:
@@ -1291,7 +1309,7 @@ def aria2_version() -> str:
 def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
     ap.add_argument("--scenario", default="all",
-                    choices=["all", "segment-cap", "straggler", "resume", "h2", "h2cap",
+                    choices=["all", "segment-cap", "straggler", "resume", "resume-h2", "h2", "h2cap",
                              "mirror", "tamper", "connections"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
@@ -1339,6 +1357,9 @@ def main():
         # every ceiling, which is the whole point of the scenario.
         scenarios.append(run_connections_scenario(
             max(args.size_mb, 32), args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "resume-h2") and shutil.which("node"):
+        scenarios.append(run_resume_scenario(
+            args.size_mb, args.per_conn, args.latency_ms, args.timeout, tls=True))
     if args.scenario in ("all", "resume"):
         scenarios.append(run_resume_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout))
