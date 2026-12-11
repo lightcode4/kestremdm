@@ -47,6 +47,11 @@ const CONGESTION_RETRIES: u32 = 12;
 /// refusals in twenty seconds at a ceiling of sixteen.
 const CONGESTION_MARK: &str = "\u{1}congestion";
 
+/// Returned when a throughput probe asked this worker to leave its segment. The
+/// segment stays incomplete and the worker rejoins the queue: the point of the
+/// probe is fewer sockets, not fewer bytes, so the work has to survive it.
+const YIELD_MARK: &str = "\u{1}yield";
+
 /// Backoff per retry attempt, in milliseconds.
 ///
 /// A connection that is reset while the request is still being written has not
@@ -410,6 +415,7 @@ pub async fn run_segment_worker(
             _ = cancel.cancelled() => return Ok(()),
             p = budget.acquire() => p,
         };
+        let rank = permit.rank;
         let result = download_segment(
             worker_client,
             url,
@@ -423,6 +429,7 @@ pub async fn run_segment_worker(
             retry_budget,
             budget.clone(),
             pool.as_ref().zip(socket).map(|(p, i)| (p.clone(), i)),
+            rank,
         )
         .await;
         drop(permit);
@@ -449,6 +456,13 @@ pub async fn run_segment_worker(
                 // Turned away by the ceiling, not by this URL: release the slot,
                 // hold off for a moment, and come back to the same URL under the
                 // limit the refusal produced.
+                if e.starts_with(YIELD_MARK) {
+                    // Another worker keeps its socket; this one waits for a slot.
+                    // The bytes written so far are recorded, so the segment
+                    // continues from where it stopped instead of restarting.
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    continue;
+                }
                 if e.starts_with(CONGESTION_MARK) {
                     if cancel.is_cancelled() {
                         return Ok(());
@@ -524,6 +538,7 @@ async fn download_segment(
     retry_budget: u32,
     budget: Arc<crate::hostbudget::HostBudget>,
     socket: Option<(Arc<crate::connpool::ConnPool>, usize)>,
+    rank: u32,
 ) -> Result<(), String> {
     loop {
         if cancel.is_cancelled() {
@@ -753,6 +768,20 @@ async fn download_segment(
                     let n = write_slice.len() as u64;
                     local_downloaded += n;
                     window_bytes += n;
+                    budget.note_bytes(n);
+
+                    // A throughput probe decided this address is sharing one bucket
+                    // and fewer sockets would carry the same bytes. Leave now, at a
+                    // chunk boundary, rather than spending a whole segment proving
+                    // it. The mirror gave us the bytes, so this is not a failure and
+                    // must not touch the route's health.
+                    if budget.should_yield(rank) {
+                        let _ = file.flush().await;
+                        let mut guard = segments_state.write().await;
+                        guard[seg_index].downloaded_bytes = local_downloaded;
+                        guard[seg_index].speed_bps = 0;
+                        return Err(format!("{YIELD_MARK}{seg_index}"));
+                    }
 
                     let elapsed = window_start.elapsed().as_secs_f64();
                     let finished_early = {

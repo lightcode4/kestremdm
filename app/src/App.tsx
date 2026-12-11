@@ -136,7 +136,13 @@ export default function App() {
   const [query, setQuery] = useState('');
 
   // Add / Batch / Grabber modal state
-  const [showAdd, setShowAdd] = useState(false);
+  // `?add=1` (with ?mock=1) opens this dialog on boot so the design can be
+  // screenshotted and reviewed like any other surface.
+  const [showAdd, setShowAdd] = useState(
+    () =>
+      new URLSearchParams(window.location.search).get('mock') === '1' &&
+      new URLSearchParams(window.location.search).get('add') === '1'
+  );
   const [addMode, setAddMode] = useState<'single' | 'batch' | 'grabber'>('single');
   const [newUrl, setNewUrl] = useState('');
   const [mirrorsText, setMirrorsText] = useState('');
@@ -1665,13 +1671,13 @@ export default function App() {
             <div className="flex justify-end gap-2 pt-1">
               <button
                 onClick={() => setShowAdd(false)}
-                className="px-3 py-1.5 rounded border border-zinc-700 text-xs font-mono cursor-pointer"
+                className="k-btn"
               >
                 Cancel
               </button>
               <button
                 onClick={handleSubmitAdd}
-                className="px-3.5 py-1.5 rounded k-btn k-btn--accent text-xs font-semibold cursor-pointer"
+                className="k-btn k-btn--accent"
               >
                 {addMode === 'batch'
                   ? `Queue ${batchPreview.length} URLs`
@@ -1996,13 +2002,13 @@ export default function App() {
             <div className="flex justify-end gap-2 pt-1">
               <button
                 onClick={() => setShowSettings(false)}
-                className="px-3 py-1.5 rounded border border-zinc-700 text-xs font-mono cursor-pointer"
+                className="k-btn"
               >
                 Cancel
               </button>
               <button
                 onClick={handleSaveSettings}
-                className="px-3.5 py-1.5 rounded k-btn k-btn--accent text-xs font-semibold cursor-pointer"
+                className="k-btn k-btn--accent"
               >
                 Save Changes
               </button>

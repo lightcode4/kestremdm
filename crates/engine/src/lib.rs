@@ -428,10 +428,14 @@ impl DownloadEngine {
             }
         }
         let mut guard = self.host_budgets.write().await;
-        guard
+        let budget = guard
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(HostBudget::new()))
-            .clone()
+            .clone();
+        // Sampling starts with the first transfer on this host and stops when the
+        // last handle is dropped.
+        budget.start_probe();
+        budget
     }
 
     /// How many connections the engine is currently willing to open to a host.
@@ -1201,6 +1205,12 @@ impl DownloadEngine {
         // enforces is per client address, so sixteen connections per task and four
         // tasks is one budget, not four.
         let budget = self.budget_for(&task.host).await;
+        // Tell the probe how much work is queued, so it only spends a 0.7 s window
+        // on transfers long enough to earn it back.
+        let task_bytes: u64 = task.total_bytes.unwrap_or(0);
+        if task_bytes > 0 {
+            budget.note_task(task_bytes as i64);
+        }
         // With somewhere else to go, a URL that fails does not deserve five
         // retries: rotate first, and only spend the full budget when there is no
         // alternative. A dead mirror then costs one short delay, not four seconds.
@@ -1249,6 +1259,11 @@ impl DownloadEngine {
 
         sync_handle.abort();
         self.tokens.write().await.remove(&task.id);
+        // Whatever happened, this task no longer contributes expected bytes to the
+        // host's probe budget.
+        if task_bytes > 0 {
+            budget.note_task(-(task_bytes as i64));
+        }
 
         let final_segs = shared_segs.read().await.clone();
         let downloaded: u64 = final_segs.iter().map(|s| s.downloaded_bytes).sum();
