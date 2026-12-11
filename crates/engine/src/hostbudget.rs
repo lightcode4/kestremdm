@@ -117,6 +117,10 @@ const PROBE_MAX: u8 = 3;
 /// A host that lost bandwidth when probed is left alone this long.
 const TRUSTED: Duration = Duration::from_secs(120);
 
+/// How long after a reset the probe stays quiet. A refusal is the host saying out
+/// loud that it is limiting us; the probe exists for the hosts that only imply it.
+const REFUSAL_QUIET: Duration = Duration::from_secs(10);
+
 /// The budget for one host, shared by every task downloading from it.
 #[derive(Debug)]
 pub struct State {
@@ -236,7 +240,10 @@ impl HostBudget {
     }
 
     pub fn in_flight(&self) -> u32 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
     }
 
     /// Wait for a connection slot.
@@ -354,7 +361,10 @@ impl HostBudget {
 
     /// Concurrency the probe currently wants, or 0 when it wants all of it.
     pub fn yield_cap(&self) -> u32 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).yield_cap
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .yield_cap
     }
 
     /// Should this worker stop and rejoin the queue? Called at chunk boundaries,
@@ -384,9 +394,15 @@ impl HostBudget {
         probe.last_bytes = bytes;
         probe.sampled_at = now;
 
-        let (limit, in_flight) = {
+        let (limit, in_flight, rejected_at, ceiling, max) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (state.limit, state.in_flight)
+            (
+                state.limit,
+                state.in_flight,
+                state.rejected_at,
+                state.ceiling,
+                self.max,
+            )
         };
 
         match probe.phase {
@@ -400,6 +416,21 @@ impl HostBudget {
                     return;
                 }
                 if limit < PROBE_MIN_LIMIT || in_flight + 1 < limit {
+                    return;
+                }
+                // A recent reset already answers the question the probe would ask,
+                // and answers it with the host's own words. Four downloads against a
+                // per-IP connection ceiling spend the whole transfer being refused,
+                // so probing there only costs the pool half its sockets for 700 ms
+                // at a time: 9.75 s where the unprobed engine took 8.08 s.
+                if let Some(at) = rejected_at {
+                    if now.duration_since(at) < REFUSAL_QUIET {
+                        return;
+                    }
+                }
+                // Same logic for a ceiling a previous probe established: it is a
+                // measurement, not a guess.
+                if ceiling < max && limit <= ceiling {
                     return;
                 }
                 // Only probe when the transfer is long enough for a 0.7 s window
@@ -418,8 +449,7 @@ impl HostBudget {
                 probe.phase = Phase::Probing;
                 probe.until = now + PROBE_WINDOW;
                 {
-                    let mut state =
-                        self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.yield_cap = cap;
                     // The ceiling has to come down with the cap, and it has to be
                     // the *cap* rather than the old limit: growth, including the
@@ -470,7 +500,12 @@ impl HostBudget {
                     drop(state);
                     probe.phase = Phase::Trusted;
                     probe.until = now + TRUSTED;
-                    trace(|| format!("probe: revert to {} ({} B/s)", probe.anchor_limit, probe.bw as u64));
+                    trace(|| {
+                        format!(
+                            "probe: revert to {} ({} B/s)",
+                            probe.anchor_limit, probe.bw as u64
+                        )
+                    });
                 }
                 self.notify.notify_waiters();
             }
@@ -616,13 +651,17 @@ mod tests {
         let _c = budget.acquire().await;
         assert_eq!(budget.limit(), 3);
         // Fourth is not admitted until one is released, because 3 is the maximum.
-        assert!(tokio::time::timeout(Duration::from_millis(400), budget.acquire())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), budget.acquire())
+                .await
+                .is_err()
+        );
         drop(a);
-        assert!(tokio::time::timeout(Duration::from_millis(500), budget.acquire())
-            .await
-            .is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), budget.acquire())
+                .await
+                .is_ok()
+        );
         drop(b);
     }
 
@@ -670,9 +709,11 @@ mod tests {
         let _held = budget.acquire().await;
         // At the limit, but the reset just happened: a waiter must block rather
         // than immediately undoing the backoff.
-        assert!(tokio::time::timeout(Duration::from_millis(200), budget.acquire())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), budget.acquire())
+                .await
+                .is_err()
+        );
         assert_eq!(budget.limit(), 1);
     }
 
@@ -687,13 +728,138 @@ mod tests {
         budget.on_rejection(); // limit 7, eight still held
         // The held permits keep working and stay counted; nothing new is admitted
         // until the number in flight drops below the new limit.
-        assert!(tokio::time::timeout(Duration::from_millis(200), budget.acquire())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), budget.acquire())
+                .await
+                .is_err()
+        );
         drop(held.pop());
         drop(held.pop());
-        assert!(tokio::time::timeout(Duration::from_millis(500), budget.acquire())
-            .await
-            .is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), budget.acquire())
+                .await
+                .is_ok()
+        );
+    }
+
+    // ---- throughput probe -------------------------------------------------
+    //
+    // These drive `probe_step` with fabricated instants instead of waiting on the
+    // spawned loop, so the state machine is tested in milliseconds.
+
+    const MIB: u64 = 1 << 20;
+
+    async fn saturated(limit: u32) -> (Arc<HostBudget>, Vec<BudgetPermit>) {
+        let budget = Arc::new(HostBudget::with_limits(limit, 64));
+        let mut held = Vec::new();
+        for _ in 0..limit {
+            held.push(budget.acquire().await);
+        }
+        (budget, held)
+    }
+
+    /// A file with no runway must not spend 700 ms of the transfer on a probe.
+    #[tokio::test]
+    async fn a_probe_is_skipped_when_the_file_is_too_short_to_pay_for_it() {
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+
+        // 4 MiB expected, arriving at 8 MiB/s: four windows is 32 MiB of work
+        // that does not exist.
+        budget.note_task(4 * MIB as i64);
+        let mut t = t0;
+        for _ in 0..6 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(8 * MIB / 4);
+            budget.probe_step(t);
+        }
+
+        assert_eq!(
+            budget.yield_cap(),
+            0,
+            "the probe fired on a file with no runway"
+        );
+        assert_eq!(budget.limit(), 16);
+    }
+
+    /// Half the pool, same rate: the smaller pool is kept and stays in force.
+    #[tokio::test]
+    async fn a_half_pool_that_carries_the_same_rate_is_kept() {
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(8 * MIB / 4);
+            budget.probe_step(t);
+        }
+
+        assert_eq!(budget.yield_cap(), 8, "the probe never engaged");
+        assert_eq!(budget.limit(), 8, "the limit did not follow the cap");
+        assert!(
+            budget.should_yield(9),
+            "a worker above the cap kept its slot"
+        );
+        assert!(!budget.should_yield(8), "the cap itself was told to yield");
+
+        // The window closes with the rate unchanged.
+        t += PROBE_WINDOW;
+        budget.note_bytes(8 * MIB * 7 / 10);
+        budget.probe_step(t);
+
+        assert_eq!(budget.limit(), 8, "a held rate was thrown away");
+        assert_eq!(budget.yield_cap(), 8);
+        assert!(budget.should_yield(9));
+    }
+
+    /// If the rate collapses with half the pool, those connections were earning
+    /// their bandwidth. Put them back and leave the host alone.
+    #[tokio::test]
+    async fn a_half_pool_that_starves_the_transfer_is_given_back() {
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(8 * MIB / 4);
+            budget.probe_step(t);
+        }
+        assert_eq!(budget.yield_cap(), 8);
+
+        t += PROBE_WINDOW;
+        budget.note_bytes(MIB / 2);
+        budget.probe_step(t);
+
+        assert_eq!(budget.yield_cap(), 0, "a losing probe stayed in force");
+        assert_eq!(budget.limit(), 16, "the pool did not grow back");
+        assert!(!budget.should_yield(16));
+    }
+
+    /// A reset outranks the probe: the host has spoken, stop guessing.
+    #[tokio::test]
+    async fn a_reset_cancels_an_active_probe() {
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(8 * MIB / 4);
+            budget.probe_step(t);
+        }
+        assert_eq!(budget.yield_cap(), 8);
+
+        budget.on_rejection();
+        assert_eq!(budget.yield_cap(), 0, "the probe survived a refusal");
+        assert!(!budget.should_yield(16));
     }
 }
