@@ -309,6 +309,7 @@ mod tests {
             downloaded_bytes: 0,
             speed_bps: speed,
             resumable: true,
+            protocol: Some("http/1.1".into()),
             status: DownloadStatus::Active,
             kind: DownloadKind::Http,
             segments,

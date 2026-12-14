@@ -16,3 +16,6 @@ rules.json
 
 # Chrome extension signing key (keeps the extension ID stable; never commit)
 *.pem
+
+# Generated on first h2 bench run
+bench/.certs/

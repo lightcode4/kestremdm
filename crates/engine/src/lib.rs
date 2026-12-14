@@ -1,8 +1,10 @@
 pub mod autocall;
 pub mod batch;
 pub mod bridge;
+pub mod connpool;
 pub mod grabber;
 pub mod hash;
+pub mod mirrors;
 pub mod models;
 pub mod diagnose;
 pub mod native_host;
@@ -76,6 +78,28 @@ pub struct DownloadEngine {
 /// Where the desktop app and the daemon keep their database. A one-shot CLI
 /// download has to use the same file, otherwise an interrupted transfer has
 /// nowhere to record its progress and cannot be resumed.
+/// The one place a `Client` is configured. Two calls produce two independent
+/// connection pools, which is how HTTP/2 gets more than one socket.
+fn build_http_client() -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .user_agent("KestremDM/0.1 (Rust; Multi-Segment Engine)")
+        .pool_max_idle_per_host(32);
+    // A self-signed or corporate-proxy origin is not a reason to turn
+    // verification off; trusting one extra root is.
+    if let Some(path) = std::env::var_os("KESTREMDM_EXTRA_CA") {
+        match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|pem| reqwest::Certificate::from_pem(&pem).map_err(|e| e.to_string()))
+        {
+            Ok(cert) => builder = builder.add_root_certificate(cert),
+            Err(e) => tracing::warn!("KESTREMDM_EXTRA_CA ignored: {e}"),
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))
+}
+
 pub fn default_db_path() -> Option<PathBuf> {
     // Overridable so tests and throwaway runs never touch the user's real history.
     if let Some(custom) = std::env::var_os("KESTREMDM_DB") {
@@ -178,11 +202,7 @@ impl DownloadEngine {
             map.insert(task.id.clone(), task);
         }
 
-        let client = Client::builder()
-            .user_agent("KestremDM/0.1 (Rust; Multi-Segment Engine)")
-            .pool_max_idle_per_host(32)
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {e}"))?;
+        let client = build_http_client()?;
 
         let (telemetry_tx, _) = broadcast::channel(64);
 
@@ -523,6 +543,7 @@ impl DownloadEngine {
                 downloaded_bytes: 0,
                 speed_bps: 0,
                 resumable: true,
+                protocol: None,
                 status: DownloadStatus::Queued,
                 kind: DownloadKind::Torrent,
                 segments: (0..8)
@@ -587,6 +608,7 @@ impl DownloadEngine {
                 downloaded_bytes: 0,
                 speed_bps: 0,
                 resumable: true,
+                protocol: None,
                 status: DownloadStatus::Queued,
                 kind: DownloadKind::Stream,
                 segments: vec![SegmentState {
@@ -621,7 +643,29 @@ impl DownloadEngine {
             let sidecar = tokio::spawn(async move {
                 probe_auto_sha256(&sidecar_client, &sidecar_url).await
             });
-            let probe = probe_url(&self.client, &req.url, &req.headers).await?;
+            // The primary URL is what the user pasted, not necessarily what is
+            // reachable. If a mirror answers, the file is still downloadable, so
+            // probe the primary first and then fall back rather than failing on
+            // the one URL that happens to be dead.
+            let probe = match probe_url(&self.client, &req.url, &req.headers).await {
+                Ok(p) => p,
+                Err(primary_err) => {
+                    let mut found = None;
+                    for mirror in req.mirrors.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+                        match probe_url(&self.client, mirror, &req.headers).await {
+                            Ok(p) => {
+                                found = Some(p);
+                                break;
+                            }
+                            Err(e) => tracing::warn!("mirror probe failed for {mirror}: {e}"),
+                        }
+                    }
+                    match found {
+                        Some(p) => p,
+                        None => return Err(primary_err),
+                    }
+                }
+            };
             let filename = sanitize_filename(&req.filename.unwrap_or(probe.filename));
             let matched = match_rule(&req.url, &filename, &rules_snapshot);
             let dir = req
@@ -666,6 +710,7 @@ impl DownloadEngine {
                 downloaded_bytes: 0,
                 speed_bps: 0,
                 resumable: probe.resumable,
+                protocol: probe.protocol.clone(),
                 status: DownloadStatus::Queued,
                 kind: DownloadKind::Http,
                 segments,
@@ -1024,6 +1069,40 @@ impl DownloadEngine {
                 .filter(|m| !m.is_empty()),
         );
 
+        // On HTTP/1.1 a request owns its connection, so the pool below is not
+        // needed: concurrent requests already each get a socket. On HTTP/2 they
+        // would all share one, which is either exactly right or exactly wrong
+        // depending on how the server meters bandwidth — so it gets measured.
+        let pool = if task.protocol.as_deref() == Some("h2") && task.segments.len() > 1 {
+            let wanted = task.segments.len().min(16);
+            let mut clients = vec![self.client.clone()];
+            for _ in 1..wanted {
+                // reqwest pools connections per Client, so a second Client is a
+                // second socket and never a shared one.
+                match build_http_client() {
+                    Ok(c) => clients.push(c),
+                    Err(e) => {
+                        tracing::warn!("extra connection unavailable: {e}");
+                        break;
+                    }
+                }
+            }
+            Some(connpool::ConnPool::new(clients, wanted))
+        } else {
+            None
+        };
+
+        // One health record per distinct URL, shared by every worker, so a host
+        // that just reset a connection is skipped by the other fifteen too.
+        let mirror_health = Arc::new(mirrors::MirrorHealth::new(url_pool.len()));
+        // With somewhere else to go, a URL that fails does not deserve five
+        // retries: rotate first, and only spend the full budget when there is no
+        // alternative. A dead mirror then costs one short delay, not four seconds.
+        // One immediate retry, then rotate. The backoff exists to give a single
+        // flaky route time to recover; when other routes exist, rotating is the
+        // faster recovery, so waiting is the wrong move.
+        let retry_budget = if url_pool.len() > 1 { 1 } else { segment::MAX_RETRIES };
+
         let mut handles = Vec::new();
         for i in 0..task.segments.len() {
             let client = self.client.clone();
@@ -1033,8 +1112,14 @@ impl DownloadEngine {
             let hdrs = extra_headers.clone();
             let limiter = self.limiter.clone();
             let tok = cancel.clone();
+            let pool = pool.clone();
+            let health = mirror_health.clone();
             handles.push(tokio::spawn(async move {
-                run_segment_worker(client, urls, &dest, i, segs, hdrs, limiter, tok, use_range).await
+                run_segment_worker(
+                    client, pool, urls, health, &dest, i, segs, hdrs, limiter, tok, use_range,
+                    retry_budget,
+                )
+                    .await
             }));
         }
 
@@ -1150,6 +1235,20 @@ impl DownloadEngine {
             }
             t.updated_at = Utc::now();
             let _ = self.store.upsert(t);
+        }
+        drop(guard);
+        // The periodic snapshot runs every 500 ms. Waiting for it after the last
+        // byte means a finished download still looks unfinished for up to half a
+        // second: the UI shows "downloading" while the file is done, and the CLI
+        // holds the process open. Terminal states are pushed immediately.
+        self.push_telemetry().await;
+    }
+
+    /// Send a snapshot now, if anyone is listening.
+    async fn push_telemetry(&self) {
+        if self.telemetry_tx.receiver_count() > 0 {
+            let snap = self.snapshot().await;
+            let _ = self.telemetry_tx.send(snap);
         }
     }
 

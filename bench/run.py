@@ -103,6 +103,55 @@ class Origin:
             return json.loads(r.read())
 
 
+class H2Origin:
+    """Node origin that speaks TLS + h2 and meters each *connection*.
+
+    See bench/h2origin.js for why the bucket is per session and not per stream.
+    """
+
+    def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int):
+        self.size_mb = size_mb
+        self.per_conn_mbs = per_conn_mbs
+        self.latency_ms = latency_ms
+        self.proc = None
+        self.info = {}
+
+    def __enter__(self):
+        port = free_port()
+        cmd = [
+            "node", str(BENCH / "h2origin.js"),
+            "--port", str(port),
+            "--size-mb", str(self.size_mb),
+            "--per-conn", str(self.per_conn_mbs),
+            "--latency-ms", str(self.latency_ms),
+        ]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        first = self.proc.stdout.readline()
+        if "h2 origin on" not in first:
+            err = self.proc.stderr.read()[-800:] if self.proc.stderr else ""
+            raise RuntimeError(f"h2 origin failed to start: {first.strip()} {err}")
+        digest_line = self.proc.stdout.readline().strip()
+        size = int(self.size_mb * (1 << 20))
+        self.info = {
+            "url": f"https://127.0.0.1:{port}/bench.bin",
+            "base": f"https://127.0.0.1:{port}",
+            "sha256": digest_line.split()[-1],
+            "size_bytes": size,
+            "cert": str(BENCH / ".certs" / "cert.pem"),
+            "stats": f"http://127.0.0.1:{port + 1}",
+        }
+        return self
+
+    def __exit__(self, *exc):
+        if self.proc:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
+    def stats(self) -> dict:
+        with urllib.request.urlopen(self.info["stats"] + "/__stats", timeout=5) as r:
+            return json.loads(r.read())
+
+
 # --------------------------------------------------------------------------- #
 # tools
 # --------------------------------------------------------------------------- #
@@ -287,6 +336,57 @@ def run_curl(url, workdir: Path, timeout: float) -> Result:
     return Result("curl", seconds, cpu, out.stat().st_size, True, "single connection")
 
 
+def run_kestrem_mirror(primary, mirror, workdir: Path, timeout: float) -> Result:
+    """The primary URL is dead; one mirror answers."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    proc = subprocess.run(
+        [str(KESTREM), primary, "16", str(workdir), "--mirror", mirror, "--json"],
+        capture_output=True, text=True, timeout=timeout,
+        env=kestrem_env(workdir),
+    )
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    if os.environ.get("BENCH_DEBUG"):
+        print("--- kestrem stdout ---\n" + proc.stdout[-1500:])
+        print("--- kestrem stderr ---\n" + proc.stderr[-800:])
+    events = [json.loads(l) for l in proc.stdout.splitlines() if l.strip().startswith("{")]
+    done = next((e for e in events if e.get("event") == "completed"), None)
+    failed = next((e for e in events if e.get("event") == "failed"), None)
+    if not done:
+        return Result("kestrem", seconds, cpu, 0, False, (failed or {}).get("error", "no completion event"))
+    path = Path(done["path"])
+    ok = path.exists() and done.get("sha256") == sha256_of(path)
+    return Result("kestrem", seconds, cpu, path.stat().st_size, ok, "primary dead, mirror used")
+
+
+def run_aria2_mirror(primary, mirror, workdir: Path, timeout: float) -> Result:
+    """aria2 with both URIs listed. It selects per connection, as we do."""
+    if not shutil.which("aria2c"):
+        return Result("aria2", 0, 0, 0, False, "not installed")
+    workdir.mkdir(parents=True, exist_ok=True)
+    out = workdir / mirror.rsplit("/", 1)[-1]
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    proc = subprocess.run(
+        [
+            "aria2c", "-x16", "-s16", "-k1M",
+            "--file-allocation=none", "--allow-overwrite=true",
+            "--auto-file-renaming=false", "--console-log-level=error",
+            "--summary-interval=0", "--download-result=hide",
+            "--max-tries=1", "--timeout=10",
+            "-d", str(workdir), "-o", out.name, primary, mirror,
+        ],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    if proc.returncode != 0 or not out.exists():
+        return Result("aria2", seconds, cpu, 0, False, f"exit {proc.returncode}")
+    return Result("aria2", seconds, cpu, out.stat().st_size, True, "both URIs listed")
+
+
 def run_curl16(url, workdir: Path, timeout: float) -> Result:
     """Control group: 16 independent curls, one byte range each.
 
@@ -317,6 +417,81 @@ def run_curl16(url, workdir: Path, timeout: float) -> Result:
     if any(p.returncode != 0 for p in procs) or total != size:
         return Result("curl x16", seconds, cpu, total, False, "control group incomplete")
     return Result("curl x16", seconds, cpu, total, True, "16 unmanaged connections (server ceiling)")
+
+
+def kestrem_env_tls(workdir: Path, cert: str) -> dict:
+    env = kestrem_env(workdir)
+    # Trust one extra root instead of turning verification off, which is also how
+    # a corporate proxy or a private mirror would be handled for real.
+    env["KESTREMDM_EXTRA_CA"] = cert
+    return env
+
+
+def run_kestrem_tls(url, workdir: Path, timeout: float, cert: str) -> Result:
+    workdir.mkdir(parents=True, exist_ok=True)
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    proc = subprocess.run(
+        [str(KESTREM), url, "16", str(workdir), "--json"],
+        capture_output=True, text=True, timeout=timeout,
+        env=kestrem_env_tls(workdir, cert),
+    )
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    if os.environ.get("BENCH_DEBUG"):
+        print("--- kestrem h2 stdout ---\n" + proc.stdout[-1500:])
+        print("--- kestrem h2 stderr ---\n" + proc.stderr[-800:])
+    events = [json.loads(l) for l in proc.stdout.splitlines() if l.strip().startswith("{")]
+    done = next((e for e in events if e.get("event") == "completed"), None)
+    failed = next((e for e in events if e.get("event") == "failed"), None)
+    if not done:
+        return Result("kestrem", seconds, cpu, 0, False, (failed or {}).get("error", "no completion event"))
+    path = Path(done["path"])
+    ok = path.exists() and done.get("sha256") == sha256_of(path)
+    return Result("kestrem", seconds, cpu, path.stat().st_size, ok, "adaptive connections")
+
+
+def run_curl_h2(url, workdir: Path, timeout: float) -> Result:
+    workdir.mkdir(parents=True, exist_ok=True)
+    out = workdir / url.rsplit("/", 1)[-1]
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    proc = subprocess.run(
+        ["curl", "-sS", "-k", "--http2", "--max-time", str(int(timeout)), "-o", str(out), url],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    if proc.returncode != 0 or not out.exists():
+        return Result("curl", seconds, cpu, 0, False, f"exit {proc.returncode}")
+    return Result("curl", seconds, cpu, out.stat().st_size, True, "1 connection, 1 stream")
+
+
+def run_curl_h2_16(url, workdir: Path, timeout: float, size: int) -> Result:
+    """16 independent h2 connections: one stream each, nothing shared."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    parts = 16
+    span = size // parts
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    procs = []
+    for i in range(parts):
+        start = i * span
+        end = size - 1 if i == parts - 1 else (i + 1) * span - 1
+        out = workdir / f"part{i:02d}"
+        procs.append(subprocess.Popen(
+            ["curl", "-sS", "-k", "--http2", "--max-time", str(int(timeout)),
+             "-r", f"{start}-{end}", "-o", str(out), url],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
+    for p in procs:
+        p.wait(timeout=timeout)
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    total = sum(p.stat().st_size for p in workdir.iterdir() if p.is_file())
+    if any(p.returncode != 0 for p in procs) or total != size:
+        return Result("curl x16 (h2)", seconds, cpu, total, False, "control group incomplete")
+    return Result("curl x16 (h2)", seconds, cpu, total, True, "16 connections, 1 stream each (ceiling)")
 
 
 def url_size(url: str) -> int:
@@ -504,6 +679,136 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
             "straggler": False, "reps": 1, "rows": rows}
 
 
+def run_h2_scenario(size_mb, per_conn, latency, timeout, reps=1):
+    """One socket, many streams: does the client know when to open another one?
+
+    Over h2 the segment count no longer implies a connection count, so a client
+    that puts everything on one socket is capped by that socket's share, and a
+    client that opens 16 sockets unconditionally wastes handshakes on servers that
+    meter per stream. This scenario is the only one where the two behave
+    differently.
+    """
+    name = "h2"
+    rows = []
+    with H2Origin(size_mb, per_conn, latency) as origin:
+        expected = origin.info["sha256"]
+        url = origin.info["url"]
+        cert = origin.info["cert"]
+        tools = [("kestrem", lambda u, w, t: run_kestrem_tls(u, w, t, cert)),
+                 ("curl", run_curl_h2),
+                 ("curl x16 (h2)", lambda u, w, t: run_curl_h2_16(u, w, t, origin.info["size_bytes"]))]
+        for tool, fn in tools:
+            runs = []
+            for rep in range(reps):
+                workdir = TMP_ROOT / f"{name}-{tool.replace(' ', '_')}-{rep}"
+                if workdir.exists():
+                    shutil.rmtree(workdir)
+                runs.append((fn(url, workdir, timeout), workdir))
+            res, workdir = runs[-1]
+            conns = None
+            if tool == "kestrem":
+                # Per run, not cumulative: the counter lives for the whole origin.
+                try:
+                    conns = round(origin.stats()["connections"] / max(len(runs), 1))
+                except Exception:
+                    conns = None
+            if res.ok:
+                if tool == "curl x16 (h2)":
+                    h = hashlib.sha256()
+                    for part in sorted(workdir.iterdir()):
+                        if part.is_file():
+                            h.update(part.read_bytes())
+                    res.ok = h.hexdigest() == expected
+                else:
+                    out = find_output(workdir, url)
+                    res.ok = sha256_of(out) == expected
+            note = res.note
+            if tool == "kestrem" and conns:
+                note = f"one socket per stream, ~{conns} connections per run"
+            good = [r for r, _ in runs if r.ok]
+            rows.append({
+                "tool": tool,
+                "seconds": round(statistics.median(r.seconds for r in good), 2) if good else round(res.seconds, 2),
+                "mbs": round(statistics.median(r.mbs for r in good), 2) if good else round(res.mbs, 2),
+                "cpu": round(statistics.median(r.cpu for r in good), 2) if good else round(res.cpu, 2),
+                "verified": bool(good) and len(good) == len(runs),
+                "note": note if res.ok else (note + " (hash mismatch)"),
+            })
+            for _, wd in runs:
+                shutil.rmtree(wd, ignore_errors=True)
+    return {
+        "scenario": name,
+        "title": "HTTP/2: one connection carries every stream unless the client notices",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "straggler": False,
+        "reps": reps,
+        "rows": rows,
+    }
+
+
+def run_mirror_scenario(size_mb, per_conn, latency, timeout, reps=1):
+    """One origin, plus a URL that is not there at all.
+
+    Everything below downloads the same bytes. What differs is whether the tool
+    survives being handed a dead address, and what that costs: a client that pins
+    each connection to one URL either fails outright or spends its whole retry
+    budget on the dead host before noticing the other one.
+    """
+    # A port that was open a moment ago and now is not: connecting is refused
+    # immediately, the way a retired CDN edge behaves.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    dead_port = probe.getsockname()[1]
+    probe.close()
+    dead = f"http://127.0.0.1:{dead_port}/bench.bin"
+
+    runs = []
+    with Origin(size_mb, per_conn, latency, False) as origin:
+        live = origin.info["url"]
+        for rep in range(reps):
+            for tool, fn in (("kestrem", run_kestrem_mirror), ("aria2", run_aria2_mirror)):
+                workdir = TMP_ROOT / f"mirror-{tool}-{rep}"
+                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    res = fn(dead, live, workdir, timeout)
+                except subprocess.TimeoutExpired:
+                    res = Result(tool, None, 0, 0, False, "timed out")
+                runs.append(res)
+
+    by_tool = {}
+    for r in runs:
+        by_tool.setdefault(r.tool, []).append(r)
+    rows = []
+    for tool, rs in by_tool.items():
+        ok = [r for r in rs if r.seconds is not None]
+        if not ok:
+            rows.append({"tool": tool, "seconds": None, "mbs": None, "cpu": 0,
+                         "verified": False, "note": rs[0].note})
+            continue
+        best = sorted(ok, key=lambda r: r.seconds)[len(ok) // 2]
+        rows.append({
+            "tool": tool,
+            "seconds": round(best.seconds, 2),
+            "mbs": round(best.mbs, 2),
+            "cpu": round(best.cpu, 2),
+            "verified": all(r.ok for r in ok),
+            "note": best.note,
+        })
+
+    return {
+        "scenario": "mirror",
+        "title": "A dead primary URL with one working mirror",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "straggler": False,
+        "reps": reps,
+        "rows": rows,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # reporting
 # --------------------------------------------------------------------------- #
@@ -568,7 +873,8 @@ def aria2_version() -> str:
 
 def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
-    ap.add_argument("--scenario", default="all", choices=["all", "segment-cap", "straggler", "resume"])
+    ap.add_argument("--scenario", default="all",
+                    choices=["all", "segment-cap", "straggler", "resume", "h2", "mirror"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -595,6 +901,15 @@ def main():
         scenarios.append(run_transfer_scenario(
             "straggler", "One path in four is congested (work-stealing)",
             max(args.size_mb, 32), args.per_conn, args.latency_ms, True, args.reps, args.timeout))
+    if args.scenario in ("all", "h2"):
+        if shutil.which("node"):
+            scenarios.append(run_h2_scenario(args.size_mb, args.per_conn, args.latency_ms,
+                                             args.timeout, args.reps))
+        else:
+            print("skipping h2 scenario: node not found", file=sys.stderr)
+    if args.scenario in ("all", "mirror"):
+        scenarios.append(run_mirror_scenario(
+            args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "resume"):
         scenarios.append(run_resume_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout))

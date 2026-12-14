@@ -261,11 +261,12 @@ def main():
 
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(origin))
     httpd.daemon_threads = True
-    # The default listen backlog is 5. A client that opens 16 connections at once —
-    # which is the whole point of this benchmark — gets some of them refused, and
-    # the client then retries the whole segment. That is a property of the test
-    # server, not of the client, so give it room.
+    # The default listen backlog is 5, and setting `request_queue_size` here would
+    # do nothing: socketserver has already called listen(5) from the constructor.
+    # A client opening 16 connections at once gets some of them reset, then retries
+    # the whole segment and looks slow. Re-listen explicitly to get the real 256.
     httpd.request_queue_size = 256
+    httpd.socket.listen(256)
 
     # One machine-readable line so the harness can scrape size and hash.
     print(

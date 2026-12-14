@@ -1,0 +1,156 @@
+{
+  "generated": "2026-12-10 11:10 UTC",
+  "host": "Darwin arm64",
+  "kestrem_version": "kestrem 0.3.0",
+  "aria2_version": "aria2 version 1.37.0",
+  "scenarios": [
+    {
+      "scenario": "segment-cap",
+      "title": "Per-connection cap: who keeps more streams usefully busy",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 3.12,
+          "mbs": 5.12,
+          "cpu": 0.14,
+          "verified": true,
+          "note": "16 segments, work-stealing"
+        },
+        {
+          "tool": "aria2",
+          "seconds": 3.95,
+          "mbs": 4.05,
+          "cpu": 0.11,
+          "verified": true,
+          "note": "16 connections, fixed segments"
+        },
+        {
+          "tool": "curl",
+          "seconds": 31.82,
+          "mbs": 0.5,
+          "cpu": 0.06,
+          "verified": true,
+          "note": "single connection"
+        },
+        {
+          "tool": "curl x16",
+          "seconds": 1.98,
+          "mbs": 8.09,
+          "cpu": 0.47,
+          "verified": true,
+          "note": "16 unmanaged connections (server ceiling)"
+        }
+      ]
+    },
+    {
+      "scenario": "straggler",
+      "title": "One path in four is congested (work-stealing)",
+      "size_mb": 32,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": true,
+      "reps": 3,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 8.25,
+          "mbs": 3.88,
+          "cpu": 0.27,
+          "verified": true,
+          "note": "16 segments, work-stealing"
+        },
+        {
+          "tool": "aria2",
+          "seconds": 14.16,
+          "mbs": 2.26,
+          "cpu": 0.18,
+          "verified": true,
+          "note": "16 connections, fixed segments"
+        },
+        {
+          "tool": "curl x16",
+          "seconds": 30.1,
+          "mbs": 1.06,
+          "cpu": 0.47,
+          "verified": true,
+          "note": "16 unmanaged connections (server ceiling)"
+        }
+      ]
+    },
+    {
+      "scenario": "h2",
+      "title": "HTTP/2: one connection carries every stream unless the client notices",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 2.22,
+          "mbs": 7.21,
+          "cpu": 0.36,
+          "verified": true,
+          "note": "one socket per stream, ~17 connections per run"
+        },
+        {
+          "tool": "curl",
+          "seconds": 33.48,
+          "mbs": 0.48,
+          "cpu": 0.62,
+          "verified": true,
+          "note": "1 connection, 1 stream"
+        },
+        {
+          "tool": "curl x16 (h2)",
+          "seconds": 2.26,
+          "mbs": 7.09,
+          "cpu": 0.84,
+          "verified": true,
+          "note": "16 connections, 1 stream each (ceiling)"
+        }
+      ]
+    },
+    {
+      "scenario": "resume",
+      "title": "Kill at 25%, restart, count re-fetched bytes",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 1,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "killed_at_bytes": 3145728,
+          "killed_at_pct": 18.8,
+          "recorded_bytes": 3145728,
+          "requested_bytes": 13631488,
+          "refetched_bytes": 0,
+          "remaining_bytes": 13631488,
+          "wasted_pct": 0.0,
+          "resume_seconds": 3.24,
+          "verified": true
+        },
+        {
+          "tool": "curl",
+          "recorded_bytes": 4194304,
+          "requested_bytes": 16908288,
+          "killed_at_bytes": 17825792,
+          "killed_at_pct": 25.0,
+          "refetched_bytes": 16908288,
+          "remaining_bytes": 12582912,
+          "wasted_pct": 25.8,
+          "resume_seconds": null,
+          "verified": false
+        }
+      ]
+    }
+  ]
+}

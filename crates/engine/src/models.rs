@@ -99,6 +99,10 @@ pub struct DownloadTask {
     pub downloaded_bytes: u64,
     pub speed_bps: u64,
     pub resumable: bool,
+    /// Wire protocol the origin answered with on the probe: "h2" or "http/1.1".
+    /// HTTP/2 changes what "16 segments" costs, so the planner needs to know.
+    #[serde(default)]
+    pub protocol: Option<String>,
     pub status: DownloadStatus,
     #[serde(default)]
     pub kind: DownloadKind,
@@ -168,6 +172,9 @@ pub struct UrlProbeResult {
     pub total_bytes: Option<u64>,
     pub resumable: bool,
     pub content_type: Option<String>,
+    /// "h2" or "http/1.1", as negotiated. `None` when the server did not answer.
+    #[serde(default)]
+    pub protocol: Option<String>,
     pub is_stream: bool,
 }
 

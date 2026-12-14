@@ -9,9 +9,11 @@ Everything is local, reproducible, and verified by hash.
 
 ```bash
 cargo build --release -p kestrem-cli
-python3 bench/run.py                 # all scenarios, 8 MB, median of 1
+python3 bench/run.py                 # all scenarios, 16 MB, median of 1
 python3 bench/run.py --reps 3        # median of 3
 python3 bench/run.py --scenario resume
+python3 bench/run.py --scenario h2   # needs node (built-in http2 module)
+python3 bench/run.py --scenario mirror
 ```
 
 Results land in `bench/results/latest.md` and a timestamped JSON next to it.
@@ -36,6 +38,23 @@ client keeps usefully busy, and whether it can tell a slow one from a fast one.
 `GET /__stats` reports bytes served and connections; `GET /__reset` zeroes them
 so every tool starts from an identical server state.
 
+### The h2 origin
+
+`bench/h2origin.js` is the same server over TLS + ALPN, written against Node's
+built-in `http2` module (no dependencies). It exists because the HTTP/1.1 origin
+cannot express the thing that matters most about HTTP/2: a byte range no longer
+occupies a connection.
+
+The token bucket lives on the **session**, not the stream. One socket carrying
+sixteen streams still gets one socket's worth of MiB/s. That is how a CDN meters
+an edge connection, and it is why "HTTP/2 multiplexes, so stop opening sockets"
+is a performance bug rather than an optimisation.
+
+Because the listener is TLS-only with a self-signed certificate, kestrem is
+pointed at it with `KESTREMDM_EXTRA_CA=bench/.certs/cert.pem` — one extra trusted
+root, not `--insecure` — and the certificate is generated on first run. `curl`
+runs with `-k` for the same reason.
+
 ## Scenarios
 
 **segment-cap** — 16 connections are each capped. `curl` gets 1× the cap, so
@@ -48,6 +67,19 @@ measurement is broken, not that the tool is magic.
 client stays on those connections and its last chunk takes forever. Reconnecting
 escapes the penalty, which is exactly what work-stealing is supposed to exploit.
 
+**mirror** — one live origin and one URL on a port that is refused. Both tools
+are given the dead address first and the working one second. A client that pins
+connections to the URL it was handed either fails or spends its retry budget on
+the dead host; the file is on disk either way, but only one of those is a
+download. This is the scenario that caught a real bug: rotating the URL also
+rotated the *segment index*, so the worker wrote the wrong byte range.
+
+**h2** — the same file over TLS + ALPN, where a fixed segment count no longer
+implies a connection count. A client that puts every segment on one socket is
+capped at that socket's share; a client that opens one socket per stream matches
+the 16-connection control. The row is the only place h1 and h2 disagree, and the
+connection count reported next to it comes from the server, not the client.
+
 **resume** — download, `SIGKILL` at 25% of *bytes served*, restart with the same
 command, and count how many bytes the origin had to send twice. Waste of 0%
 means the partial file was reused; waste near 100% means it started over.
@@ -57,6 +89,24 @@ introduced this harness also claimed 16 segments had only bought about four
 connections. That was a small-file artifact — fixed per-request overhead
 dominating a short run — not a connection ceiling. At steady state 16 segments
 do reach the `curl x16` line, and the per-connection cap row above shows it.
+
+A second correction, from the first run of this harness: the cap row used to
+show 3.12 s against a 1.96 s control, with the missing time concentrated in the
+last few hundred milliseconds. The segments were not slow — eight of sixteen
+were being reset on connect, and the client answered every reset with a fixed
+600 ms wait before retrying. Two bugs, one on each side:
+
+- The origin set `request_queue_size = 256` after `socketserver` had already
+  called `listen()`, so the real backlog was still 5. Sixteen simultaneous
+  connects over-ran it. It now re-listens explicitly.
+- The client now retries a reset *before the request was written* immediately,
+  and only backs off on later attempts or when bytes were actually lost. A
+  connection that was never established cost nothing, so charging 600 ms for it
+  was charging for nothing.
+
+Both were test-harness-adjacent, but only one was a harness bug: a real CDN
+edge resets connections too, and a download manager that stalls 600 ms on each
+one is measurably worse for it.
 
 ## Verifying
 
