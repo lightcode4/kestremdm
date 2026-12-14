@@ -1,0 +1,33 @@
+{
+  "generated": "2026-12-10 12:09 UTC",
+  "host": "Darwin arm64",
+  "kestrem_version": "kestrem 0.3.0",
+  "aria2_version": "aria2 version 1.37.0",
+  "scenarios": [
+    {
+      "scenario": "tamper",
+      "title": "Corrupt one byte, then resume",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 1,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "kept": 6.0,
+          "refetched": 12.375,
+          "file": "verified",
+          "note": "re-fetched the segment that disagreed"
+        },
+        {
+          "tool": "aria2",
+          "kept": null,
+          "refetched": 18.125,
+          "file": "verified",
+          "note": "resumed from offsets, exit 0"
+        }
+      ]
+    }
+  ]
+}

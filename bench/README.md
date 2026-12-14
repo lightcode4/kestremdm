@@ -12,8 +12,12 @@ cargo build --release -p kestrem-cli
 python3 bench/run.py                 # all scenarios, 16 MB, median of 1
 python3 bench/run.py --reps 3        # median of 3
 python3 bench/run.py --scenario resume
+python3 bench/run.py --scenario resume-h2     # kill and restart over HTTP/2
 python3 bench/run.py --scenario h2   # needs node (built-in http2 module)
 python3 bench/run.py --scenario mirror
+python3 bench/run.py --scenario tamper
+python3 bench/run.py --scenario h2cap         # h2 with eight sessions per address
+python3 bench/run.py --scenario connections   # four downloads, per-IP ceilings
 ```
 
 Results land in `bench/results/latest.md` and a timestamped JSON next to it.
@@ -67,6 +71,14 @@ measurement is broken, not that the tool is magic.
 client stays on those connections and its last chunk takes forever. Reconnecting
 escapes the penalty, which is exactly what work-stealing is supposed to exploit.
 
+**tamper** — download, `SIGKILL` at half, flip one byte inside the part already
+on disk, restart. Nothing about the file's length or the recorded offsets reveals
+that the byte is wrong, so a client that resumes by offset finishes "successfully"
+with a corrupt file and only fails at the final hash — at which point the whole
+file is thrown away. kestrem hashes each segment as it writes (and snapshots the
+digest together with the offset), so on resume it drops only the segment that
+disagrees with the disk.
+
 **mirror** — one live origin and one URL on a port that is refused. Both tools
 are given the dead address first and the working one second. A client that pins
 connections to the URL it was handed either fails or spends its retry budget on
@@ -79,6 +91,81 @@ implies a connection count. A client that puts every segment on one socket is
 capped at that socket's share; a client that opens one socket per stream matches
 the 16-connection control. The row is the only place h1 and h2 disagree, and the
 connection count reported next to it comes from the server, not the client.
+
+**h2cap** — the h2 origin with `--max-sessions 8`: eight sessions to this address,
+every later handshake closed without a response, which is how a CDN enforces a
+per-IP connection limit. Over h1 a ceiling and a segment count are the same number;
+over h2 they are not, so a client that opens sixteen sockets silently fights the
+edge.
+
+| tool | done in (s) | completed |
+| --- | --- | --- |
+| kestrem | 4.36 | yes |
+| curl x8 (h2) | 4.33 | yes |
+| curl x16 (h2) | 2.19 | no — 8 ranges never arrive |
+
+The wall is 4 s: eight sockets at 0.5 MiB/s is 4 MiB/s, and the file is 16 MB. The
+first implementation of this scenario failed the download at 93.75% with 174 refused
+handshakes, because the socket pool kept handing out clients whose handshakes the
+server had already closed — twelve congestion retries per segment, each on a socket
+that had just been refused. The pool now parks a refused socket with a doubling
+backoff (2 s, 4 s, 8 s, capped at 30 s), so sixteen sockets collapse to the eight
+that work, and the retry goes to a different socket instead of repeating the
+handshake. The origin counted 174 refusals on the failing run and 24–32 per run
+once the pool parks, and the file verifies.
+
+**connections** — four 32 MB downloads handed to one client against an origin that
+caps connections per address, at 0, 32, 16 and 8. The origin refuses the excess
+the way an edge does: `SO_LINGER` and an immediate close, so the client sees a
+reset rather than a queue. `aria2c -x16 -s16` runs four separate processes, which
+is what a user does with it.
+
+This is the scenario a fixed connection count cannot pass. At a ceiling of 16 the
+engine with a hard 16-per-task limit fails two of four downloads: the retry budget
+is spent on connections the server had already refused. At 8 it fails more. Raise
+the fixed limit instead and a host with no ceiling is left half idle — 64
+connections are four times faster than 16 there. The engine therefore measures:
+it starts by meeting demand, and the first refusal switches it to paced growth with
+a limit derived from how many connections the host just accepted.
+
+| ceiling | kestrem | aria2 |
+| --- | --- | --- |
+| none | 4.07 s, 4/4 | 4.01 s, 4/4 |
+| 32 | 8.08 s, 4/4 | 63.91 s, 2-4/4 |
+| 16 | 16.09 s, 4/4 | 63.95 s, 2-4/4 |
+| 8 | 32.25 s, 4/4 | 63.97 s, 2-4/4 |
+
+The walls are set by the ceiling, not by the client: at 16 the host gives at most
+8 MiB/s, so 128 MB cannot finish faster than 16 s, and 32.2 s at a ceiling of 8 is
+the floor plus the retries the refusals cost. The point of the table is that every
+kestrem row ends with all four files hash-verified. Every aria2 run ends at 63.9 s —
+its own retry limit — so which files arrive is luck: across three full runs it lost
+two of four once, three of four once, and none once. The 2-4 column is that spread.
+
+Three things this scenario caught, all of them wrong in the first implementation:
+
+- Growth on every blocked worker let 48 queued workers raise the limit from 16 to
+  64 in one millisecond, before a single refusal came back. Shrinking by three
+  quarters then landed at 48 — still three times the real ceiling.
+- Shrinking on every refusal turned one burst of nine refusals into nine successive
+  halvings, taking a budget of 17 down to 1-2 while the host was still serving
+  eight. The engine then stalled on a ceiling it should have settled under.
+- Clamping the in-flight count to the new limit made the counter disagree with the
+  sockets actually open, so the engine kept hammering: 188 refusals at a ceiling of
+  eight with the budget reading 1.
+
+A fourth was in the waiting itself: a blocked worker only woke when a slot was
+released, so a worker one slot short of demand slept for a whole segment — 4 s —
+before it could ask to grow. It now re-checks every 100 ms, which is the difference
+between 12.0 s and 8.6 s at a ceiling of exactly 32.
+
+**resume-h2** — the same kill and restart over TLS + HTTP/2. Resume is the one
+place where protocol and connection count are independent: the offsets live in
+SQLite and no socket survives the kill, so the restart has to rebuild a pool around
+segments that are already a quarter done. Measured: killed at 14% with 2.2 MB on
+disk, restarted, 0.0 MB re-fetched, hash verified. The same holds behind the
+eight-session ceiling (killed at 21.4%, 0.0 MB re-fetched), which is the combination
+that would break if the pool's new parking state were not rebuilt per run.
 
 **resume** — download, `SIGKILL` at 25% of *bytes served*, restart with the same
 command, and count how many bytes the origin had to send twice. Waste of 0%
@@ -141,3 +228,30 @@ The control row is the reference for everything else:
   number says nothing about the client.
 - kestrem well below control → the client is leaving capacity on the table. That
   is the finding worth writing a test for.
+
+
+## Beyond the local origin
+
+Everything above runs against an origin on 127.0.0.1 so that the server never
+changes. That control has a cost: a real CDN has its own queueing, its own TLS
+handshake, and its own opinion about how many connections one address may hold.
+Two checks against the public internet, both with 16 segments and both hash-verified:
+
+| origin | kestrem | aria2c -x16 -s16 | file |
+| --- | --- | --- | --- |
+| cdn.kernel.org, 140 MB tarball | 27.03 s / 26.68 s | 26.32 s / 33.54 s | identical SHA-256 from both |
+
+Against a real edge there is nothing to win: both clients are network-bound at
+about 5 MiB/s and the two files are byte-identical. The value of the check is
+negative — the engine does not lose to aria2 once the origin is real, and the TLS
+path (custom root, h2, 16 sockets) works outside the harness.
+
+One warning came out of the same exercise. `proof.ovh.net` rate-limits per address:
+a 100 MB transfer with 16 connections took 140 s there, aria2c -x16 did not finish
+inside 300 s, and afterwards a single-stream `curl` was refused outright for a
+while. Sixteen connections to an edge that meters per IP can be far slower than
+one, and nothing in the response says so — the requests simply get slower. This is
+not covered by any scenario yet; the connection budget reacts to resets, not to a
+host that quietly accepts sixteen sockets and gives each one a sixteenth of the
+bandwidth. If a future measurement shows that shape, the response is a
+throughput-per-connection check, not more retries.

@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod connpool;
 pub mod grabber;
 pub mod hash;
+pub mod hostbudget;
 pub mod mirrors;
 pub mod models;
 pub mod diagnose;
@@ -28,6 +29,7 @@ use reqwest::Client;
 use rss::{fetch_feed_entries, RssFeed};
 use rules::{default_rules, match_rule, run_post_pipeline, RoutingRule};
 use updater::{check_for_update, UpdateCheckResult};
+use hostbudget::HostBudget;
 use segment::{
     build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker,
     sanitize_filename,
@@ -73,6 +75,10 @@ pub struct DownloadEngine {
     sidecars: SidecarStatus,
     schedule_notify: Arc<Notify>,
     telemetry_tx: broadcast::Sender<TelemetrySnapshot>,
+    /// One connection budget per host, shared by every task downloading from it.
+    /// Four tasks that each open sixteen sockets get one host's worth of trouble
+    /// otherwise, and a per-IP ceiling turns that into failed downloads.
+    host_budgets: Arc<RwLock<HashMap<String, Arc<HostBudget>>>>,
 }
 
 /// Where the desktop app and the daemon keep their database. A one-shot CLI
@@ -124,6 +130,63 @@ where
         })
         .max_by_key(|t| t.downloaded_bytes)
         .cloned()
+}
+
+/// Re-hash every completed segment against the file on disk and drop the ones
+/// that no longer match.
+///
+/// Resume exists because the bytes are already there. That is only true if
+/// nothing touched the file between runs — a truncated copy, a disk that lost a
+/// tail after a power cut, another tool writing into it, or the engine itself
+/// killed mid-write. Offsets survive all of those, so without this check the
+/// download continues happily and fails its whole-file hash at the end, throwing
+/// away every good segment along with the bad one.
+///
+/// Segments with no recorded hash are left alone: they predate this check, and
+/// silently re-downloading them would be a worse guess than the offsets.
+async fn verify_resumed_segments(task: &mut DownloadTask) {
+    if task.total_bytes.is_none() {
+        return;
+    }
+    let dest = task.destination.clone();
+    let mut reset = Vec::new();
+
+    for seg in task.segments.iter_mut() {
+        if seg.downloaded_bytes == 0 {
+            continue;
+        }
+        let Some(expected) = seg.hash.clone() else {
+            continue;
+        };
+        // Compare the prefix the digest actually describes, not the whole range:
+        // a segment interrupted mid-flight is the normal case, not the exception.
+        let len = seg.hash_bytes;
+        if len == 0 {
+            continue;
+        }
+        match hash::sha256_range(&dest, seg.start_byte, len).await {
+            Ok(actual) if actual == expected => {}
+            Ok(_) => {
+                seg.downloaded_bytes = 0;
+                seg.completed = false;
+                seg.hash = None;
+                seg.hash_bytes = 0;
+                seg.last_error = Some("on-disk bytes did not match the recorded hash".into());
+                reset.push(seg.index);
+            }
+            Err(e) => {
+                // Unreadable is not the same as wrong, but it is not usable either.
+                tracing::warn!("could not verify segment {} on resume: {e}", seg.index);
+            }
+        }
+    }
+
+    if !reset.is_empty() {
+        tracing::info!(
+            "resume: {} segment(s) no longer matched their hash, fetching again",
+            reset.len()
+        );
+    }
 }
 
 /// Keep the recorded byte offsets, but re-open the task so a fresh run can carry on
@@ -228,6 +291,7 @@ impl DownloadEngine {
             sidecars: detect_sidecars(),
             schedule_notify: Arc::new(Notify::new()),
             telemetry_tx,
+            host_budgets: Arc::new(RwLock::new(HashMap::new())),
         };
 
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -354,6 +418,27 @@ impl DownloadEngine {
         self.telemetry_tx.subscribe()
     }
 
+    /// The connection budget for a host, created on first use.
+    async fn budget_for(&self, host: &str) -> Arc<HostBudget> {
+        let key = if host.is_empty() { "unknown" } else { host };
+        {
+            let guard = self.host_budgets.read().await;
+            if let Some(b) = guard.get(key) {
+                return b.clone();
+            }
+        }
+        let mut guard = self.host_budgets.write().await;
+        guard
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(HostBudget::new()))
+            .clone()
+    }
+
+    /// How many connections the engine is currently willing to open to a host.
+    pub async fn host_connection_limit(&self, host: &str) -> u32 {
+        self.budget_for(host).await.limit()
+    }
+
     pub async fn probe(&self, url: &str) -> Result<UrlProbeResult, String> {
         probe_url(&self.client, url, &HashMap::new()).await
     }
@@ -446,6 +531,17 @@ impl DownloadEngine {
             .filter_map(|d| diagnose::diagnose(d, &ctx).map(|v| (d.id.clone(), v)))
             .collect();
 
+        let mut host_budgets = HashMap::new();
+        for (host, b) in self.host_budgets.read().await.iter() {
+            host_budgets.insert(
+                host.clone(),
+                models::HostBudgetView {
+                    limit: b.limit(),
+                    in_flight: b.in_flight(),
+                },
+            );
+        }
+
         TelemetrySnapshot {
             total_speed_bps,
             active_downloads,
@@ -468,6 +564,7 @@ impl DownloadEngine {
             rss_feeds: self.rss_feeds.read().await.clone(),
             downloads,
             diagnoses,
+            host_budgets,
         }
     }
 
@@ -735,10 +832,15 @@ impl DownloadEngine {
                 pick_resume_candidate(guard.values(), &fresh.destination, fresh.total_bytes)
             };
 
-            match previous.and_then(|prev| resume_from(prev, &fresh)) {
+            let resumed = match previous.and_then(|prev| resume_from(prev, &fresh)) {
                 Some(task) => task,
                 None => fresh,
-            }
+            };
+            // Only now, once the file is confirmed to be the right length, is it
+            // worth reading parts of it back.
+            let mut resumed = resumed;
+            verify_resumed_segments(&mut resumed).await;
+            resumed
         };
 
         {
@@ -1095,6 +1197,10 @@ impl DownloadEngine {
         // One health record per distinct URL, shared by every worker, so a host
         // that just reset a connection is skipped by the other fifteen too.
         let mirror_health = Arc::new(mirrors::MirrorHealth::new(url_pool.len()));
+        // Shared by every task on this host, not just this one: the ceiling a CDN
+        // enforces is per client address, so sixteen connections per task and four
+        // tasks is one budget, not four.
+        let budget = self.budget_for(&task.host).await;
         // With somewhere else to go, a URL that fails does not deserve five
         // retries: rotate first, and only spend the full budget when there is no
         // alternative. A dead mirror then costs one short delay, not four seconds.
@@ -1107,6 +1213,7 @@ impl DownloadEngine {
         for i in 0..task.segments.len() {
             let client = self.client.clone();
             let urls = url_pool.clone();
+            let budget = budget.clone();
             let dest = task.destination.clone();
             let segs = shared_segs.clone();
             let hdrs = extra_headers.clone();
@@ -1116,8 +1223,8 @@ impl DownloadEngine {
             let health = mirror_health.clone();
             handles.push(tokio::spawn(async move {
                 run_segment_worker(
-                    client, pool, urls, health, &dest, i, segs, hdrs, limiter, tok, use_range,
-                    retry_budget,
+                    client, pool, urls, health, budget, &dest, i, segs, hdrs, limiter, tok,
+                    use_range, retry_budget,
                 )
                     .await
             }));
@@ -1601,5 +1708,137 @@ mod tests {
         let snap = engine.snapshot().await;
         assert!(snap.bridge_listening);
         assert_eq!(snap.bridge_error, None);
+    }
+
+    // ---- resume verification -------------------------------------------------
+
+    fn task_fixture(path: &Path) -> DownloadTask {
+        DownloadTask {
+            id: "t".into(),
+            url: "http://127.0.0.1/x.bin".into(),
+            mirrors: Vec::new(),
+            filename: "x.bin".into(),
+            host: "127.0.0.1".into(),
+            destination: path.to_path_buf(),
+            file_exists: false,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            resumable: true,
+            segments: Vec::new(),
+            status: DownloadStatus::Paused,
+            error: None,
+            kind: DownloadKind::Http,
+            peers: None,
+            sha256: None,
+            expected_sha256: None,
+            headers: Default::default(),
+            protocol: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            format_id: None,
+            matched_rule_id: None,
+            output_name: None,
+            pipeline_note: None,
+        }
+    }
+
+    fn task_with_segments(path: &Path, bytes: &[u8], seg_len: usize) -> DownloadTask {
+        let mut segments = Vec::new();
+        let mut start = 0usize;
+        let mut index = 0;
+        while start < bytes.len() {
+            let end = (start + seg_len).min(bytes.len());
+            let hash = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(&bytes[start..end]);
+                hex::encode(h.finalize())
+            };
+            segments.push(crate::models::SegmentState {
+                index,
+                start_byte: start as u64,
+                end_byte: end as u64 - 1,
+                downloaded_bytes: (end - start) as u64,
+                completed: true,
+                hash: Some(hash),
+                hash_bytes: (end - start) as u64,
+                ..Default::default()
+            });
+            start = end;
+            index += 1;
+        }
+        let mut task = task_fixture(path);
+        task.total_bytes = Some(bytes.len() as u64);
+        task.segments = segments;
+        task
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_segments_that_still_match_the_disk() {
+        let dir = std::env::temp_dir().join(format!("kdm-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.bin");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut task = task_with_segments(&path, &bytes, 1024);
+        verify_resumed_segments(&mut task).await;
+
+        assert!(task.segments.iter().all(|s| s.completed && s.downloaded_bytes > 0));
+        assert!(task.segments.iter().all(|s| s.last_error.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_refetches_only_the_segment_that_disagrees() {
+        let dir = std::env::temp_dir().join(format!("kdm-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.bin");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut task = task_with_segments(&path, &bytes, 1024);
+        // Corrupt one byte inside the second segment.
+        let mut on_disk = bytes.clone();
+        on_disk[1500] ^= 0xFF;
+        std::fs::write(&path, &on_disk).unwrap();
+
+        verify_resumed_segments(&mut task).await;
+
+        let reset: Vec<usize> = task
+            .segments
+            .iter()
+            .filter(|s| s.downloaded_bytes == 0 && !s.completed)
+            .map(|s| s.index)
+            .collect();
+        assert_eq!(reset, vec![1], "only the damaged segment must be dropped");
+        assert_eq!(task.segments[1].hash, None);
+        assert!(task.segments[1]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("hash"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_ignores_segments_without_a_recorded_hash() {
+        // Rows written before per-segment hashing existed must not be treated as
+        // corrupt: there is nothing to compare them against.
+        let dir = std::env::temp_dir().join(format!("kdm-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.bin");
+        let bytes = vec![7u8; 2048];
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut task = task_with_segments(&path, &bytes, 1024);
+        for seg in &mut task.segments {
+            seg.hash = None;
+            seg.hash_bytes = 0;
+        }
+        verify_resumed_segments(&mut task).await;
+        assert!(task.segments.iter().all(|s| s.downloaded_bytes > 0 && s.completed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

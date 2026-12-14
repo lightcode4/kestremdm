@@ -1,0 +1,416 @@
+//! How many connections this engine is allowed to have open to one host at once.
+//!
+//! Every task opens sixteen connections. One task is fine; four tasks against the
+//! same host open sixty-four, and a CDN edge with a per-IP connection ceiling
+//! answers the excess with a reset. Measured on the bench origin with a ceiling
+//! of 16, four concurrent downloads of one 32 MB file ended with two of them
+//! failing outright — the retry budget was spent on connections the server had
+//! already refused.
+//!
+//! Capping at a fixed number is not the answer either: the same measurement with
+//! no ceiling shows sixty-four connections going four times faster than sixteen.
+//! The limit has to be discovered, which is what this does — additive increase
+//! when connections are actually wanted, multiplicative decrease when the host
+//! resets one.
+//!
+//! The signal is deliberately crude: a reset counts as pushback, a blocked worker
+//! counts as demand. Both are things the engine already knows, and neither needs
+//! the server to advertise anything.
+//!
+//! The first version grew on *every* blocked waiter, and that was wrong in a way
+//! only a measurement shows: sixty-four requests arrive in the same millisecond,
+//! sixteen are admitted, and the other forty-eight each raise the limit by one —
+//! so the budget jumped 16 -> 64 before a single reset came back. Shrinking by
+//! three quarters then landed at 48, still three times the real ceiling, and each
+//! round of resets cost another round of retries until downloads failed anyway.
+//! Growth is therefore paced. One step per `GROW_INTERVAL`, none for `HOLD` after
+//! a reset — except before the first refusal, where the host has said nothing yet
+//! and demand is simply met. Pacing a host that has never objected costs half the
+//! throughput for no reason: measured at 16.1 s for four 32 MB downloads where the
+//! unpaced engine took 8.1 s.
+//!
+//! The first shrink rule was wrong too, in a different direction. Shrinking by a
+//! fraction on every reset meant a burst of nine refusals became nine successive
+//! halvings, and the budget fell from 17 to 1-2 while the host was still happily
+//! serving eight. Throughput died, workers timed out, and downloads failed at a
+//! ceiling they should have settled under. What a burst of refusals actually
+//! measures is the host's tolerance: seventeen attempted, nine refused, so eight
+//! is the ceiling. The count is the answer, so the budget is now set to what the
+//! host accepted rather than cut by a ratio and hoped over.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+/// Where a host starts. Sixteen matches one task's segment count, so a single
+/// download behaves exactly as it did before this existed.
+const INITIAL_LIMIT: u32 = 16;
+
+/// Never go past this, however permissive the host looks. Sixty-four open
+/// connections to one host is already more than a browser would ever open.
+const MAX_LIMIT: u32 = 64;
+
+/// The fastest the limit may climb. A permissive host is discovered in about a
+/// second of steady demand; a hostile one is never rushed into a burst it will
+/// answer with resets.
+const GROW_INTERVAL: Duration = Duration::from_millis(250);
+
+/// After a reset, hold the limit still for this long. The workers that were just
+/// refused are queued and would otherwise push it straight back up.
+const HOLD: Duration = Duration::from_millis(700);
+
+/// A host that has refused nothing for this long is treated as unknown again, and
+/// the fast start is allowed once more. Otherwise a single refusal during startup
+/// would keep this host on the slow ramp for the rest of the session.
+const FORGET: Duration = Duration::from_secs(60);
+
+/// A blocked worker re-checks the state this often even if nothing is released.
+/// Waiting only on the notify meant a worker parked one slot short of demand slept
+/// until some other segment finished — a whole segment, four seconds — and only
+/// then asked to grow. Measured at a ceiling of exactly thirty-two: 12.0 s where
+/// the same work took 8.3 s, all of it one stranded segment waiting for a slot that
+/// the growth rule was allowed to create the whole time.
+const WAKE: Duration = Duration::from_millis(100);
+
+/// Resets arriving inside this window belong to one burst and are counted
+/// together. Seventeen connections attempted with nine refused says the ceiling
+/// is eight; nine separate shrinks in a row say the budget is eight too low.
+const BURST_WINDOW: Duration = Duration::from_millis(400);
+
+/// The budget for one host, shared by every task downloading from it.
+#[derive(Debug)]
+pub struct State {
+    /// Connections currently allowed.
+    pub limit: u32,
+    /// Connections in use.
+    pub in_flight: u32,
+    /// When the limit last went up.
+    pub grew_at: Option<Instant>,
+    /// When the host last reset one of our connections.
+    pub rejected_at: Option<Instant>,
+    /// Connections we had open when the current run of refusals started.
+    pub burst_base: u32,
+    /// How many of them the host has refused so far in this run.
+    pub burst_refused: u32,
+    /// When the current run of refusals started.
+    pub burst_started: Option<Instant>,
+}
+
+pub struct HostBudget {
+    state: Mutex<State>,
+    notify: Notify,
+    max: u32,
+}
+
+/// Logs the state changes that decide how fast a host gets hammered. Off unless
+/// `KDM_TRACE_BUDGET` is set, because a long queue would otherwise fill a console.
+fn trace(msg: impl FnOnce() -> String) {
+    if std::env::var_os("KDM_TRACE_BUDGET").is_some() {
+        eprintln!("[budget] {}", msg());
+    }
+}
+
+impl HostBudget {
+    pub fn new() -> Self {
+        Self::with_limits(INITIAL_LIMIT, MAX_LIMIT)
+    }
+
+    pub fn with_limits(initial: u32, max: u32) -> Self {
+        let initial = initial.clamp(1, max.max(1));
+        Self {
+            state: Mutex::new(State {
+                limit: initial,
+                in_flight: 0,
+                grew_at: None,
+                rejected_at: None,
+                burst_base: 0,
+                burst_refused: 0,
+                burst_started: None,
+            }),
+            notify: Notify::new(),
+            max: max.max(1),
+        }
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).limit
+    }
+
+    pub fn in_flight(&self) -> u32 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight
+    }
+
+    /// Wait for a connection slot.
+    ///
+    /// A blocked worker is the demand signal: the host is wanted harder than the
+    /// current limit allows. Growth is capped to one step per `GROW_INTERVAL` and
+    /// suppressed entirely for `HOLD` after a reset, so a burst of queued workers
+    /// cannot jump the limit in one go.
+    pub async fn acquire(self: &std::sync::Arc<Self>) -> BudgetPermit {
+        loop {
+            // Register interest before looking at the state, so a release that
+            // lands between the check and the await is not missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.in_flight < state.limit {
+                    state.in_flight += 1;
+                    return BudgetPermit {
+                        budget: self.clone(),
+                    };
+                }
+                let now = Instant::now();
+                // Before the first refusal this host has said nothing about what
+                // it tolerates, so demand is met as it arrives: two tasks asking
+                // for thirty-two sockets should get thirty-two sockets without a
+                // four-second ramp. The first refusal ends that and switches to
+                // the paced rule.
+                let untouched = state
+                    .rejected_at
+                    .map(|t| now.duration_since(t) >= FORGET)
+                    .unwrap_or(true);
+                if untouched && state.limit < self.max {
+                    state.limit += 1;
+                    state.grew_at = Some(now);
+                    state.in_flight += 1;
+                    let limit = state.limit;
+                    drop(state);
+                    trace(|| format!("grow -> {limit} (fast start)"));
+                    return BudgetPermit {
+                        budget: self.clone(),
+                    };
+                }
+
+                let settled = state
+                    .rejected_at
+                    .map(|t| now.duration_since(t) >= HOLD)
+                    .unwrap_or(true);
+                let paced = state
+                    .grew_at
+                    .map(|t| now.duration_since(t) >= GROW_INTERVAL)
+                    .unwrap_or(true);
+                if settled && paced && state.limit < self.max {
+                    state.limit += 1;
+                    state.grew_at = Some(now);
+                    state.in_flight += 1;
+                    let limit = state.limit;
+                    drop(state);
+                    trace(|| format!("grow -> {limit} (demand)"));
+                    return BudgetPermit {
+                        budget: self.clone(),
+                    };
+                }
+            }
+
+            let _ = tokio::time::timeout(WAKE, notified).await;
+        }
+    }
+
+    /// The host reset a connection we opened. Back off.
+    pub fn on_rejection(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let new_burst = state
+            .burst_started
+            .map(|t| now.duration_since(t) >= BURST_WINDOW)
+            .unwrap_or(true);
+        if new_burst {
+            // Freeze what was open at the start of the burst. Everything refused
+            // from here is subtracted from that number, which lands on the
+            // ceiling in one burst instead of over several.
+            state.burst_started = Some(now);
+            state.burst_base = state.in_flight.max(state.limit);
+            state.burst_refused = 0;
+        }
+        state.burst_refused += 1;
+        let before = state.limit;
+        // Never lose more than half the budget in one burst. The refusal count is
+        // honest about how many were turned away, but the origin's own "still
+        // live" count lags an aborted connection by a moment, so a burst can
+        // report more refusals than were really in excess. Half is recoverable in
+        // a second of growth; a drop to one is a stalled download.
+        let counted = state.burst_base.saturating_sub(state.burst_refused).max(1);
+        let tolerated = counted.max(state.burst_base / 2);
+        // A reset never raises the limit.
+        state.limit = tolerated.min(state.limit);
+        // `in_flight` is deliberately left alone. The first version clamped it
+        // down to the new limit, which made the counter disagree with the sockets
+        // actually open: permits still held were un-counted, the next acquire saw
+        // a "free" slot, and the engine kept hammering a host that was refusing
+        // it — 188 refusals at a ceiling of eight with a budget reading 1.
+        state.rejected_at = Some(now);
+        let after = state.limit;
+        drop(state);
+        trace(|| format!("shrink {before} -> {after} (burst refused)"));
+        self.notify.notify_waiters();
+    }
+}
+
+impl Default for HostBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Held for as long as a connection is open.
+pub struct BudgetPermit {
+    budget: std::sync::Arc<HostBudget>,
+}
+
+impl Drop for BudgetPermit {
+    fn drop(&mut self) {
+        let mut state = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(1);
+        drop(state);
+        self.budget.notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_single_worker_never_waits() {
+        let budget = Arc::new(HostBudget::with_limits(4, 8));
+        let a = budget.acquire().await;
+        let b = budget.acquire().await;
+        assert_eq!(budget.in_flight(), 2);
+        drop(a);
+        drop(b);
+        assert_eq!(budget.in_flight(), 0);
+        assert_eq!(budget.limit(), 4, "no contention, so no growth");
+    }
+
+    #[tokio::test]
+    async fn waiting_workers_raise_the_limit_instead_of_blocking_forever() {
+        let budget = Arc::new(HostBudget::with_limits(2, 8));
+        let _a = budget.acquire().await;
+        let _b = budget.acquire().await;
+        // Both slots are taken; this one is admitted by growing the limit.
+        let _c = tokio::time::timeout(Duration::from_secs(1), budget.acquire())
+            .await
+            .expect("a waiting worker must be admitted by growth");
+        assert_eq!(budget.limit(), 3);
+        assert_eq!(budget.in_flight(), 3);
+    }
+
+    /// The bug the first version shipped with: forty-eight queued workers each
+    /// raised the limit, so it reached the maximum before the host had a chance
+    /// to say no.
+    #[tokio::test]
+    async fn a_burst_of_waiters_cannot_jump_the_limit() {
+        let budget = Arc::new(HostBudget::with_limits(2, 64));
+        let _a = budget.acquire().await;
+        let _b = budget.acquire().await;
+        // Eight workers block at the same instant. Inside one growth interval at
+        // most one of them may raise the limit, whatever the queue depth.
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let b = budget.clone();
+            joins.push(tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(120), b.acquire()).await;
+            }));
+        }
+        for j in joins {
+            let _ = j.await;
+        }
+        assert!(
+            budget.limit() <= 3,
+            "a burst jumped the budget to {}",
+            budget.limit()
+        );
+    }
+
+    #[tokio::test]
+    async fn growth_stops_at_the_ceiling() {
+        let budget = Arc::new(HostBudget::with_limits(2, 3));
+        let a = budget.acquire().await;
+        let b = budget.acquire().await;
+        let _c = budget.acquire().await;
+        assert_eq!(budget.limit(), 3);
+        // Fourth is not admitted until one is released, because 3 is the maximum.
+        assert!(tokio::time::timeout(Duration::from_millis(400), budget.acquire())
+            .await
+            .is_err());
+        drop(a);
+        assert!(tokio::time::timeout(Duration::from_millis(500), budget.acquire())
+            .await
+            .is_ok());
+        drop(b);
+    }
+
+    #[tokio::test]
+    async fn a_lone_reset_costs_one_connection() {
+        let budget = Arc::new(HostBudget::with_limits(16, 64));
+        budget.on_rejection();
+        // Sixteen open, one refused: the host tolerated fifteen.
+        assert_eq!(budget.limit(), 15);
+    }
+
+    /// The behaviour that matters: a burst of refusals must land on the ceiling
+    /// once, not walk down through it.
+    #[tokio::test]
+    async fn a_burst_of_refusals_lands_on_what_the_host_accepted() {
+        let budget = Arc::new(HostBudget::with_limits(16, 64));
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            held.push(budget.acquire().await);
+        }
+        // Eight of the sixteen were refused; eight were served.
+        for _ in 0..8 {
+            budget.on_rejection();
+        }
+        assert_eq!(budget.limit(), 8);
+        assert_eq!(budget.in_flight(), 16, "held permits stay counted");
+    }
+
+    #[tokio::test]
+    async fn a_later_burst_is_measured_from_its_own_start() {
+        let budget = Arc::new(HostBudget::with_limits(8, 64));
+        budget.on_rejection();
+        assert_eq!(budget.limit(), 7);
+        // Past the window, the next refusal starts a fresh burst rather than
+        // subtracting from the old one and collapsing the budget.
+        tokio::time::sleep(BURST_WINDOW + Duration::from_millis(50)).await;
+        budget.on_rejection();
+        assert_eq!(budget.limit(), 6, "one more connection, not a cascade");
+    }
+
+    #[tokio::test]
+    async fn the_budget_does_not_grow_back_while_holding() {
+        let budget = Arc::new(HostBudget::with_limits(2, 8));
+        budget.on_rejection(); // 2 -> 1, hold starts
+        let _held = budget.acquire().await;
+        // At the limit, but the reset just happened: a waiter must block rather
+        // than immediately undoing the backoff.
+        assert!(tokio::time::timeout(Duration::from_millis(200), budget.acquire())
+            .await
+            .is_err());
+        assert_eq!(budget.limit(), 1);
+    }
+
+    #[tokio::test]
+    async fn shrinking_below_in_flight_does_not_over_admit() {
+        let budget = Arc::new(HostBudget::with_limits(8, 16));
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(budget.acquire().await);
+        }
+        assert_eq!(budget.in_flight(), 8);
+        budget.on_rejection(); // limit 7, eight still held
+        // The held permits keep working and stay counted; nothing new is admitted
+        // until the number in flight drops below the new limit.
+        assert!(tokio::time::timeout(Duration::from_millis(200), budget.acquire())
+            .await
+            .is_err());
+        drop(held.pop());
+        drop(held.pop());
+        assert!(tokio::time::timeout(Duration::from_millis(500), budget.acquire())
+            .await
+            .is_ok());
+    }
+}

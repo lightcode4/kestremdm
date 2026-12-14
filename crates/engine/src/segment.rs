@@ -3,11 +3,12 @@ use crate::models::{SegmentState, UrlProbeResult};
 use crate::stream::is_stream_url;
 use crate::throttle::BandwidthLimiter;
 use futures_util::StreamExt;
-use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION,
-    CONTENT_LENGTH, CONTENT_TYPE, RANGE,
-};
 use reqwest::Client;
+use reqwest::header::{
+    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap,
+    HeaderName, HeaderValue, RANGE,
+};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
@@ -31,6 +32,20 @@ const MIN_STEAL_REMAINING: u64 = MIN_STEAL_CHUNK * 2; // 256 KiB before splittin
 const SLOW_MS_BEFORE_STEAL: u32 = 1000;
 const MAX_TOTAL_SEGMENTS: usize = 64;
 pub const MAX_RETRIES: u32 = 5;
+
+/// How many times one segment may be turned away by the host's connection ceiling
+/// before it starts spending real retries. These are not route failures — the
+/// budget provoked them and is shrinking in response — so they get their own
+/// allowance and a short wait instead of the exponential backoff.
+const CONGESTION_RETRIES: u32 = 12;
+
+/// Marks an attempt that was turned away by the host's ceiling. It travels as an
+/// error because that is how the attempt unwinds, but the worker treats it as
+/// "not finished, not a failure": the connection slot is released and the segment
+/// comes back for another one under the limit the refusal just produced. Retrying
+/// while still holding the slot is what hammered the origin — measured at 292
+/// refusals in twenty seconds at a ceiling of sixteen.
+const CONGESTION_MARK: &str = "\u{1}congestion";
 
 /// Backoff per retry attempt, in milliseconds.
 ///
@@ -115,8 +130,6 @@ pub fn try_steal_segment(segments: &mut Vec<SegmentState>) -> Option<usize> {
     }
 
     let fastest = segments.iter().map(|s| s.speed_bps).max().unwrap_or(0);
-
-
 
     let victim_idx = segments
         .iter()
@@ -307,7 +320,10 @@ pub async fn probe_auto_sha256(client: &Client, raw_url: &str) -> Option<String>
             return None;
         }
         // A real sidecar never announces a large body; refuse one outright.
-        if resp.content_length().is_some_and(|n| n as usize > MAX_SIDECAR_BYTES) {
+        if resp
+            .content_length()
+            .is_some_and(|n| n as usize > MAX_SIDECAR_BYTES)
+        {
             return None;
         }
         let mut body = Vec::with_capacity(128);
@@ -347,6 +363,7 @@ pub async fn run_segment_worker(
     pool: Option<Arc<crate::connpool::ConnPool>>,
     urls: Vec<String>,
     health: Arc<MirrorHealth>,
+    budget: Arc<crate::hostbudget::HostBudget>,
     dest_path: &Path,
     initial_index: usize,
     segments_state: Arc<RwLock<Vec<SegmentState>>>,
@@ -366,6 +383,7 @@ pub async fn run_segment_worker(
     // a URL once, so a two-mirror file tries both and then gives up rather than
     // cycling until the retry budget runs out.
     let mut urls_tried: u32 = 0;
+    let mut congestions: u32 = 0;
 
     loop {
         let url_index = health.pick(url_cursor % url_count);
@@ -374,12 +392,23 @@ pub async fn run_segment_worker(
         // socket; the pool decides which connection carries it. Releasing the slot
         // when the segment is done is what lets a waiting worker start early
         // instead of at the next ramp step.
-        let (worker_client, slot) = match pool.as_ref() {
+        // The socket index matters when a request fails: over HTTP/2 a refused
+        // handshake is a property of that socket, and the pool has to hear about it
+        // or it will keep offering it.
+        let (socket, worker_client, slot) = match pool.as_ref() {
             Some(p) => {
-                let (_, c, permit) = p.acquire().await;
-                (c, Some(permit))
+                let (idx, c, permit) = p.acquire().await;
+                (Some(idx), c, Some(permit))
             }
-            None => (client.clone(), None),
+            None => (None, client.clone(), None),
+        };
+        // One connection slot for the whole attempt, released when the segment is
+        // done or the attempt fails. Waiting here is the engine's demand signal:
+        // if four tasks want more sockets than the host allows, the budget grows
+        // until a reset tells it to stop.
+        let permit = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            p = budget.acquire() => p,
         };
         let result = download_segment(
             worker_client,
@@ -392,15 +421,48 @@ pub async fn run_segment_worker(
             cancel.clone(),
             use_range,
             retry_budget,
+            budget.clone(),
+            pool.as_ref().zip(socket).map(|(p, i)| (p.clone(), i)),
         )
         .await;
+        drop(permit);
         drop(slot);
 
         match result {
             // No reset of urls_tried here: the only place the loop can go next is
             // the steal branch below, which resets it when it takes new work.
-            Ok(()) => health.record_success(url_index),
+            Ok(()) => {
+                if let (Some(p), Some(idx)) = (pool.as_ref(), socket) {
+                    p.unpark(idx);
+                }
+                health.record_success(url_index);
+            }
             Err(e) => {
+                // An HTTP status is the server answering, so the socket is fine.
+                // Anything else may be that socket being closed, and over h2 the
+                // pool keeps it unless it is told.
+                if let (Some(p), Some(idx)) = (pool.as_ref(), socket) {
+                    if !e.starts_with("HTTP") {
+                        p.park(idx);
+                    }
+                }
+                // Turned away by the ceiling, not by this URL: release the slot,
+                // hold off for a moment, and come back to the same URL under the
+                // limit the refusal produced.
+                if e.starts_with(CONGESTION_MARK) {
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    // The allowance lives here, not in the single attempt, because
+                    // each attempt starts its count from zero and a host that never
+                    // stops refusing would spin forever.
+                    congestions += 1;
+                    if congestions > CONGESTION_RETRIES {
+                        return Err(format!("Segment {seg_index} refused by host repeatedly"));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    continue;
+                }
                 health.record_failure(url_index);
                 urls_tried += 1;
                 if cancel.is_cancelled() {
@@ -460,6 +522,8 @@ async fn download_segment(
     cancel: CancellationToken,
     use_range: bool,
     retry_budget: u32,
+    budget: Arc<crate::hostbudget::HostBudget>,
+    socket: Option<(Arc<crate::connpool::ConnPool>, usize)>,
 ) -> Result<(), String> {
     loop {
         if cancel.is_cancelled() {
@@ -510,8 +574,13 @@ async fn download_segment(
             }
             Ok(r) => {
                 let code = r.status();
-                let Some(attempt) =
-                    record_retry(&segments_state, seg_index, format!("HTTP {}", code.as_u16()), retry_budget).await
+                let Some(attempt) = record_retry(
+                    &segments_state,
+                    seg_index,
+                    format!("HTTP {}", code.as_u16()),
+                    retry_budget,
+                )
+                .await
                 else {
                     return Err(format!("Segment {seg_index} HTTP error {code}"));
                 };
@@ -525,11 +594,38 @@ async fn download_segment(
                 let why = if e.is_timeout() {
                     "timed out".to_string()
                 } else if e.is_connect() {
+                    // Refused or unreachable: the host is not there, which says
+                    // nothing about how many connections it would tolerate.
                     "could not connect".to_string()
                 } else {
+                    // The connection was accepted and then reset while the request
+                    // was going out. That is the shape of a per-IP ceiling, and the
+                    // one signal worth shrinking the budget for.
+                    budget.on_rejection();
+                    // Over HTTP/2 the reset belongs to one socket, and retrying on
+                    // that socket repeats the handshake that was just refused.
+                    // Parking it sends the worker back to `acquire`, which picks a
+                    // socket that still works: without this the origin counted 174
+                    // refusals and the download failed at 93.75%.
+                    if let Some((pool, idx)) = socket.as_ref() {
+                        pool.park(*idx);
+                        return Err(format!("{CONGESTION_MARK}{seg_index}"));
+                    }
+                    // A reset we brought on ourselves is not a failing route, so it
+                    // must not spend the retry budget that exists for real failures.
+                    // Measured at a ceiling of eight: five retries per segment were
+                    // being burned on refusals the budget itself provoked, and a
+                    // download failed at a ceiling it should have settled under.
+                    // With one URL there is nowhere to rotate to, so the wait is the
+                    // only move — short, because the budget is what has to change.
+                    if retry_budget >= MAX_RETRIES {
+                        return Err(format!("{CONGESTION_MARK}{seg_index}"));
+                    }
                     "network error".to_string()
                 };
-                let Some(attempt) = record_retry(&segments_state, seg_index, why, retry_budget).await else {
+                let Some(attempt) =
+                    record_retry(&segments_state, seg_index, why, retry_budget).await
+                else {
                     return Err(format!("Segment {seg_index} network error: {e}"));
                 };
                 let wait = retry_delay_ms(attempt);
@@ -551,6 +647,56 @@ async fn download_segment(
         file.seek(SeekFrom::Start(start_offset))
             .await
             .map_err(|e| format!("Failed to seek segment offset: {e}"))?;
+
+        // A retry resumes mid-segment, so the running digest has to start from the
+        // bytes that are already on disk. Reading them back is also the cheapest
+        // way to be sure they are what the offset claims.
+        let mut hasher = Sha256::new();
+        if already_done > 0 {
+            let expected_prefix = {
+                let guard = segments_state.read().await;
+                guard[seg_index]
+                    .hash
+                    .clone()
+                    .filter(|_| guard[seg_index].hash_bytes == already_done)
+            };
+            match seed_hasher(dest_path, start_byte, already_done).await {
+                Ok(h) => {
+                    if let Some(expected) = expected_prefix {
+                        if hex::encode(h.clone().finalize()) != expected {
+                            // The bytes we were about to build on are not the ones
+                            // we wrote. Drop them and start this segment over.
+                            let _ = record_retry(
+                                &segments_state,
+                                seg_index,
+                                "on-disk bytes did not match the recorded hash".into(),
+                                retry_budget,
+                            )
+                            .await;
+                            let mut guard = segments_state.write().await;
+                            let seg = &mut guard[seg_index];
+                            seg.downloaded_bytes = 0;
+                            seg.hash = None;
+                            seg.hash_bytes = 0;
+                            drop(guard);
+                            continue;
+                        }
+                    }
+                    hasher = h;
+                }
+                Err(e) => {
+                    // Cannot read what we supposedly wrote: treat it as absent.
+                    tracing::warn!("segment {seg_index}: {e}");
+                    let mut guard = segments_state.write().await;
+                    let seg = &mut guard[seg_index];
+                    seg.downloaded_bytes = 0;
+                    seg.hash = None;
+                    seg.hash_bytes = 0;
+                    drop(guard);
+                    continue;
+                }
+            }
+        }
 
         let mut stream = resp.bytes_stream();
         let mut window_bytes: u64 = 0;
@@ -602,6 +748,8 @@ async fn download_segment(
                         .map_err(|e| format!("Disk write error: {e}"))?;
                     win_disk += disk_start.elapsed().as_micros();
 
+                    hasher.update(write_slice);
+
                     let n = write_slice.len() as u64;
                     local_downloaded += n;
                     window_bytes += n;
@@ -626,12 +774,15 @@ async fn download_segment(
                             let fastest = guard.iter().map(|s| s.speed_bps).max().unwrap_or(0);
                             let seg = &mut guard[seg_index];
                             if fastest > 0 && seg.speed_bps.saturating_mul(2) < fastest {
-                                seg.slow_ms = seg
-                                    .slow_ms
-                                    .saturating_add((elapsed * 1000.0) as u32);
+                                seg.slow_ms = seg.slow_ms.saturating_add((elapsed * 1000.0) as u32);
                             } else {
                                 seg.slow_ms = 0;
                             }
+                            // Offset and digest are written in the same breath, so
+                            // resume always compares a hash against the exact prefix
+                            // it was taken from.
+                            seg.hash = Some(hex::encode(hasher.clone().finalize()));
+                            seg.hash_bytes = local_downloaded;
                             seg.net_ms = (win_net / 1000).min(u32::MAX as u128) as u32;
                             seg.disk_ms = (win_disk / 1000).min(u32::MAX as u128) as u32;
                             seg.throttle_ms = (win_throttle / 1000).min(u32::MAX as u128) as u32;
@@ -657,14 +808,13 @@ async fn download_segment(
         let _ = file.flush().await;
 
         if stream_failed {
-            let Some(attempt) =
-                record_retry(
-                    &segments_state,
-                    seg_index,
-                    "connection dropped mid-transfer".into(),
-                    retry_budget,
-                )
-                .await
+            let Some(attempt) = record_retry(
+                &segments_state,
+                seg_index,
+                "connection dropped mid-transfer".into(),
+                retry_budget,
+            )
+            .await
             else {
                 return Err(format!("Segment {seg_index} stream interrupted"));
             };
@@ -676,6 +826,9 @@ async fn download_segment(
         }
 
         let mut guard = segments_state.write().await;
+        // Final digest, now covering the whole segment.
+        guard[seg_index].hash = Some(hex::encode(hasher.clone().finalize()));
+        guard[seg_index].hash_bytes = local_downloaded;
         guard[seg_index].downloaded_bytes = local_downloaded;
         // Deliberately keep speed_bps: a finished segment is the only record of
         // what a healthy connection achieved, and try_steal_segment needs that
@@ -684,6 +837,35 @@ async fn download_segment(
         guard[seg_index].completed = true;
         return Ok(());
     }
+}
+
+/// Digest of the first `len` bytes of a segment, read from disk.
+async fn seed_hasher(path: &Path, start: u64, len: u64) -> Result<Sha256, String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("open failed: {e}"))?;
+    file.seek(SeekFrom::Start(start))
+        .await
+        .map_err(|e| format!("seek failed: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = file
+            .read(&mut buf[..want])
+            .await
+            .map_err(|e| format!("read failed: {e}"))?;
+        if n == 0 {
+            return Err("file ended inside the segment".to_string());
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hasher)
 }
 
 async fn record_retry(
@@ -798,7 +980,10 @@ mod tests {
         let idx = try_steal_segment(&mut segs).expect("a 700 KiB tail is still worth splitting");
         assert_eq!(idx, 2);
         let stolen = segs[idx].total_bytes();
-        assert!(stolen >= MIN_STEAL_CHUNK, "stolen piece below the chunk floor");
+        assert!(
+            stolen >= MIN_STEAL_CHUNK,
+            "stolen piece below the chunk floor"
+        );
         assert_eq!(segs[1].end_byte + 1, segs[idx].start_byte);
         assert_eq!(segs[1].total_bytes() + stolen, 700 * 1024);
     }

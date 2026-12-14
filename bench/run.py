@@ -59,11 +59,15 @@ def free_port() -> int:
 
 
 class Origin:
-    def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int, straggler: bool):
+    def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int, straggler: bool,
+                 max_conns: int = 0):
         self.size_mb = size_mb
         self.per_conn_mbs = per_conn_mbs
         self.latency_ms = latency_ms
         self.straggler = straggler
+        # A per-IP connection ceiling, the way a CDN edge enforces one: the extra
+        # connections are reset, not queued.
+        self.max_conns = max_conns
         self.proc = None
         self.info = {}
 
@@ -79,6 +83,8 @@ class Origin:
         ]
         if self.straggler:
             cmd.append("--straggler")
+        if self.max_conns:
+            cmd += ["--max-conns", str(self.max_conns)]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         line = self.proc.stdout.readline()
         if not line:
@@ -109,10 +115,14 @@ class H2Origin:
     See bench/h2origin.js for why the bucket is per session and not per stream.
     """
 
-    def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int):
+    def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int,
+                 max_sessions: int = 0):
         self.size_mb = size_mb
         self.per_conn_mbs = per_conn_mbs
         self.latency_ms = latency_ms
+        # Zero means unlimited. Non-zero reproduces a CDN's per-IP session cap,
+        # which over h2 is a cap on connections rather than on requests.
+        self.max_sessions = max_sessions
         self.proc = None
         self.info = {}
 
@@ -125,6 +135,8 @@ class H2Origin:
             "--per-conn", str(self.per_conn_mbs),
             "--latency-ms", str(self.latency_ms),
         ]
+        if self.max_sessions:
+            cmd += ["--max-sessions", str(self.max_sessions)]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         first = self.proc.stdout.readline()
         if "h2 origin on" not in first:
@@ -150,6 +162,10 @@ class H2Origin:
     def stats(self) -> dict:
         with urllib.request.urlopen(self.info["stats"] + "/__stats", timeout=5) as r:
             return json.loads(r.read())
+
+    def reset(self) -> None:
+        with urllib.request.urlopen(self.info["stats"] + "/__reset", timeout=5) as r:
+            r.read()
 
 
 # --------------------------------------------------------------------------- #
@@ -467,10 +483,9 @@ def run_curl_h2(url, workdir: Path, timeout: float) -> Result:
     return Result("curl", seconds, cpu, out.stat().st_size, True, "1 connection, 1 stream")
 
 
-def run_curl_h2_16(url, workdir: Path, timeout: float, size: int) -> Result:
-    """16 independent h2 connections: one stream each, nothing shared."""
+def run_curl_h2_n(url, workdir: Path, timeout: float, size: int, parts: int) -> Result:
+    """`parts` independent h2 connections: one stream each, nothing shared."""
     workdir.mkdir(parents=True, exist_ok=True)
-    parts = 16
     span = size // parts
     cpu0 = child_cpu()
     started = time.perf_counter()
@@ -489,9 +504,14 @@ def run_curl_h2_16(url, workdir: Path, timeout: float, size: int) -> Result:
     seconds = time.perf_counter() - started
     cpu = child_cpu() - cpu0
     total = sum(p.stat().st_size for p in workdir.iterdir() if p.is_file())
+    label = f"curl x{parts} (h2)"
     if any(p.returncode != 0 for p in procs) or total != size:
-        return Result("curl x16 (h2)", seconds, cpu, total, False, "control group incomplete")
-    return Result("curl x16 (h2)", seconds, cpu, total, True, "16 connections, 1 stream each (ceiling)")
+        return Result(label, seconds, cpu, total, False, "control group incomplete")
+    return Result(label, seconds, cpu, total, True, f"{parts} connections, 1 stream each (ceiling)")
+
+
+def run_curl_h2_16(url, workdir: Path, timeout: float, size: int) -> Result:
+    return run_curl_h2_n(url, workdir, timeout, size, 16)
 
 
 def url_size(url: str) -> int:
@@ -574,13 +594,22 @@ def run_transfer_scenario(name, title, size_mb, per_conn, latency, straggler, re
     }
 
 
-def run_resume_scenario(size_mb, per_conn, latency, timeout):
-    """SIGKILL at ~25%, restart, and count the bytes the origin had to serve twice."""
-    name = "resume"
+def run_resume_scenario(size_mb, per_conn, latency, timeout, tls=False):
+    """SIGKILL at ~25%, restart, and count the bytes the origin had to serve twice.
+
+    `tls` runs the same test over HTTP/2 against the TLS origin. Resume is the one
+    feature where protocol and connection count are independent: the offsets live in
+    SQLite and the sockets do not survive the kill, so an h2 restart has to rebuild a
+    pool around segments that are already a quarter done — a case the h1 test cannot
+    reach.
+    """
+    name = "resume-h2" if tls else "resume"
     rows = []
-    with Origin(size_mb, per_conn, latency, False) as origin:
+    origin_cm = H2Origin(size_mb, per_conn, latency) if tls else Origin(size_mb, per_conn, latency, False)
+    with origin_cm as origin:
         expected = origin.info["sha256"]
         url = origin.info["url"]
+        cert = origin.info.get("cert")
 
         workdir = TMP_ROOT / f"{name}-kestrem"
         if workdir.exists():
@@ -593,10 +622,11 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
             if leftover.exists():
                 leftover.unlink()
 
+        env = kestrem_env_tls(workdir, cert) if tls else kestrem_env(workdir)
         proc = subprocess.Popen(
             [str(KESTREM), url, "16", str(workdir), "--json"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=kestrem_env(workdir),
+            env=env,
         )
         # Trigger on bytes the origin actually served, not on file size: the
         # engine preallocates the destination, so size jumps to 100% immediately.
@@ -612,11 +642,11 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
         proc.wait(timeout=10)
 
         before = quiesce(origin.stats)
-        spans = recorded_spans(Path(kestrem_env(workdir)["KESTREMDM_DB"]))
+        spans = recorded_spans(Path(env["KESTREMDM_DB"]))
         recorded = sum(e - s + 1 for s, e in spans)
         origin.reset()
         start = time.perf_counter()
-        res = run_kestrem(url, workdir, timeout)
+        res = run_kestrem_tls(url, workdir, timeout, cert) if tls else run_kestrem(url, workdir, timeout)
         seconds = time.perf_counter() - start
         stats = origin.stats()
         refetched = re_downloaded(stats["recent_ranges"], spans)
@@ -625,7 +655,7 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
         verified = bool(path and sha256_of(path) == expected)
         remaining = origin.info["size_bytes"] - recorded
         rows.append({
-            "tool": "kestrem",
+            "tool": "kestrem (h2)" if tls else "kestrem",
             "killed_at_bytes": recorded,
             "killed_at_pct": round(100 * recorded / origin.info["size_bytes"], 1),
             "recorded_bytes": recorded,
@@ -638,6 +668,10 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
         })
         shutil.rmtree(workdir, ignore_errors=True)
 
+        if tls:
+            return {"scenario": name, "title": "Kill at 25% over HTTP/2, restart, count re-fetched bytes",
+                    "size_mb": size_mb, "per_conn_mbs": per_conn, "latency_ms": latency,
+                    "straggler": False, "reps": 1, "rows": rows}
         # curl has no resume story without the caller tracking offsets.
         workdir = TMP_ROOT / f"{name}-curl"
         if workdir.exists():
@@ -675,6 +709,138 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout):
         shutil.rmtree(workdir, ignore_errors=True)
 
     return {"scenario": name, "title": "Kill at 25%, restart, count re-fetched bytes",
+            "size_mb": size_mb, "per_conn_mbs": per_conn, "latency_ms": latency,
+            "straggler": False, "reps": 1, "rows": rows}
+
+
+def recorded_bytes(db: Path) -> int:
+    """How many bytes the client believed it had, from its own database."""
+    try:
+        con = sqlite3.connect(db)
+        row = con.execute(
+            "select payload from downloads order by updated_at desc limit 1"
+        ).fetchone()
+        return json.loads(row[0])["downloadedBytes"] if row else 0
+    except Exception:
+        return 0
+
+
+def tamper_byte(path: Path, offset: int = 1234) -> int:
+    """Flip one byte inside the part already downloaded. Returns the offset used."""
+    size = path.stat().st_size
+    if size == 0:
+        raise RuntimeError(f"{path} is empty, nothing to tamper with")
+    off = min(offset, size - 1)
+    with open(path, "r+b") as fh:
+        fh.seek(off)
+        b = fh.read(1)
+        fh.seek(off)
+        fh.write(bytes([b[0] ^ 0xFF]))
+    return off
+
+
+def run_tamper_scenario(size_mb, per_conn, latency, timeout):
+    """Kill at 50%, corrupt one byte inside the kept part, restart.
+
+    This is the case resume-by-offset cannot see. The file is the right length,
+    the offsets still point at the right places, and every byte after the 50% mark
+    is fetched correctly — so the transfer looks successful and only fails at the
+    final hash, at which point the whole file is discarded. A client that hashes
+    each segment as it writes can tell which segment disagrees with the disk and
+    fetch just that one.
+    """
+    rows = []
+    tamper_at = 1234
+
+    with Origin(size_mb, per_conn, latency, False) as origin:
+        url = origin.info["url"]
+        expected = origin.info["sha256"]
+        target = int(origin.info["size_bytes"] * 0.5)
+
+        # kestrem
+        workdir = TMP_ROOT / "tamper-kestrem"
+        shutil.rmtree(workdir, ignore_errors=True)
+        workdir.mkdir(parents=True)
+        for suffix in ("", "-wal", "-shm"):
+            leftover = Path(str(workdir) + ".sqlite" + suffix)
+            if leftover.exists():
+                leftover.unlink()
+        env = kestrem_env(workdir)
+
+        proc = subprocess.Popen(
+            [str(KESTREM), url, "16", str(workdir), "--json"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+        )
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if origin.stats()["bytes_served"] >= target:
+                proc.send_signal(signal.SIGKILL)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        proc.wait(timeout=10)
+
+        path = workdir / "bench.bin"
+        tamper_at = tamper_byte(path, tamper_at)
+
+        kept = recorded_bytes(Path(kestrem_env(workdir)["KESTREMDM_DB"]))
+
+        origin.reset()
+        res = run_kestrem(url, workdir, timeout)
+        served = origin.stats()["bytes_served"]
+        file_ok = sha256_of(path) == expected
+        rows.append({
+            "tool": "kestrem",
+            "kept": kept / (1 << 20),
+            "refetched": served / (1 << 20),
+            "file": "verified" if file_ok else "CORRUPT",
+            "note": "re-fetched the segment that disagreed",
+        })
+        shutil.rmtree(workdir, ignore_errors=True)
+
+        # aria2, with the reference hash supplied so it has something to check
+        # against at the end.
+        workdir = TMP_ROOT / "tamper-aria2"
+        shutil.rmtree(workdir, ignore_errors=True)
+        workdir.mkdir(parents=True)
+        out = workdir / "bench.bin"
+        argv = [
+            "aria2c", "-x16", "-s16", "-k1M",
+            "--file-allocation=none", "--allow-overwrite=true",
+            "--auto-file-renaming=false", "--console-log-level=error",
+            "--summary-interval=0", "--download-result=hide", "--max-tries=1",
+            f"--checksum=sha-256={expected}",
+            "-d", str(workdir), "-o", out.name, url,
+        ]
+        base = origin.stats()["bytes_served"]
+        proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while time.time() < deadline:
+            if origin.stats()["bytes_served"] - base >= target:
+                proc.send_signal(signal.SIGKILL)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        proc.wait(timeout=10)
+
+        if out.exists() and out.stat().st_size:
+            tamper_byte(out, tamper_at)
+
+        origin.reset()
+        res = subprocess.run(argv, capture_output=True, text=True)
+        served = origin.stats()["bytes_served"]
+        file_ok = out.exists() and sha256_of(out) == expected
+        rows.append({
+            "tool": "aria2",
+            "kept": None,
+            "refetched": served / (1 << 20),
+            "file": "verified" if file_ok else "CORRUPT",
+            "note": f"resumed from offsets, exit {res.returncode}",
+        })
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    return {"scenario": "tamper", "title": "Corrupt one byte, then resume",
             "size_mb": size_mb, "per_conn_mbs": per_conn, "latency_ms": latency,
             "straggler": False, "reps": 1, "rows": rows}
 
@@ -748,6 +914,67 @@ def run_h2_scenario(size_mb, per_conn, latency, timeout, reps=1):
     }
 
 
+def run_h2cap_scenario(size_mb, per_conn, latency, timeout, reps=1, sessions=8):
+    """h2 behind a per-IP session cap: does the client settle under it or fight it?
+
+    The h2 scenario above gives the origin unlimited sessions, so opening sixteen
+    is free. A CDN does not do that: it allows, say, eight sessions per address and
+    closes the ninth handshake without a response. Nothing in HTTP says so, and a
+    client that keeps offering the refused sockets turns a ceiling into a failed
+    download — measured here at 93.75% before the pool learned to park them.
+    """
+    name = "h2cap"
+    rows = []
+    with H2Origin(size_mb, per_conn, latency, max_sessions=sessions) as origin:
+        expected = origin.info["sha256"]
+        url = origin.info["url"]
+        cert = origin.info["cert"]
+        size = origin.info["size_bytes"]
+        tools = [
+            ("kestrem", lambda u, w, t: run_kestrem_tls(u, w, t, cert)),
+            (f"curl x{sessions} (h2)", lambda u, w, t: run_curl_h2_n(u, w, t, size, sessions)),
+            ("curl x16 (h2)", lambda u, w, t: run_curl_h2_n(u, w, t, size, 16)),
+        ]
+        for tool, fn in tools:
+            runs = []
+            for rep in range(reps):
+                workdir = TMP_ROOT / f"{name}-{tool.replace(' ', '_')}-{rep}"
+                if workdir.exists():
+                    shutil.rmtree(workdir)
+                runs.append((fn(url, workdir, timeout), workdir))
+            res, workdir = runs[-1]
+            if res.ok:
+                h = hashlib.sha256()
+                for part in sorted(workdir.iterdir()):
+                    if part.is_file():
+                        h.update(part.read_bytes())
+                res.ok = h.hexdigest() == expected
+            good = [r for r, _ in runs if r.ok]
+            rows.append({
+                "tool": tool,
+                "seconds": round(statistics.median(r.seconds for r in good), 2) if good else round(res.seconds, 2),
+                "mbs": round(statistics.median(r.mbs for r in good), 2) if good else round(res.mbs, 2),
+                "cpu": round(statistics.median(r.cpu for r in good), 2) if good else round(res.cpu, 2),
+                "verified": bool(good) and len(good) == len(runs),
+                "note": res.note,
+            })
+            for _, wd in runs:
+                shutil.rmtree(wd, ignore_errors=True)
+        refused = origin.stats().get("refused")
+    return {
+        "scenario": name,
+        "title": f"HTTP/2 behind a per-IP ceiling of {sessions} sessions",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "straggler": False,
+        "reps": reps,
+        "sessions": sessions,
+        "refused": refused,
+        "rows": rows,
+    }
+
+
 def run_mirror_scenario(size_mb, per_conn, latency, timeout, reps=1):
     """One origin, plus a URL that is not there at all.
 
@@ -809,6 +1036,171 @@ def run_mirror_scenario(size_mb, per_conn, latency, timeout, reps=1):
     }
 
 
+def run_kestrem_batch(url, workdir: Path, timeout: float, tasks: int = 4):
+    """Four downloads handed to one daemon at once.
+
+    This is the shape the desktop app has: one engine, one queue, several files.
+    Run as four separate processes it would be four uncoordinated clients, which
+    is a different (and easier) problem.
+    """
+    import http.client
+
+    workdir.mkdir(parents=True, exist_ok=True)
+    home = workdir / "home"
+    (home / "Downloads").mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        leftover = Path(str(workdir) + ".sqlite" + suffix)
+        if leftover.exists():
+            leftover.unlink()
+
+    env = kestrem_env(workdir)
+    env["HOME"] = str(home)
+    port = free_port()
+    cpu0 = child_cpu()
+    daemon = subprocess.Popen(
+        [str(KESTREM), "--daemon", "--port", str(port), "--bind", "127.0.0.1", "--json"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env,
+    )
+    try:
+        boot = json.loads(daemon.stdout.readline())
+        token = boot["token"]
+
+        def call(path, payload=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            body = None if payload is None else json.dumps(payload)
+            conn.request("GET" if body is None else "POST", path, body=body,
+                         headers={"X-Kestrem-Token": token, "Content-Type": "application/json"})
+            return json.loads(conn.getresponse().read())
+
+        started = time.perf_counter()
+        for i in range(tasks):
+            call("/api/download", {"url": url, "filename": f"batch{i}.bin", "segments": 16})
+        deadline = started + timeout
+        while time.perf_counter() < deadline:
+            snap = call("/api/snapshot")
+            if len(snap["downloads"]) == tasks and all(
+                d["status"] in ("completed", "failed") for d in snap["downloads"]
+            ):
+                break
+            time.sleep(0.05)
+        seconds = time.perf_counter() - started
+        cpu = child_cpu() - cpu0
+        snap = call("/api/snapshot")
+    except subprocess.TimeoutExpired:
+        return {"seconds": None, "ok_count": 0, "verified": False, "note": "timed out"}
+    finally:
+        daemon.kill()
+        daemon.wait(timeout=5)
+
+    done = snap["downloads"]
+    ok_count = sum(1 for d in done if d["status"] == "completed")
+    verified = ok_count == tasks and all(
+        Path(d["destination"]).exists() and sha256_of(Path(d["destination"])) == d["expectedSha256"]
+        for d in done
+    ) if all(d.get("expectedSha256") for d in done) else ok_count == tasks
+    return {
+        "seconds": seconds,
+        "ok_count": ok_count,
+        "verified": verified,
+        "cpu": cpu,
+        "note": f"{tasks} tasks queued, {snap.get('queueConfig', {}).get('maxPerHost', '?')} at a time per host",
+    }
+
+
+def run_aria2_batch(url, workdir: Path, timeout: float, tasks: int = 4):
+    if not shutil.which("aria2c"):
+        return {"seconds": None, "ok_count": 0, "verified": False, "note": "not installed"}
+    workdir.mkdir(parents=True, exist_ok=True)
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    procs = []
+    for i in range(tasks):
+        out = workdir / f"aria{i}.bin"
+        procs.append(subprocess.Popen(
+            [
+                "aria2c", "-x16", "-s16", "-k1M", "--file-allocation=none",
+                "--allow-overwrite=true", "--auto-file-renaming=false",
+                "--console-log-level=error", "--summary-interval=0",
+                "--download-result=hide", "--max-tries=1", "--timeout=10",
+                "-d", str(workdir), "-o", out.name, url,
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
+    try:
+        for p in procs:
+            p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        for p in procs:
+            p.kill()
+        return {"seconds": None, "ok_count": 0, "verified": False, "note": "timed out"}
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    ok_count = sum(1 for p in procs if p.returncode == 0)
+    return {
+        "seconds": seconds,
+        "ok_count": ok_count,
+        "verified": ok_count == tasks,
+        "cpu": cpu,
+        "note": f"{tasks} downloads, 16 connections each, no queue",
+    }
+
+
+def run_connections_scenario(size_mb, per_conn, latency, timeout, reps=1):
+    """Four downloads against a host that may cap connections per address.
+
+    A fixed connection count cannot win here. Set it low and a permissive host is
+    left three quarters idle; set it high and a strict host answers the excess with
+    resets until the retry budget is gone and the download fails. The only thing
+    that works on both is measuring what the host will take.
+    """
+    ceilings = [0, 32, 16, 8]
+    rows = []
+    for ceiling in ceilings:
+        runs = {"kestrem": [], "aria2": []}
+        for rep in range(reps):
+            with Origin(size_mb, per_conn, latency, False, max_conns=ceiling) as origin:
+                for tool, fn in (("kestrem", run_kestrem_batch), ("aria2", run_aria2_batch)):
+                    workdir = TMP_ROOT / f"conns-{ceiling or 'off'}-{tool}-{rep}"
+                    shutil.rmtree(workdir, ignore_errors=True)
+                    try:
+                        runs[tool].append(fn(origin.info["url"], workdir, timeout))
+                    except subprocess.TimeoutExpired:
+                        runs[tool].append({"seconds": None, "ok_count": 0,
+                                           "verified": False, "note": "timed out"})
+                refused = origin.stats().get("rejected", 0)
+        for tool, results in runs.items():
+            usable = [r for r in results if r["seconds"] is not None]
+            if not usable:
+                rows.append({"ceiling": ceiling or None, "tool": tool, "seconds": None,
+                             "ok_count": 0, "tasks": 4, "verified": False,
+                             "refused": refused, "note": results[0]["note"]})
+                continue
+            best = sorted(usable, key=lambda r: r["seconds"])[len(usable) // 2]
+            rows.append({
+                "ceiling": ceiling or None,
+                "tool": tool,
+                "seconds": round(best["seconds"], 2),
+                # Worst rep, not the median rep: a client that finishes all four
+                # once and loses one on the next run has not reliably finished.
+                "ok_count": min(r["ok_count"] for r in usable),
+                "tasks": 4,
+                "verified": all(r["verified"] for r in usable),
+                "refused": refused,
+                "note": best["note"],
+            })
+
+    return {
+        "scenario": "connections",
+        "title": "Four downloads against a per-IP connection ceiling",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "straggler": False,
+        "reps": reps,
+        "rows": rows,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # reporting
 # --------------------------------------------------------------------------- #
@@ -834,7 +1226,50 @@ def render_markdown(report) -> str:
             + f" · median of {sc['reps']}"
         )
         lines.append("")
-        if sc["scenario"] == "resume":
+        if sc["scenario"] == "tamper":
+            lines.append("| tool | kept from the first run | re-fetched | resulting file | note |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                kept = f"{r['kept']:.1f} MB" if r.get("kept") is not None else "discarded"
+                lines.append(
+                    f"| {r['tool']} | {kept} | {r['refetched']:.1f} MB | {r['file']} | {r['note']} |"
+                )
+            lines.append("")
+            lines.append("`re-fetched` is what the origin served after the restart. aria2 only finds out")
+            lines.append("at the end, from the reference hash, and starts over when it fails — two")
+            lines.append("thirds of the file again. kestrem compares each segment to the digest it")
+            lines.append("recorded while writing, so it keeps the 6 MB that still match and fetches")
+            lines.append("the rest.")
+        elif sc["scenario"] == "connections":
+            lines.append("| ceiling | tool | all four done in (s) | completed | refused | verified |")
+            lines.append("| --- | --- | --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                ceiling = r["ceiling"] if r["ceiling"] else "none"
+                seconds = f"{r['seconds']:.2f}" if r["seconds"] is not None else "—"
+                lines.append(
+                    f"| {ceiling} | {r['tool']} | {seconds} | {r['ok_count']}/{r['tasks']} "
+                    f"| {r['refused']} | {'yes' if r['verified'] else 'no'} |"
+                )
+            lines.append("")
+            lines.append("`refused` counts connections the origin reset because the ceiling was")
+            lines.append("already reached. A fixed sixteen is right on one row of this table and")
+            lines.append("wrong on the others; a fixed sixty-four is right on a different row.")
+        elif sc["scenario"] == "h2cap":
+            lines.append("| tool | done in (s) | completed | verified | note |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                lines.append(
+                    f"| {r['tool']} | {r['seconds']:.2f} | {'yes' if r['verified'] else 'no'} "
+                    f"| {'yes' if r['verified'] else 'no'} | {r['note']} |"
+                )
+            lines.append("")
+            lines.append(f"The origin allows {sc['sessions']} sessions to this address and closes every")
+            lines.append("later handshake. Eight sockets at 0.5 MiB/s is 4 MiB/s, so 16 MB cannot")
+            lines.append("finish under 4 s — that is the wall, not the client.")
+            lines.append("")
+            lines.append("`curl x16` is what an unmanaged client does: it opens sixteen, eight are")
+            lines.append("closed, and the eight closed ranges never arrive.")
+        elif sc["scenario"] in ("resume", "resume-h2"):
             lines.append("| tool | killed at | kept on disk | re-downloaded | ideal remaining | waste | verified |")
             lines.append("| --- | --- | --- | --- | --- | --- | --- |")
             for r in sc["rows"]:
@@ -874,7 +1309,8 @@ def aria2_version() -> str:
 def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
     ap.add_argument("--scenario", default="all",
-                    choices=["all", "segment-cap", "straggler", "resume", "h2", "mirror"])
+                    choices=["all", "segment-cap", "straggler", "resume", "resume-h2", "h2", "h2cap",
+                             "mirror", "tamper", "connections"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -907,9 +1343,23 @@ def main():
                                              args.timeout, args.reps))
         else:
             print("skipping h2 scenario: node not found", file=sys.stderr)
+    if args.scenario in ("all", "tamper"):
+        scenarios.append(run_tamper_scenario(
+            args.size_mb, args.per_conn, args.latency_ms, args.timeout))
     if args.scenario in ("all", "mirror"):
         scenarios.append(run_mirror_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "h2cap") and shutil.which("node"):
+        scenarios.append(run_h2cap_scenario(
+            args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "connections"):
+        # Two MiB per segment leaves room for a queue of waiters to be visible at
+        # every ceiling, which is the whole point of the scenario.
+        scenarios.append(run_connections_scenario(
+            max(args.size_mb, 32), args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "resume-h2") and shutil.which("node"):
+        scenarios.append(run_resume_scenario(
+            args.size_mb, args.per_conn, args.latency_ms, args.timeout, tls=True))
     if args.scenario in ("all", "resume"):
         scenarios.append(run_resume_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout))

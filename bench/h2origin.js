@@ -30,6 +30,12 @@ const SIZE_MB = parseFloat(arg("size-mb", "32"));
 const PER_CONN_MBS = parseFloat(arg("per-conn", "0.5"));
 const LATENCY_MS = parseInt(arg("latency-ms", "30"), 10);
 const PORT = parseInt(arg("port", "9443"), 10);
+// How many sessions this edge will hold open at once. Zero means no ceiling. A
+// CDN's per-IP limit is a limit on connections, and over h2 a connection can carry
+// every stream a single download wants — so this measures something the h1 origin
+// cannot: whether a client that opens sixteen sockets notices when the edge allows
+// eight.
+const MAX_SESSIONS = parseInt(arg("max-sessions", "0"), 10);
 const TOTAL = Math.floor(SIZE_MB * 1024 * 1024);
 const RATE = PER_CONN_MBS * 1024 * 1024; // bytes per second per connection
 const TICK_MS = 10;
@@ -61,16 +67,17 @@ function ensureCert() {
   ], { stdio: "ignore" });
 }
 
-let stats = { bytes_served: 0, requests: 0, connections: 0, max_concurrent_conns: 0, ticks: 0, tick_ms: 0 };
+let stats = { bytes_served: 0, requests: 0, connections: 0, refused: 0, max_concurrent_conns: 0, ticks: 0, tick_ms: 0 };
 let recent = [];
 
 function reset() {
-  stats = { bytes_served: 0, requests: 0, connections: 0, max_concurrent_conns: 0, ticks: 0, tick_ms: 0 };
+  stats = { bytes_served: 0, requests: 0, connections: 0, refused: 0, max_concurrent_conns: 0, ticks: 0, tick_ms: 0 };
   recent = [];
   for (const s of sessions) s.bucket = 0;
 }
 
 const sessions = new Set();
+let refusedTotal = 0;
 
 function parseRange(header) {
   if (!header) return null;
@@ -136,7 +143,9 @@ function serve(stream, session, headers) {
     "accept-ranges": "bytes",
   });
   if (range) {
-    recent.push({ start, end });
+    // Same shape as the h1 origin's `recent_ranges`: [start, end], so the harness
+    // can compare them without knowing which origin produced them.
+    recent.push([start, end]);
     if (recent.length > 400) recent.shift();
   }
 
@@ -237,6 +246,14 @@ const server = http2.createSecureServer({
 });
 
 server.on("session", (session) => {
+  if (MAX_SESSIONS > 0 && sessions.size >= MAX_SESSIONS) {
+    // Refuse the way an edge does: no HTTP response, the socket goes away.
+    refusedTotal++;
+    stats.refused = refusedTotal;
+    if (process.env.H2_TRACE) log(`refuse at ${Date.now() % 100000}ms total=${refusedTotal} live=${sessions.size}`);
+    session.destroy();
+    return;
+  }
   const s = { bucket: 0, jobs: [], rr: 0, session };
   sessions.add(s);
   stats.connections++;
@@ -252,7 +269,8 @@ server.on("stream", (stream, headers) => {
 statsServer.listen(PORT + 1, "127.0.0.1");
 
 server.listen(PORT, "127.0.0.1", () => {
-  log(`h2 origin on https://127.0.0.1:${PORT} · ${SIZE_MB} MB · ${PER_CONN_MBS} MiB/s per connection · ${LATENCY_MS} ms TTFB`);
+  log(`h2 origin on https://127.0.0.1:${PORT} · ${SIZE_MB} MB · ${PER_CONN_MBS} MiB/s per connection · ${LATENCY_MS} ms TTFB`
+    + (MAX_SESSIONS > 0 ? ` · at most ${MAX_SESSIONS} sessions` : ""));
   log(`sha256 ${DIGEST}`);
 });
 

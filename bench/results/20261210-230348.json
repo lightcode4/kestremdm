@@ -1,0 +1,31 @@
+{
+  "generated": "2026-12-11 04:03 UTC",
+  "host": "Darwin arm64",
+  "kestrem_version": "kestrem 0.3.0",
+  "aria2_version": "aria2 version 1.37.0",
+  "scenarios": [
+    {
+      "scenario": "resume-h2",
+      "title": "Kill at 25% over HTTP/2, restart, count re-fetched bytes",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 1,
+      "rows": [
+        {
+          "tool": "kestrem (h2)",
+          "killed_at_bytes": 4529846,
+          "killed_at_pct": 27.0,
+          "recorded_bytes": 4529846,
+          "requested_bytes": 12249990,
+          "refetched_bytes": 0,
+          "remaining_bytes": 12247370,
+          "wasted_pct": 0.0,
+          "resume_seconds": 2.74,
+          "verified": true
+        }
+      ]
+    }
+  ]
+}

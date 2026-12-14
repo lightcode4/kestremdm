@@ -26,23 +26,48 @@
 //! The cap is 16, the same connection count the HTTP/1.1 path has always used, so h2
 //! is never worse than h1 at equal segment count, and a server that counts
 //! connections per IP sees nothing new.
+//!
+//! What the cap does *not* do is notice when the server refuses a socket. An edge
+//! that allows eight sessions to one address answers the ninth, tenth and sixteenth
+//! handshake by closing them, and a pool that keeps handing those sockets out turns
+//! a ceiling into a failed download: measured on the bench h2 origin capped at eight
+//! sessions, sixteen segments reached 93.75% and then died from "refused by host
+//! repeatedly", with 174 refused handshakes. A refused socket is parked here, the
+//! same way a refused mirror is parked in `mirrors.rs`, and the pool runs on the
+//! sockets that actually work.
 
 use reqwest::Client;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Streams one connection may carry. Only reached when the segment count exceeds
 /// the connection cap.
 pub const STREAMS_PER_CONN: usize = 4;
 
+/// How long a socket that refused us is left out of rotation. Long enough that the
+/// remaining sockets finish the current segment, short enough that a transient
+/// failure does not shrink a sixteen-socket pool to one for the rest of the run.
+const PARK: Duration = Duration::from_secs(2);
+
+/// A socket refused twice in a row is not coming back: doubling the wait each time
+/// keeps a closed handshake from being retried thirty times a second. The cap is
+/// generous because the only cost of waiting is using the sockets that do work.
+const PARK_MAX: Duration = Duration::from_secs(30);
+
 pub struct ConnPool {
     clients: Vec<Client>,
     gates: Vec<Arc<Semaphore>>,
-    /// How many connections are allowed to carry traffic right now.
-    open: AtomicUsize,
     max_open: usize,
+    /// Sockets the server refused, and until when. A parked socket is not counted
+    /// as available, which is what makes the pool converge on what the edge allows
+    /// instead of retrying a closed handshake sixteen times a second.
+    parked: Mutex<Vec<Option<Instant>>>,
+    /// Refusals in a row per socket, so repeat offenders wait longer each time.
+    strikes: Mutex<Vec<u32>>,
+    /// How many sockets are in rotation right now, for the snapshot.
+    usable: AtomicUsize,
 }
 
 impl ConnPool {
@@ -55,8 +80,10 @@ impl ConnPool {
         Arc::new(Self {
             clients,
             gates,
-            open: AtomicUsize::new(total),
             max_open: max_open.clamp(1, total),
+            parked: Mutex::new(vec![None; total]),
+            strikes: Mutex::new(vec![0; total]),
+            usable: AtomicUsize::new(total),
         })
     }
 
@@ -64,23 +91,95 @@ impl ConnPool {
         self.max_open
     }
 
+    /// Sockets currently in rotation.
+    pub fn open(&self) -> usize {
+        self.usable.load(Ordering::Relaxed).max(1)
+    }
+
+    fn is_usable(&self, idx: usize, now: Instant) -> bool {
+        let parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+        match parked.get(idx).copied().flatten() {
+            Some(until) => now >= until,
+            None => true,
+        }
+    }
+
+    fn recount(&self) {
+        let now = Instant::now();
+        let parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+        let live = parked
+            .iter()
+            .enumerate()
+            .filter(|(i, until)| *i < self.max_open && until.map(|t| now >= t).unwrap_or(true))
+            .count();
+        drop(parked);
+        self.usable.store(live.max(1), Ordering::Relaxed);
+    }
+
+    /// The server closed this socket on us. Take it out of rotation for a while.
+    pub fn park(&self, idx: usize) {
+        let strikes = {
+            let mut strikes = self.strikes.lock().unwrap_or_else(|e| e.into_inner());
+            let n = strikes.get_mut(idx).map(|s| {
+                *s = s.saturating_add(1);
+                *s
+            });
+            n.unwrap_or(1)
+        };
+        let wait = PARK
+            .checked_mul(1 << (strikes.saturating_sub(1)).min(4))
+            .unwrap_or(PARK_MAX)
+            .min(PARK_MAX);
+        {
+            let mut parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = parked.get_mut(idx) {
+                *slot = Some(Instant::now() + wait);
+            }
+        }
+        self.recount();
+        if std::env::var("KDM_TRACE_POOL").is_ok() {
+            eprintln!("[pool] park {idx} strikes={strikes} usable={}", self.open());
+        }
+    }
+
+    /// The socket worked, so it is not parked any more.
+    pub fn unpark(&self, idx: usize) {
+        {
+            let mut parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = parked.get_mut(idx) {
+                *slot = None;
+            }
+        }
+        {
+            let mut strikes = self.strikes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = strikes.get_mut(idx) {
+                *n = 0;
+            }
+        }
+        self.recount();
+    }
+
     /// True when some connection is carrying nothing, i.e. a thief could open a
     /// download without stealing bandwidth from an existing stream.
     pub fn has_idle_connection(&self) -> bool {
-        let n = self.open.load(Ordering::Relaxed).max(1);
+        let now = Instant::now();
         self.gates
             .iter()
-            .take(n)
-            .any(|g| g.available_permits() == STREAMS_PER_CONN)
+            .take(self.max_open)
+            .enumerate()
+            .any(|(i, g)| self.is_usable(i, now) && g.available_permits() == STREAMS_PER_CONN)
     }
 
     /// Take a stream slot, preferring a socket carrying nothing over one already
-    /// moving bytes. Waits only when every connection is full.
+    /// moving bytes. Waits only when every usable connection is full.
     pub async fn acquire(&self) -> (usize, Client, OwnedSemaphorePermit) {
         loop {
-            let n = self.open.load(Ordering::Relaxed).max(1);
+            let now = Instant::now();
             let mut best: Option<(usize, usize, usize)> = None; // (index, free, busy)
-            for (i, gate) in self.gates.iter().enumerate().take(n) {
+            for (i, gate) in self.gates.iter().enumerate().take(self.max_open) {
+                if !self.is_usable(i, now) {
+                    continue;
+                }
                 let free = gate.available_permits();
                 if free == 0 {
                     continue;
@@ -99,6 +198,8 @@ impl ConnPool {
                     return (i, self.clients[i].clone(), permit);
                 }
             }
+            // Parked sockets come back on a timer, so the wait must end by itself
+            // even if nothing is released.
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
@@ -157,5 +258,59 @@ mod tests {
             held.push(permit);
         }
         assert!(!pool.has_idle_connection());
+    }
+
+    /// Eight sockets, six refused: the pool must run on the two that work rather
+    /// than keep offering the closed ones.
+    #[tokio::test]
+    async fn a_refused_socket_leaves_rotation() {
+        let pool = pool(8);
+        for idx in 2..8 {
+            pool.park(idx);
+        }
+        assert_eq!(pool.open(), 2);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let (idx, _, permit) = pool.acquire().await;
+            seen.push(idx);
+            drop(permit);
+        }
+        assert!(
+            seen.iter().all(|i| *i < 2),
+            "acquire handed out a parked socket: {seen:?}"
+        );
+    }
+
+    /// Repeat refusals must back off instead of retrying at the same cadence.
+    #[tokio::test]
+    async fn a_socket_refused_twice_waits_longer_than_once() {
+        let pool = pool(2);
+        pool.park(0);
+        let first = pool.parked.lock().unwrap()[0].unwrap() - Instant::now();
+        pool.park(0);
+        let second = pool.parked.lock().unwrap()[0].unwrap() - Instant::now();
+        assert!(
+            second > first,
+            "second park {second:?} should outlast the first {first:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_working_socket_returns_to_rotation() {
+        let pool = pool(3);
+        pool.park(1);
+        assert_eq!(pool.open(), 2);
+        pool.unpark(1);
+        assert_eq!(pool.open(), 3);
+    }
+
+    /// Parking everything must not deadlock the pool; it keeps one socket alive.
+    #[tokio::test]
+    async fn the_pool_never_becomes_empty() {
+        let pool = pool(4);
+        for idx in 0..4 {
+            pool.park(idx);
+        }
+        assert_eq!(pool.open(), 1);
     }
 }

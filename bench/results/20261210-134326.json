@@ -1,0 +1,336 @@
+{
+  "generated": "2026-12-10 18:43 UTC",
+  "host": "Darwin arm64",
+  "kestrem_version": "kestrem 0.3.0",
+  "aria2_version": "aria2 version 1.37.0",
+  "scenarios": [
+    {
+      "scenario": "segment-cap",
+      "title": "Per-connection cap: who keeps more streams usefully busy",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 1.92,
+          "mbs": 8.34,
+          "cpu": 0.18,
+          "verified": true,
+          "note": "16 segments, work-stealing"
+        },
+        {
+          "tool": "aria2",
+          "seconds": 1.93,
+          "mbs": 8.28,
+          "cpu": 0.1,
+          "verified": true,
+          "note": "16 connections, fixed segments"
+        },
+        {
+          "tool": "curl",
+          "seconds": 31.83,
+          "mbs": 0.5,
+          "cpu": 0.06,
+          "verified": true,
+          "note": "single connection"
+        },
+        {
+          "tool": "curl x16",
+          "seconds": 1.96,
+          "mbs": 8.18,
+          "cpu": 0.45,
+          "verified": true,
+          "note": "16 unmanaged connections (server ceiling)"
+        }
+      ]
+    },
+    {
+      "scenario": "straggler",
+      "title": "One path in four is congested (work-stealing)",
+      "size_mb": 32,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": true,
+      "reps": 3,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 6.23,
+          "mbs": 5.14,
+          "cpu": 0.39,
+          "verified": true,
+          "note": "16 segments, work-stealing"
+        },
+        {
+          "tool": "aria2",
+          "seconds": 14.17,
+          "mbs": 2.26,
+          "cpu": 0.2,
+          "verified": true,
+          "note": "16 connections, fixed segments"
+        },
+        {
+          "tool": "curl x16",
+          "seconds": 30.12,
+          "mbs": 1.06,
+          "cpu": 0.48,
+          "verified": true,
+          "note": "16 unmanaged connections (server ceiling)"
+        }
+      ]
+    },
+    {
+      "scenario": "h2",
+      "title": "HTTP/2: one connection carries every stream unless the client notices",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 2.29,
+          "mbs": 6.98,
+          "cpu": 0.57,
+          "verified": true,
+          "note": "one socket per stream, ~17 connections per run"
+        },
+        {
+          "tool": "curl",
+          "seconds": 35.18,
+          "mbs": 0.45,
+          "cpu": 0.85,
+          "verified": true,
+          "note": "1 connection, 1 stream"
+        },
+        {
+          "tool": "curl x16 (h2)",
+          "seconds": 2.34,
+          "mbs": 6.82,
+          "cpu": 0.98,
+          "verified": true,
+          "note": "16 connections, 1 stream each (ceiling)"
+        }
+      ]
+    },
+    {
+      "scenario": "tamper",
+      "title": "Corrupt one byte, then resume",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 1,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "kept": 6.0,
+          "refetched": 12.375,
+          "file": "verified",
+          "note": "re-fetched the segment that disagreed"
+        },
+        {
+          "tool": "aria2",
+          "kept": null,
+          "refetched": 18.125,
+          "file": "verified",
+          "note": "resumed from offsets, exit 0"
+        }
+      ]
+    },
+    {
+      "scenario": "mirror",
+      "title": "A dead primary URL with one working mirror",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 1.94,
+          "mbs": 8.26,
+          "cpu": 0.24,
+          "verified": true,
+          "note": "primary dead, mirror used"
+        },
+        {
+          "tool": "aria2",
+          "seconds": 1.93,
+          "mbs": 8.28,
+          "cpu": 0.1,
+          "verified": true,
+          "note": "both URIs listed"
+        }
+      ]
+    },
+    {
+      "scenario": "h2cap",
+      "title": "HTTP/2 behind a per-IP ceiling of 8 sessions",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "sessions": 8,
+      "refused": 216,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 4.49,
+          "mbs": 3.56,
+          "cpu": 0.61,
+          "verified": true,
+          "note": "adaptive connections"
+        },
+        {
+          "tool": "curl x8 (h2)",
+          "seconds": 4.45,
+          "mbs": 3.59,
+          "cpu": 0.8,
+          "verified": true,
+          "note": "8 connections, 1 stream each (ceiling)"
+        },
+        {
+          "tool": "curl x16 (h2)",
+          "seconds": 2.29,
+          "mbs": 3.5,
+          "cpu": 0.75,
+          "verified": false,
+          "note": "control group incomplete"
+        }
+      ]
+    },
+    {
+      "scenario": "connections",
+      "title": "Four downloads against a per-IP connection ceiling",
+      "size_mb": 32,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "rows": [
+        {
+          "ceiling": null,
+          "tool": "kestrem",
+          "seconds": 4.08,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 0,
+          "note": "4 tasks queued, 4 at a time per host"
+        },
+        {
+          "ceiling": null,
+          "tool": "aria2",
+          "seconds": 4.01,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 0,
+          "note": "4 downloads, 16 connections each, no queue"
+        },
+        {
+          "ceiling": 32,
+          "tool": "kestrem",
+          "seconds": 8.1,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 56,
+          "note": "4 tasks queued, 4 at a time per host"
+        },
+        {
+          "ceiling": 32,
+          "tool": "aria2",
+          "seconds": 63.94,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 56,
+          "note": "4 downloads, 16 connections each, no queue"
+        },
+        {
+          "ceiling": 16,
+          "tool": "kestrem",
+          "seconds": 16.11,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 85,
+          "note": "4 tasks queued, 4 at a time per host"
+        },
+        {
+          "ceiling": 16,
+          "tool": "aria2",
+          "seconds": 63.94,
+          "ok_count": 2,
+          "tasks": 4,
+          "verified": false,
+          "refused": 85,
+          "note": "4 downloads, 16 connections each, no queue"
+        },
+        {
+          "ceiling": 8,
+          "tool": "kestrem",
+          "seconds": 32.28,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 106,
+          "note": "4 tasks queued, 4 at a time per host"
+        },
+        {
+          "ceiling": 8,
+          "tool": "aria2",
+          "seconds": 63.95,
+          "ok_count": 4,
+          "tasks": 4,
+          "verified": true,
+          "refused": 106,
+          "note": "4 downloads, 16 connections each, no queue"
+        }
+      ]
+    },
+    {
+      "scenario": "resume",
+      "title": "Kill at 25%, restart, count re-fetched bytes",
+      "size_mb": 16,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 1,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "killed_at_bytes": 4194304,
+          "killed_at_pct": 25.0,
+          "recorded_bytes": 4194304,
+          "requested_bytes": 12582912,
+          "refetched_bytes": 0,
+          "remaining_bytes": 12582912,
+          "wasted_pct": 0.0,
+          "resume_seconds": 1.46,
+          "verified": true
+        },
+        {
+          "tool": "curl",
+          "recorded_bytes": 4194304,
+          "requested_bytes": 16908288,
+          "killed_at_bytes": 16777216,
+          "killed_at_pct": 25.0,
+          "refetched_bytes": 16908288,
+          "remaining_bytes": 12582912,
+          "wasted_pct": 25.8,
+          "resume_seconds": null,
+          "verified": false
+        }
+      ]
+    }
+  ]
+}

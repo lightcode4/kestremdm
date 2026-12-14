@@ -1,0 +1,45 @@
+{
+  "generated": "2026-12-10 18:19 UTC",
+  "host": "Darwin arm64",
+  "kestrem_version": "kestrem 0.3.0",
+  "aria2_version": "aria2 version 1.37.0",
+  "scenarios": [
+    {
+      "scenario": "h2cap",
+      "title": "HTTP/2 behind a per-IP ceiling of 8 sessions",
+      "size_mb": 16.0,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 3,
+      "sessions": 8,
+      "refused": 216,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 4.34,
+          "mbs": 3.69,
+          "cpu": 0.57,
+          "verified": true,
+          "note": "adaptive connections"
+        },
+        {
+          "tool": "curl x8 (h2)",
+          "seconds": 4.36,
+          "mbs": 3.67,
+          "cpu": 0.81,
+          "verified": true,
+          "note": "8 connections, 1 stream each (ceiling)"
+        },
+        {
+          "tool": "curl x16 (h2)",
+          "seconds": 2.21,
+          "mbs": 3.63,
+          "cpu": 0.76,
+          "verified": false,
+          "note": "control group incomplete"
+        }
+      ]
+    }
+  ]
+}
