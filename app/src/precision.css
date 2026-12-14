@@ -19,6 +19,9 @@
   --pu-acc-soft: rgba(31, 214, 242, 0.14);
   --pu-acc-glow: rgba(31, 214, 242, 0.55);
   --pu-bad: #ff6b6b;
+  /* the icon's lightning bolt: used only where a fast connection took over work */
+  --pu-bolt: #f5a524;
+  --pu-track: rgba(255, 255, 255, 0.07);
   --pu-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 8px 24px -12px rgba(0, 0, 0, 0.6);
   --pu-wash: radial-gradient(1100px 280px at 50% -120px, rgba(31, 214, 242, 0.07), transparent 70%);
   color-scheme: dark;
@@ -40,6 +43,8 @@
   --pu-acc-soft: rgba(6, 182, 212, 0.12);
   --pu-acc-glow: rgba(6, 182, 212, 0.45);
   --pu-bad: #d92d2d;
+  --pu-bolt: #c27803; /* 3.4:1 on white, enough for a mark that is never text */
+  --pu-track: rgba(15, 18, 24, 0.08);
   --pu-shadow: 0 1px 2px rgba(15, 18, 24, 0.06), 0 0 0 1px var(--pu-line);
   --pu-wash: radial-gradient(1100px 280px at 50% -140px, rgba(6, 182, 212, 0.08), transparent 70%);
   color-scheme: light;
@@ -213,23 +218,98 @@
 /* ---------- summary + filters ---------- */
 
 .pu-sub {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 14px 20px 10px;
+  display: grid;
+  grid-template-columns: max-content minmax(120px, 1fr) max-content;
+  align-items: end;
+  gap: 20px;
+  padding: 18px 20px 12px;
 }
 .pu-summary {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 150px;
+  color: var(--pu-text-2);
+  font-size: 12px;
+}
+.pu-figure,
+.pu-idle {
+  font: 500 30px/1 var(--mono);
+  letter-spacing: -0.04em;
+  color: var(--pu-text);
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+.pu-figure small {
+  margin-left: 6px;
+  font: 500 12px var(--sans);
+  letter-spacing: 0;
   color: var(--pu-text-2);
 }
-.pu-summary b {
-  font: 600 20px/1 var(--sans);
-  letter-spacing: -0.02em;
-  color: var(--pu-text);
-  font-variant-numeric: tabular-nums;
+.pu-idle {
+  color: var(--pu-text-3);
+}
+
+/* The hover line: total speed over the last 90 seconds, drawn like an altimeter. */
+.pu-hover {
+  position: relative;
+  height: 40px;
+  margin-bottom: 3px;
+}
+.pu-hover svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.pu-hover-base {
+  stroke: var(--pu-line-2);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.pu-hover-line {
+  fill: none;
+  stroke: var(--pu-acc);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.pu-hover:not([data-live]) .pu-hover-line {
+  stroke: var(--pu-text-3);
+}
+.pu-hover:not([data-live]) path[fill] {
+  opacity: 0.3;
+}
+.pu-hover-cap {
+  stroke: var(--pu-text-3);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+  vector-effect: non-scaling-stroke;
+}
+.pu-hover-caplabel {
+  position: absolute;
+  left: 0;
+  transform: translateY(-120%);
+  font: 500 10px var(--sans);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--pu-text-2);
+}
+.pu-hover-dot {
+  position: absolute;
+  right: -3px;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--pu-text-3);
+}
+.pu-hover[data-live] .pu-hover-dot {
+  background: var(--pu-acc);
+  box-shadow: 0 0 0 3px var(--pu-acc-soft), 0 0 12px 2px var(--pu-acc-glow);
+  animation: pu-hover 2.4s ease-in-out infinite;
+}
+@keyframes pu-hover {
+  50% { box-shadow: 0 0 0 5px var(--pu-acc-soft), 0 0 16px 3px var(--pu-acc-glow); }
 }
 
 .pu-tabs {
@@ -279,8 +359,8 @@
   grid-template-columns: 30px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 12px;
-  height: 56px;
-  padding: 0 8px;
+  min-height: 56px;
+  padding: 8px;
   border-radius: 8px;
   cursor: default;
   user-select: none;
@@ -415,6 +495,79 @@
   background: transparent;
 }
 
+/* ---------- the segment ribbon ----------
+   One cell per connection, as wide as its share of the file. Filled cells are
+   settled; the bright edge is where a live connection is writing; amber is a
+   connection that split off to help a slower one. */
+
+.pu-ribbon {
+  display: flex;
+  gap: 2px;
+  height: 4px;
+  margin-top: 7px;
+}
+.pu-ribbon i {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 2px;
+  border-radius: 1px;
+  background: var(--pu-track);
+  overflow: hidden;
+}
+.pu-ribbon b {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--pu-acc);
+  opacity: 0.85;
+  transition: width 600ms linear;
+}
+.pu-ribbon i[data-done] b {
+  opacity: 0.45;
+}
+.pu-ribbon i[data-live] b {
+  opacity: 1;
+  box-shadow: 1px 0 0 0 #fff, 0 0 8px var(--pu-acc-glow);
+}
+.pu[data-theme="light"] .pu-ribbon i[data-live] b {
+  box-shadow: 1px 0 0 0 var(--pu-acc-ink);
+}
+.pu-ribbon i[data-stolen] b {
+  background: var(--pu-bolt);
+}
+.pu-ribbon i[data-stolen][data-live] b {
+  box-shadow: 1px 0 0 0 #fff, 0 0 8px var(--pu-bolt);
+}
+.pu-ribbon i[data-err] {
+  background: color-mix(in oklab, var(--pu-bad) 35%, transparent);
+}
+/* waiting or stopped: the map stays, the colour goes */
+.pu-row:is([data-status="paused"], [data-status="queued"]) .pu-ribbon b {
+  background: var(--pu-text-3);
+  box-shadow: none;
+}
+.pu-row[data-status="failed"] .pu-ribbon b {
+  background: var(--pu-text-3);
+  box-shadow: none;
+}
+
+/* empty state: the same map, idle, sweeping once */
+.pu-ribbon--idle {
+  width: 220px;
+  margin: 0 auto 18px;
+}
+.pu-ribbon--idle i {
+  animation: pu-cell 1.6s cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+.pu-ribbon--idle b {
+  width: 100%;
+  opacity: 0;
+}
+@keyframes pu-cell {
+  0% { background: var(--pu-track); }
+  30% { background: var(--pu-acc); }
+  100% { background: var(--pu-track); }
+}
+
 /* ---------- empty ---------- */
 
 .pu-empty {
@@ -519,11 +672,20 @@
   .pu-keys {
     display: none;
   }
+  /* the trace drops under the readout and the filters, full width */
+  .pu-sub {
+    grid-template-columns: minmax(0, 1fr) max-content;
+  }
+  .pu-hover {
+    grid-column: 1 / -1;
+    order: 3;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pu * {
     transition: none !important;
+    animation: none !important;
   }
 }
 

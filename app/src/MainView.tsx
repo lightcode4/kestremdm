@@ -259,20 +259,24 @@ export default function MainView(p: Props) {
         <div className="pu-summary" aria-live="polite">
           {active.length > 0 ? (
             <>
-              <b>{formatSpeed(p.snapshot.totalSpeedBps)}</b>
+              <SpeedFigure bps={p.snapshot.totalSpeedBps} />
               <span>
                 {active.length} active
                 {bytesLeft > 0 && ` · ${formatBytes(bytesLeft)} left`}
               </span>
             </>
           ) : (
-            <span>
-              {p.downloads.length === 0
-                ? 'Nothing queued'
-                : `Idle · ${counts.done} done${counts.waiting ? ` · ${counts.waiting} waiting` : ''}`}
-            </span>
+            <>
+              <b className="pu-idle">Idle</b>
+              <span>
+                {p.downloads.length === 0
+                  ? 'Nothing queued'
+                  : `${counts.done} done${counts.waiting ? ` · ${counts.waiting} waiting` : ''}`}
+              </span>
+            </>
           )}
         </div>
+        <HoverLine snapshot={p.snapshot} live={active.length > 0} />
         <div className="pu-tabs" role="tablist" aria-label="Filter downloads">
           {FILTERS.map((f) => (
             <button
@@ -375,6 +379,7 @@ function Row(props: {
   const pct = progressPct(d);
   const status = statusLine(d);
   const canToggle = d.status !== 'completed' && d.status !== 'verifying';
+  const ribbon = hasRibbon(d);
   return (
     <div
       id={`pu-row-${d.id}`}
@@ -382,6 +387,7 @@ function Row(props: {
       role="option"
       aria-selected={props.selected}
       data-status={d.status}
+      data-ribbon={ribbon || undefined}
       onClick={props.onSelect}
       onDoubleClick={props.onPrimary}
     >
@@ -395,6 +401,7 @@ function Row(props: {
         <div className="pu-meta" title={metaLine(d)}>
           {metaLine(d)}
         </div>
+        {ribbon && <SegmentRibbon task={d} />}
       </div>
       <div className="pu-status" data-tone={status.tone}>
         {status.text}
@@ -445,10 +452,114 @@ function Row(props: {
           <IconX />
         </button>
       </div>
-      {/* The row's own bottom hairline is the progress meter. */}
-      <div className="pu-meter" aria-hidden="true">
-        <span style={{ width: `${pct}%` }} />
-      </div>
+      {/* Without a segment map, the row's bottom hairline is the progress meter. */}
+      {!ribbon && d.status !== 'completed' && (
+        <div className="pu-meter" aria-hidden="true">
+          <span style={{ width: `${pct}%` }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------- the signature: what the engine is actually doing ---------- */
+
+/** A download gets a segment map once it is split across connections and its size is known. */
+function hasRibbon(d: DownloadTask): boolean {
+  return d.status !== 'completed' && !!d.totalBytes && d.segments.length > 1;
+}
+
+/** One cell per connection, as wide as its byte range, filling as it lands. Amber marks a
+ * connection that split off to take work from a slower one: the engine's lightning. */
+function SegmentRibbon({ task }: { task: DownloadTask }) {
+  const segs = [...task.segments].sort((a, b) => a.startByte - b.startByte);
+  const done = segs.filter((s) => s.completed).length;
+  const stolen = segs.filter((s) => s.stolen).length;
+  const failing = segs.filter((s) => !s.completed && s.lastError).length;
+  const label =
+    `${segs.length} connections, ${done} finished` +
+    (stolen ? `, ${stolen} took over work from slower ones` : '') +
+    (failing ? `, ${failing} retrying after errors` : '');
+  return (
+    <div className="pu-ribbon" role="img" aria-label={label} title={label}>
+      {segs.map((s) => {
+        const size = Math.max(1, s.endByte - s.startByte + 1);
+        const fill = s.completed ? 1 : Math.min(1, s.downloadedBytes / size);
+        return (
+          <i
+            key={s.index}
+            style={{ flexGrow: size }}
+            data-done={s.completed || undefined}
+            data-stolen={s.stolen || undefined}
+            data-err={(!s.completed && !!s.lastError) || undefined}
+            data-live={(!s.completed && s.speedBps > 0) || undefined}
+          >
+            <b style={{ width: `${fill * 100}%` }} />
+          </i>
+        );
+      })}
+    </div>
+  );
+}
+
+function SpeedFigure({ bps }: { bps: number }) {
+  const [value, unit] = formatSpeed(bps).split(' ');
+  return (
+    <b className="pu-figure">
+      {value}
+      <small>{unit}</small>
+    </b>
+  );
+}
+
+/* The last 90 seconds of total throughput. Kept outside the component so switching to
+   telemetry and back does not wipe the trace. */
+const TRACE_MS = 90_000;
+const trace: { t: number; v: number }[] = [];
+let traced: TelemetrySnapshot | null = null;
+
+function HoverLine({ snapshot, live }: { snapshot: TelemetrySnapshot; live: boolean }) {
+  // Every snapshot is a new object, so this records exactly one sample per engine tick.
+  if (snapshot !== traced) {
+    traced = snapshot;
+    const now = Date.now();
+    trace.push({ t: now, v: snapshot.totalSpeedBps });
+    while (trace.length && now - trace[0].t > TRACE_MS) trace.shift();
+  }
+  const W = 1000;
+  const H = 40;
+  const now = trace.length ? trace[trace.length - 1].t : Date.now();
+  const cap = snapshot.speedLimitBps;
+  const peak = Math.max(...trace.map((s) => s.v), cap ?? 0, 1024 * 1024);
+  // Until 90 seconds have been seen, stretch what there is across the width,
+  // so a fresh start does not look like an empty chart.
+  const span = Math.min(TRACE_MS, Math.max(4_000, now - (trace[0]?.t ?? now)));
+  const x = (t: number) => ((t - (now - span)) / span) * W;
+  const y = (v: number) => H - 1 - (v / peak) * (H - 6);
+  const pts = trace.map((s) => `${x(s.t).toFixed(1)},${y(s.v).toFixed(1)}`);
+  const line = pts.length > 1 ? `M${pts.join(' L')}` : '';
+  const area = line ? `${line} L${W},${H} L${x(trace[0].t).toFixed(1)},${H} Z` : '';
+  const last = trace[trace.length - 1];
+  return (
+    <div className="pu-hover" data-live={live || undefined} aria-hidden="true">
+      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="pu-hover-fill" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0" stopColor="var(--pu-acc)" stopOpacity="0.22" />
+            <stop offset="1" stopColor="var(--pu-acc)" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        <line className="pu-hover-base" x1="0" x2={W} y1={H - 0.5} y2={H - 0.5} />
+        {cap !== null && <line className="pu-hover-cap" x1="0" x2={W} y1={y(cap)} y2={y(cap)} />}
+        {area && <path d={area} fill="url(#pu-hover-fill)" />}
+        {line && <path className="pu-hover-line" d={line} />}
+      </svg>
+      {cap !== null && (
+        <span className="pu-hover-caplabel" style={{ top: `${(y(cap) / H) * 100}%` }}>
+          cap
+        </span>
+      )}
+      {last && <i className="pu-hover-dot" style={{ top: `${(y(last.v) / H) * 100}%` }} />}
     </div>
   );
 }
@@ -459,6 +570,13 @@ function Empty(props: { hasAny: boolean; filtering: boolean; onAdd: () => void }
   }
   return (
     <div className="pu-empty">
+      <div className="pu-ribbon pu-ribbon--idle" aria-hidden="true">
+        {Array.from({ length: 16 }, (_, i) => (
+          <i key={i} style={{ animationDelay: `${i * 45}ms` }}>
+            <b />
+          </i>
+        ))}
+      </div>
       <div className="pu-keycaps" aria-hidden="true">
         <kbd>⌘</kbd>
         <kbd>V</kbd>
