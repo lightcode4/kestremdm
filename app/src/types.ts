@@ -168,6 +168,8 @@ export interface TelemetrySnapshot {
   bridgeError: string | null;
   /** Saved settings could not be loaded at startup; the engine is on defaults. */
   settingsError?: string | null;
+  /** Stop Queue: queued downloads wait until released. Running ones carry on. */
+  queueHeld?: boolean;
   bridgeToken: string;
   sidecars: SidecarStatus;
   queueConfig: QueueConfig;

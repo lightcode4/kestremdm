@@ -263,6 +263,8 @@ pub struct TelemetrySnapshot {
     /// why the cap and schedule are back to their defaults.
     #[serde(default)]
     pub settings_error: Option<String>,
+    /// Queued downloads wait until the user releases the queue.
+    pub queue_held: bool,
     pub bridge_token: String,
     pub sidecars: SidecarStatus,
     pub queue_config: QueueConfig,

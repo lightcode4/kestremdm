@@ -68,6 +68,9 @@ pub struct DownloadEngine {
     /// and restores this one when it ends.
     user_speed_limit_bps: Arc<AtomicU64>,
     auto_call_mode: Arc<AtomicBool>,
+    /// Stop Queue: nothing queued starts on its own. Downloads already running carry on,
+    /// and resuming one by hand still starts it.
+    queue_held: Arc<AtomicBool>,
     /// Where preferences are saved. `None` for engines that must not touch the
     /// user's saved settings: tests, and one-shot CLI downloads.
     settings_path: Option<PathBuf>,
@@ -354,6 +357,7 @@ impl DownloadEngine {
             call_mode: Arc::new(AtomicBool::new(false)),
             user_speed_limit_bps: Arc::new(AtomicU64::new(saved.speed_limit_bps.unwrap_or(0))),
             auto_call_mode: Arc::new(AtomicBool::new(saved.auto_call_mode)),
+            queue_held: Arc::new(AtomicBool::new(saved.queue_held)),
             settings_path,
             settings_write: Arc::new(tokio::sync::Mutex::new(())),
             settings_error,
@@ -473,6 +477,17 @@ impl DownloadEngine {
         self.persist_settings().await
     }
 
+    /// Hold or release the queue. Releasing starts whatever is waiting, within the usual
+    /// concurrency limits and active hours.
+    pub async fn set_queue_held(&self, held: bool) -> Result<(), String> {
+        self.queue_held.store(held, Ordering::Relaxed);
+        let saved = self.persist_settings().await;
+        if !held {
+            self.dispatch_queued().await;
+        }
+        saved
+    }
+
     pub async fn check_duplicate(&self, url: &str) -> Option<DownloadTask> {
         let guard = self.tasks.read().await;
         guard
@@ -566,6 +581,7 @@ impl DownloadEngine {
             speed_limit_bps: self.user_speed_limit(),
             queue: self.queue_config.read().await.clone(),
             auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
+            queue_held: self.queue_held.load(Ordering::Relaxed),
         };
         settings::save(path, &current)
             .map_err(|e| format!("Applied, but it will reset when KestremDM restarts: {e}"))
@@ -645,6 +661,7 @@ impl DownloadEngine {
             active_sockets,
             speed_limit_bps: self.limiter.limit_bps(),
             settings_error: self.settings_error.clone(),
+            queue_held: self.queue_held.load(Ordering::Relaxed),
             user_speed_limit_bps: self.user_speed_limit(),
             call_mode: self.call_mode.load(Ordering::Relaxed),
             auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
@@ -971,16 +988,26 @@ impl DownloadEngine {
     }
 
     pub async fn resume(&self, id: &str) -> Result<(), String> {
-        {
+        let requeued = {
             let mut guard = self.tasks.write().await;
-            if let Some(task) = guard.get_mut(id) {
-                if task.status == DownloadStatus::Paused || task.status == DownloadStatus::Failed {
+            match guard.get_mut(id) {
+                Some(task)
+                    if task.status == DownloadStatus::Paused
+                        || task.status == DownloadStatus::Failed =>
+                {
                     task.status = DownloadStatus::Queued;
                     task.error = None;
                     task.updated_at = Utc::now();
                     let _ = self.store.upsert(task);
+                    true
                 }
+                _ => false,
             }
+        };
+        // A held queue starts nothing on its own, but resuming a download by hand is
+        // the user saying "this one, now".
+        if requeued && self.queue_held.load(Ordering::Relaxed) {
+            return self.start_task(id).await;
         }
         self.dispatch_queued().await;
         Ok(())
@@ -1026,6 +1053,9 @@ impl DownloadEngine {
     }
 
     async fn dispatch_queued(&self) {
+        if self.queue_held.load(Ordering::Relaxed) {
+            return;
+        }
         let cfg = self.queue_config.read().await.clone();
         if !within_schedule(&cfg) {
             return;
@@ -1798,6 +1828,7 @@ mod tests {
             engine.set_speed_limit_bps(Some(5 * mb)).await.unwrap();
             engine.set_queue_config(queue.clone()).await.unwrap();
             engine.set_auto_call_mode(true).await.unwrap();
+            engine.set_queue_held(true).await.unwrap();
             // Forced Call Mode is a "right now" switch and is not carried over.
             engine.set_call_mode(true);
         }
@@ -1808,6 +1839,10 @@ mod tests {
         assert_eq!(snap.speed_limit_bps, Some(5 * mb), "the cap is enforced, not just remembered");
         assert_eq!(snap.queue_config, queue);
         assert!(snap.auto_call_mode);
+        assert!(
+            snap.queue_held,
+            "a held queue must not start everything on the next launch"
+        );
         assert!(!snap.call_mode);
         assert!(snap.settings_error.is_none());
 
@@ -1818,7 +1853,53 @@ mod tests {
         assert_eq!(snap.speed_limit_bps, None);
         assert_eq!(snap.queue_config, QueueConfig::default());
         assert!(!snap.auto_call_mode);
+        assert!(!snap.queue_held);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_held_queue_starts_nothing_until_released() {
+        let dir = std::env::temp_dir().join(format!("kestrem-hold-{}", Uuid::new_v4().simple()));
+        let engine = DownloadEngine::new(None, Some(dir.clone())).expect("engine init");
+        engine.set_queue_held(true).await.unwrap();
+
+        // A stream task is queued without touching the network, so the only thing
+        // that can move it out of Queued is the scheduler.
+        let task = engine
+            .add_download(AddDownloadRequest {
+                url: "https://video.example.com/watch?v=held".into(),
+                mirrors: Vec::new(),
+                destination_dir: Some(dir.clone()),
+                filename: None,
+                segments: None,
+                expected_sha256: None,
+                headers: HashMap::new(),
+                format_id: None,
+                stream: true,
+            })
+            .await
+            .expect("queued");
+        engine.dispatch_queued().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let status = |e: &DownloadEngine, id: &str| {
+            let (e, id) = (e.clone(), id.to_string());
+            async move { e.tasks.read().await.get(&id).map(|t| t.status) }
+        };
+        assert_eq!(
+            status(&engine, &task.id).await,
+            Some(DownloadStatus::Queued)
+        );
+        assert!(engine.snapshot().await.queue_held);
+
+        engine.set_queue_held(false).await.unwrap();
+        assert_ne!(
+            status(&engine, &task.id).await,
+            Some(DownloadStatus::Queued),
+            "releasing the queue starts what was waiting"
+        );
+
+        let _ = engine.remove(&task.id).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

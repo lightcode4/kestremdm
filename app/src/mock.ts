@@ -199,6 +199,8 @@ const diagnosis: Diagnosis = {
   throttlePct: 8,
 };
 
+let mockQueueHeld = false;
+
 function snapshot(wander = 1): TelemetrySnapshot {
   const live = tasks.filter((t) => t.status === 'active');
   return {
@@ -218,6 +220,7 @@ function snapshot(wander = 1): TelemetrySnapshot {
       ? 'Saved settings were unreadable (expected value at line 1 column 3); using defaults. The old file was kept as ~/Library/Application Support/kestremdm/settings.json.corrupt.'
       : null,
     bridgeToken: 'ks_mock_token_for_preview_only',
+    queueHeld: mockQueueHeld,
     sidecars: { ytDlpAvailable: true, ffmpegAvailable: true, torrentBackend: 'libtorrent 2.0' },
     queueConfig: {
       maxConcurrentDownloads: 4,
@@ -301,6 +304,10 @@ export function installMockBridge() {
       if (cmd === 'resume_download') {
         const t = byId(args?.id);
         if (t && (t.status === 'paused' || t.status === 'failed')) t.status = 'active';
+        return null;
+      }
+      if (cmd === 'set_queue_held') {
+        mockQueueHeld = Boolean(args?.held);
         return null;
       }
       if (cmd === 'pause_all') {

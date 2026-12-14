@@ -184,6 +184,31 @@
   white-space: nowrap;
   transition: background 100ms, border-color 100ms, color 100ms;
 }
+/* Add: the one filled control in the bar, so the way in is never hidden */
+.pu-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--pu-acc) 92%, white), var(--pu-acc));
+  color: #04161a;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--pu-acc) 40%, transparent), 0 6px 18px -10px var(--pu-acc-glow);
+}
+.pu-add:hover {
+  filter: brightness(1.06);
+}
+.pu-add kbd {
+  margin-left: 2px;
+  color: rgba(4, 22, 26, 0.62);
+  background: rgba(4, 22, 26, 0.1);
+  border-color: rgba(4, 22, 26, 0.14);
+}
 .pu-chip {
   padding: 0 9px;
   font-size: 12px;
@@ -355,6 +380,59 @@
   border-radius: 50%;
   background: var(--pu-bolt);
   vertical-align: 1px;
+}
+.pu-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+/* Hold: a small switch whose knob is the bolt colour while the queue is held */
+.pu-hold {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 22px;
+  padding: 0 2px 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pu-text-2);
+  font-size: 11px;
+}
+.pu-hold:hover {
+  background: var(--pu-hover);
+  color: var(--pu-text);
+}
+.pu-hold i {
+  position: relative;
+  width: 24px;
+  height: 14px;
+  border-radius: 7px;
+  background: var(--pu-track);
+  box-shadow: inset 0 0 0 1px var(--pu-line-2);
+  transition: background 120ms;
+}
+.pu-hold i::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pu-text-2);
+  transition: transform 120ms, background 120ms;
+}
+.pu-hold[aria-checked="true"] {
+  color: var(--pu-text);
+}
+.pu-hold[aria-checked="true"] i {
+  background: color-mix(in srgb, var(--pu-bolt) 22%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pu-bolt) 55%, transparent);
+}
+.pu-hold[aria-checked="true"] i::after {
+  transform: translateX(10px);
+  background: var(--pu-bolt);
 }
 .pu-queue .pu-link {
   margin: 4px 0 0 -4px;
@@ -909,6 +987,14 @@
   .pu-hover {
     grid-column: 1 / -1;
     order: 3;
+  }
+}
+
+/* the header gives up its key hints before it runs out of room; tooltips still name them */
+@media (max-width: 1100px) {
+  .pu-add kbd,
+  .pu-switch kbd {
+    display: none;
   }
 }
 

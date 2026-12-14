@@ -120,6 +120,8 @@ interface Props {
   onResumeAll: () => void;
   /** Takes finished downloads off the list (one Undo); the files stay where they are. */
   onClearFinished: () => void;
+  /** Stop Queue: nothing queued starts on its own until released. */
+  onSetQueueHeld: (held: boolean) => void;
   onReveal: (path: string) => void;
   onOpenFile: (path: string) => void;
 }
@@ -190,18 +192,21 @@ export default function MainView(p: Props) {
     p.snapshot.queueConfig.scheduleStartHour,
     p.snapshot.queueConfig.scheduleEndHour
   );
+  const held = !!p.snapshot.queueHeld;
   const queueLine = useMemo(() => {
     const line: Record<string, string> = {};
     p.downloads
       .filter((d) => d.status === 'queued')
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .forEach((d, i) => {
-        line[d.id] = !schedule.open && schedule.start !== null
-          ? `Starts ${pad2(schedule.start)}:00`
-          : i === 0 ? 'Next' : `${ordinal(i + 1)} in line`;
+        line[d.id] = held
+          ? `Held · ${i === 0 ? 'next' : ordinal(i + 1)}`
+          : !schedule.open && schedule.start !== null
+            ? `Starts ${pad2(schedule.start)}:00`
+            : i === 0 ? 'Next' : `${ordinal(i + 1)} in line`;
       });
     return line;
-  }, [p.downloads, schedule.open, schedule.start]);
+  }, [p.downloads, schedule.open, schedule.start, held]);
 
   const current = rows.find((r) => r.id === p.selectedId) ?? null;
   const setCursor = p.onSelect;
@@ -247,6 +252,11 @@ export default function MainView(p: Props) {
       if (e.key === '/' && !typing) {
         e.preventDefault();
         inputRef.current?.focus();
+        return;
+      }
+      if (!typing && (e.key === 'h' || e.key === 'H') && !e.shiftKey) {
+        e.preventDefault();
+        p.onSetQueueHeld(!held);
         return;
       }
       if (typing || rows.length === 0) return;
@@ -358,6 +368,11 @@ export default function MainView(p: Props) {
         </div>
 
         <div className="pu-actions">
+          <button className="pu-add" onClick={() => p.onOpenAdd()} title="Add downloads: links, batches, torrents, page scans (⌘N)">
+            <IconPlus />
+            Add
+            <kbd>⌘N</kbd>
+          </button>
           {p.snapshot.speedLimitBps !== null && (
             <button
               className="pu-chip"
@@ -441,13 +456,30 @@ export default function MainView(p: Props) {
           ))}
         </nav>
 
-        <div className="pu-queue">
-          <div className="pu-rail-label">Queue</div>
+        <div className="pu-queue" data-held={held || undefined}>
+          <div className="pu-queue-head">
+            <span className="pu-rail-label" id="pu-hold-label">Queue</span>
+            <button
+              className="pu-hold"
+              role="switch"
+              aria-checked={held}
+              aria-labelledby="pu-hold-label pu-hold-text"
+              onClick={() => p.onSetQueueHeld(!held)}
+              title={held ? 'Release the queue: waiting downloads start (H)' : 'Hold the queue: nothing new starts; running downloads carry on (H)'}
+            >
+              <span id="pu-hold-text">{held ? 'Held' : 'Hold'}</span>
+              <i aria-hidden="true" />
+            </button>
+          </div>
           <p>
             {counts.waiting > 0 ? `${counts.waiting} waiting` : 'Nothing waiting'} ·{' '}
             {p.snapshot.queueConfig.maxConcurrentDownloads} at a time
           </p>
-          <p data-closed={!schedule.open || undefined}>{schedule.text}</p>
+          {held ? (
+            <p data-closed>Held · nothing new starts</p>
+          ) : (
+            <p data-closed={!schedule.open || undefined}>{schedule.text}</p>
+          )}
           <button className="pu-link" onClick={p.onOpenSettings}>
             Change
           </button>
@@ -477,7 +509,7 @@ export default function MainView(p: Props) {
               <span>
                 {p.downloads.length === 0
                   ? 'Nothing queued'
-                  : `${counts.done} done${counts.waiting ? ` · ${counts.waiting} waiting` : ''}`}
+                  : `${counts.done} done${counts.waiting ? ` · ${counts.waiting} ${held ? 'held' : 'waiting'}` : ''}`}
               </span>
             </>
           )}
@@ -570,7 +602,7 @@ export default function MainView(p: Props) {
         <span className="pu-keys" aria-hidden="true">
           <kbd>↑</kbd><kbd>↓</kbd> select <kbd>Space</kbd> pause <kbd>⇧Space</kbd> all <kbd>↵</kbd> open{' '}
           <kbd>⌫</kbd> remove{' '}
-          <kbd>I</kbd> inspect <kbd>⌘K</kbd> commands
+          <kbd>I</kbd> inspect <kbd>H</kbd> hold <kbd>⌘K</kbd> commands
         </span>
       </footer>
     </div>
@@ -859,6 +891,7 @@ const IconFolder = () => <Svg><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 
 const IconStack = () => <Svg><path d="m12 3.5 8.5 4.5-8.5 4.5L3.5 8Z" /><path d="m3.5 12 8.5 4.5 8.5-4.5" /><path d="m3.5 16 8.5 4.5 8.5-4.5" /></Svg>;
 const IconSort = () => <Svg><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5" /><path d="M14 6h7M14 11h5M14 16h3" /></Svg>;
 const IconSweep = () => <Svg><path d="M5 20h14" /><path d="M8 16 16 4" /><path d="m6 17 3.5-5.5L13 14l-2.5 3" /></Svg>;
+const IconPlus = () => <Svg><path d="M12 5v14M5 12h14" /></Svg>;
 const IconX = () => <Svg><path d="M6 6l12 12M18 6 6 18" /></Svg>;
 
 const KIND_ICON: Record<Kind, JSX.Element> = {

@@ -211,7 +211,13 @@ export default function App() {
     };
     window.addEventListener('paste', onPaste);
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && (e.key === '1' || e.key === '2')) {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        setShowPalette(false);
+        setShowSettings(false);
+        setAddMode('single');
+        setShowAdd(true);
+      } else if ((e.metaKey || e.ctrlKey) && (e.key === '1' || e.key === '2')) {
         e.preventDefault();
         setView(e.key === '1' ? 'main' : 'telemetry');
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -619,7 +625,12 @@ export default function App() {
         },
       });
       setSelectedId(task.id);
-      notify('info', `Downloading ${task.filename}`);
+      notify(
+        'info',
+        snapshot.queueHeld
+          ? `Queued ${task.filename}. The queue is held, so it starts when you release it.`
+          : `Downloading ${task.filename}`
+      );
       return true;
     } catch (e) {
       fail('Adding the download', e);
@@ -791,6 +802,21 @@ export default function App() {
     );
   }
 
+  async function setQueueHeld(held: boolean) {
+    try {
+      await invoke('set_queue_held', { held });
+      notify(
+        'info',
+        held
+          ? 'Queue held. Running downloads carry on; nothing new starts until you release it.'
+          : 'Queue released. Waiting downloads start now.'
+      );
+    } catch (e) {
+      // The hold is applied even when saving it fails; say so rather than pretend it didn't happen.
+      fail(held ? 'Holding the queue' : 'Releasing the queue', e);
+    }
+  }
+
   async function pauseAll() {
     await invoke('pause_all').catch((e) => fail('Pausing everything', e));
   }
@@ -878,6 +904,7 @@ export default function App() {
           onPauseAll={pauseAll}
           onResumeAll={resumeAll}
           onClearFinished={clearFinished}
+          onSetQueueHeld={setQueueHeld}
           onReveal={revealFile}
           onOpenFile={openDownloadedFile}
         />
@@ -2246,6 +2273,15 @@ export default function App() {
                   className="px-2.5 py-1 rounded border border-zinc-800 hover:border-amber-400 cursor-pointer"
                 >
                   Call mode: {callModeLabel === 'OFF' ? 'off' : callModeLabel === 'AUTO' ? 'auto' : 'force'}
+                </button>
+                <button
+                  onClick={() => {
+                    setShowPalette(false);
+                    setQueueHeld(!snapshot.queueHeld);
+                  }}
+                  className="px-2.5 py-1 rounded border border-zinc-800 hover:border-cyan-400 cursor-pointer"
+                >
+                  {snapshot.queueHeld ? 'Release queue' : 'Hold queue'}
                 </button>
                 <button
                   onClick={() => {
