@@ -30,6 +30,13 @@ struct IdPayload {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpeedLimitPayload {
+    /// Bytes per second; null or 0 removes the cap.
+    bps: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct CallModePayload {
     enabled: bool,
 }
@@ -286,6 +293,16 @@ async fn handle_connection(mut stream: TcpStream, engine: DownloadEngine, expect
             }
             write_response(&mut stream, 200, "OK", "application/json", r#"{"ok":true}"#).await;
         }
+        ("POST", "/api/speed-limit") => match serde_json::from_str::<SpeedLimitPayload>(body) {
+            Ok(p) => {
+                engine.set_speed_limit_bps(p.bps.filter(|v| *v > 0));
+                write_response(&mut stream, 200, "OK", "application/json", r#"{"ok":true}"#).await;
+            }
+            Err(e) => {
+                let json = serde_json::json!({ "error": format!("Invalid JSON: {e}") }).to_string();
+                write_response(&mut stream, 400, "Bad Request", "application/json", &json).await;
+            }
+        },
         _ => {
             write_response(&mut stream, 404, "Not Found", "application/json", r#"{"error":"Not found"}"#).await;
         }

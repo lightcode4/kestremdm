@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod grabber;
 pub mod hash;
 pub mod models;
+pub mod diagnose;
 pub mod native_host;
 pub mod rss;
 pub mod rules;
@@ -346,6 +347,16 @@ impl DownloadEngine {
             }
         }
 
+        let ctx = diagnose::DiagnoseContext {
+            speed_limit_bps: self.limiter.limit_bps(),
+            call_mode: self.call_mode.load(Ordering::Relaxed),
+            active_downloads,
+        };
+        let diagnoses = downloads
+            .iter()
+            .filter_map(|d| diagnose::diagnose(d, &ctx).map(|v| (d.id.clone(), v)))
+            .collect();
+
         TelemetrySnapshot {
             total_speed_bps,
             active_downloads,
@@ -367,6 +378,7 @@ impl DownloadEngine {
             rules: self.rules.read().await.clone(),
             rss_feeds: self.rss_feeds.read().await.clone(),
             downloads,
+            diagnoses,
         }
     }
 
@@ -454,6 +466,7 @@ impl DownloadEngine {
                         completed: false,
                         retries: 0,
                         stolen: false,
+                        ..Default::default()
                     })
                     .collect(),
                 headers: req.headers,
@@ -516,6 +529,7 @@ impl DownloadEngine {
                     completed: false,
                     retries: 0,
                     stolen: false,
+                    ..Default::default()
                 }],
                 headers: req.headers,
                 format_id: req.format_id,
@@ -554,6 +568,7 @@ impl DownloadEngine {
                     completed: false,
                     retries: 0,
                     stolen: false,
+                    ..Default::default()
                 }],
             };
 
@@ -1170,7 +1185,7 @@ mod tests {
         assert!(is_stream_url("https://cdn.example.com/live/master.m3u8"));
         assert!(!is_stream_url("https://releases.ubuntu.com/26.04/ubuntu.iso"));
 
-        let p = parse_progress_line("VORTEX|5242880|10485760|NA|1048576.5")
+        let p = parse_progress_line("KESTREM|5242880|10485760|NA|1048576.5")
             .expect("should parse progress");
         assert_eq!(p.downloaded_bytes, 5242880);
         assert_eq!(p.total_bytes, Some(10485760));

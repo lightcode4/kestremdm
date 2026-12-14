@@ -25,7 +25,7 @@ pub enum DownloadKind {
     Torrent,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SegmentState {
     pub index: usize,
@@ -37,6 +37,20 @@ pub struct SegmentState {
     pub retries: u32,
     #[serde(default)]
     pub stolen: bool,
+    /// Milliseconds from sending the latest request to receiving its response headers.
+    #[serde(default)]
+    pub ttfb_ms: Option<u32>,
+    /// Why the latest retry happened, e.g. "HTTP 503" or "connection reset".
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Time split of the most recent ~250 ms measuring window: waiting on the network,
+    /// writing to disk, and waiting on a bandwidth cap.
+    #[serde(default)]
+    pub net_ms: u32,
+    #[serde(default)]
+    pub disk_ms: u32,
+    #[serde(default)]
+    pub throttle_ms: u32,
 }
 
 impl SegmentState {
@@ -210,4 +224,7 @@ pub struct TelemetrySnapshot {
     pub rules: Vec<RoutingRule>,
     pub rss_feeds: Vec<RssFeed>,
     pub downloads: Vec<DownloadTask>,
+    /// "Why is this slow?" verdicts for active HTTP downloads, keyed by download id.
+    #[serde(default)]
+    pub diagnoses: HashMap<String, crate::diagnose::Diagnosis>,
 }

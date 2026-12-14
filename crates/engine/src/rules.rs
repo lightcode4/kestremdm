@@ -160,9 +160,13 @@ pub async fn run_post_pipeline(
             c
         };
 
+        // New names, with the pre-rename ones kept as aliases so existing hooks do not break.
+        cmd.env("KESTREM_FILE", file_path);
         cmd.env("VORTEX_FILE", file_path);
+        cmd.env("KESTREM_URL", url);
         cmd.env("VORTEX_URL", url);
         if let Some(h) = sha256 {
+            cmd.env("KESTREM_SHA256", h);
             cmd.env("VORTEX_SHA256", h);
         }
 

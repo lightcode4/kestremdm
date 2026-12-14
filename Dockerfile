@@ -3,7 +3,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY app/src-tauri ./app/src-tauri
-RUN cargo build --release -p vortex-cli --bin kestrem
+RUN cargo build --release -p kestrem-cli --bin kestrem
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
