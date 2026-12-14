@@ -160,14 +160,12 @@ async fn set_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), 
 /// User bandwidth cap in bytes/second; `None` or 0 removes it.
 #[tauri::command]
 async fn set_speed_limit(state: State<'_, AppState>, bps: Option<u64>) -> Result<(), String> {
-    state.engine.set_speed_limit_bps(bps.filter(|v| *v > 0));
-    Ok(())
+    state.engine.set_speed_limit_bps(bps.filter(|v| *v > 0)).await
 }
 
 #[tauri::command]
 async fn set_auto_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
-    state.engine.set_auto_call_mode(enabled);
-    Ok(())
+    state.engine.set_auto_call_mode(enabled).await
 }
 
 #[tauri::command]
@@ -195,8 +193,7 @@ async fn get_queue_config(state: State<'_, AppState>) -> Result<QueueConfig, Str
 
 #[tauri::command]
 async fn set_queue_config(state: State<'_, AppState>, config: QueueConfig) -> Result<(), String> {
-    state.engine.set_queue_config(config).await;
-    Ok(())
+    state.engine.set_queue_config(config).await
 }
 
 #[tauri::command]
@@ -245,8 +242,8 @@ pub fn run() {
         .join("kestremdm");
     let db_path = data_dir.join("kestremdm.sqlite");
 
-    let engine =
-        DownloadEngine::new(Some(db_path), None).expect("Failed to initialize KestremDM engine");
+    let engine = DownloadEngine::with_saved_settings(db_path, None)
+        .expect("Failed to initialize KestremDM engine");
 
     let setup_engine = engine.clone();
 

@@ -156,8 +156,8 @@ pub struct AddDownloadRequest {
     pub stream: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct QueueConfig {
     pub max_concurrent_downloads: usize,
     pub max_per_host: usize,
@@ -259,6 +259,10 @@ pub struct TelemetrySnapshot {
     pub bridge_listening: bool,
     /// Why the bridge could not start (e.g. the port is already in use), if it failed.
     pub bridge_error: Option<String>,
+    /// Set when saved settings could not be loaded at startup, so the UI can say
+    /// why the cap and schedule are back to their defaults.
+    #[serde(default)]
+    pub settings_error: Option<String>,
     pub bridge_token: String,
     pub sidecars: SidecarStatus,
     pub queue_config: QueueConfig,

@@ -179,6 +179,10 @@ function snapshot(wander = 1): TelemetrySnapshot {
     bridgePort: 9420,
     bridgeListening: true,
     bridgeError: null,
+    // `?mock=1&settingsError=1` previews the notice for unreadable saved settings
+    settingsError: new URLSearchParams(window.location.search).has('settingsError')
+      ? 'Saved settings were unreadable (expected value at line 1 column 3); using defaults. The old file was kept as ~/Library/Application Support/kestremdm/settings.json.corrupt.'
+      : null,
     bridgeToken: 'ks_mock_token_for_preview_only',
     sidecars: { ytDlpAvailable: true, ffmpegAvailable: true, torrentBackend: 'libtorrent 2.0' },
     queueConfig: {

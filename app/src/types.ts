@@ -166,6 +166,8 @@ export interface TelemetrySnapshot {
   bridgePort: number;
   bridgeListening: boolean;
   bridgeError: string | null;
+  /** Saved settings could not be loaded at startup; the engine is on defaults. */
+  settingsError?: string | null;
   bridgeToken: string;
   sidecars: SidecarStatus;
   queueConfig: QueueConfig;

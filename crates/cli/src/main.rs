@@ -216,7 +216,12 @@ async fn main() {
     }
 
     if daemon {
-        let engine = match DownloadEngine::new(default_db_path(), None) {
+        // The daemon is the app without a window: it keeps the same preferences.
+        // A one-shot download below deliberately does not.
+        let engine = match default_db_path()
+            .map(|p| DownloadEngine::with_saved_settings(p, None))
+            .unwrap_or_else(|| DownloadEngine::new(None, None))
+        {
             Ok(e) => e,
             Err(e) => {
                 errln!("kestrem: failed to initialize the daemon: {e}");
