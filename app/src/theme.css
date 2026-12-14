@@ -451,6 +451,165 @@ body {
   color: var(--warn);
 }
 
+/* ---------- library and scheduler ---------- */
+
+.k-side__label--row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.k-side__label--row span:last-child {
+  letter-spacing: 0.04em;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Kind colours: the same tones the status list uses, one per type of file */
+[data-k="video"] { --k: var(--acc); }
+[data-k="music"] { --k: #a78bfa; }
+[data-k="archives"] { --k: var(--warn); }
+[data-k="apps"] { --k: var(--acc-2); }
+[data-k="documents"] { --k: #a9b2c6; }
+[data-k="images"] { --k: var(--good); }
+[data-k="other"] { --k: var(--text-2); }
+
+/* Storage strip: one tick per type, sized by bytes, drawn like the segment bars */
+.k-strip {
+  display: flex;
+  gap: 2px;
+  height: 4px;
+  margin: 0 8px 8px;
+}
+.k-strip span {
+  flex-basis: 0;
+  border-radius: 2px;
+  background: var(--k);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--k) 45%, transparent);
+  transition: opacity 0.15s;
+}
+.k-strip span[data-dim] {
+  opacity: 0.18;
+  box-shadow: none;
+}
+
+.k-filter--kind {
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+.k-filter--kind .k-filter__dot {
+  color: var(--k);
+}
+.k-filter--kind[data-active="true"] {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--k) 16%, transparent), transparent);
+  box-shadow: inset 2px 0 0 var(--k);
+}
+.k-filter__size {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.k-btn--dashed {
+  border-style: dashed;
+  border-color: var(--line-strong);
+  background: transparent;
+}
+.k-btn--dashed:hover {
+  border-style: solid;
+}
+.k-health__sep {
+  height: 1px;
+  margin: 4px 0 2px;
+  background: var(--line);
+}
+
+/* ---------- list bar and day headings ---------- */
+
+.k-listbar {
+  position: sticky;
+  top: -10px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: -10px -12px 0;
+  padding: 8px 14px;
+  background: linear-gradient(180deg, var(--ink-1) 70%, transparent);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.k-listbar > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.k-listbar__chip {
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid rgba(56, 225, 208, 0.35);
+  border-radius: 10px;
+  background: rgba(56, 225, 208, 0.1);
+  color: var(--acc);
+  font: inherit;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+.k-listbar__sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.k-listbar__sort select {
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-1);
+  font: 500 11px var(--mono);
+  letter-spacing: 0.02em;
+  cursor: pointer;
+}
+.k-listbar__sort select:hover {
+  border-color: var(--line-strong);
+}
+.k-listbar__sort option {
+  background: var(--ink-2);
+}
+
+.k-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.k-day {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px 0;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+.k-day span:last-child {
+  color: var(--text-3);
+  letter-spacing: 0.06em;
+}
+.k-day::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, var(--line-strong), transparent);
+}
+
 /* ---------- queue ---------- */
 
 .k-rows {
@@ -549,6 +708,13 @@ body {
 
 .k-row__speed[data-state="idle"] {
   color: var(--text-2);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 10px;
+}
+
+.k-row__speed[data-state="held"] {
+  color: var(--warn);
   text-transform: uppercase;
   letter-spacing: 0.08em;
   font-size: 10px;

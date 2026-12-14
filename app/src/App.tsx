@@ -1,6 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import MainView, { type Theme } from './MainView';
 import { MIB, formatBytes, formatEta, formatSpeed, progressPct } from './format';
+import {
+  KINDS,
+  SORTS,
+  clock,
+  groupByDay,
+  kindOf,
+  libraryStats,
+  queueLines,
+  queueSchedule,
+  sortDownloads,
+  type Kind,
+  type Sort,
+} from './library';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
@@ -127,6 +140,9 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [filter, setFilter] = useState<'all' | DownloadStatus>('all');
   const [query, setQuery] = useState('');
+  // The telemetry view's own library filter and order; the main view keeps its own.
+  const [tKind, setTKind] = useState<Kind | 'all'>('all');
+  const [tSort, setTSort] = useState<Sort>('newest');
 
   // Add / Batch / Grabber modal state
   // `?add=1` (with ?mock=1) opens this dialog on boot so the design can be
@@ -475,13 +491,16 @@ export default function App() {
   );
 
   const filteredDownloads = useMemo(() => {
-    return snapshot.downloads.filter((d) => {
+    const list = snapshot.downloads.filter((d) => {
       if (d.id in pendingRemovals) return false;
       if (filter !== 'all' && d.status !== filter) return false;
+      if (tKind !== 'all' && kindOf(d) !== tKind) return false;
       if (query && !d.filename.toLowerCase().includes(query.toLowerCase())) return false;
       return true;
     });
-  }, [snapshot.downloads, filter, query, pendingRemovals]);
+    return sortDownloads(list, tSort);
+  }, [snapshot.downloads, filter, tKind, tSort, query, pendingRemovals]);
+  const tGroups = useMemo(() => groupByDay(filteredDownloads, tSort), [filteredDownloads, tSort]);
 
   // Dialogs follow the chosen theme in the main view; over telemetry they stay dark.
   const dialogTheme: Theme = view === 'main' ? theme : 'dark';
@@ -490,6 +509,18 @@ export default function App() {
     () => snapshot.downloads.filter((d) => !(d.id in pendingRemovals)),
     [snapshot.downloads, pendingRemovals]
   );
+
+  const library = useMemo(() => libraryStats(visibleDownloads), [visibleDownloads]);
+  const queueHeld = !!snapshot.queueHeld;
+  const schedule = queueSchedule(snapshot);
+  const tQueueLine = useMemo(
+    () => queueLines(visibleDownloads, schedule, queueHeld),
+    [visibleDownloads, schedule.open, schedule.start, queueHeld]
+  );
+  const anyActive = visibleDownloads.some((d) => d.status === 'active');
+  const anyPaused = visibleDownloads.some((d) => d.status === 'paused');
+  const finishedCount = visibleDownloads.filter((d) => d.status === 'completed').length;
+  const waitingCount = visibleDownloads.filter((d) => d.status === 'queued').length;
 
   const selected = useMemo(() => {
     const visible = snapshot.downloads.filter((d) => !(d.id in pendingRemovals));
@@ -817,6 +848,25 @@ export default function App() {
     }
   }
 
+  useEffect(() => {
+    if (view !== 'telemetry' || showAdd || showSettings || showPalette) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      if (el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA' || el?.tagName === 'SELECT' || el?.isContentEditable) return;
+      if ((e.key === 'h' || e.key === 'H') && !e.shiftKey) {
+        e.preventDefault();
+        setQueueHeld(!queueHeld);
+      } else if (e.key === ' ' && e.shiftKey) {
+        e.preventDefault();
+        if (anyActive) pauseAll();
+        else if (anyPaused) resumeAll();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   async function pauseAll() {
     await invoke('pause_all').catch((e) => fail('Pausing everything', e));
   }
@@ -985,16 +1035,19 @@ export default function App() {
             CALL · {callModeLabel}
             {snapshot.detectedCallApp ? ` (${snapshot.detectedCallApp})` : ''}
           </button>
-          <button
-            onClick={() =>
-              invoke('pause_all')
-                .then(() => notify('info', 'All downloads paused'))
-                .catch((e) => fail('Pausing everything', e))
-            }
-            className="k-btn"
-          >
-            PAUSE ALL
-          </button>
+          {anyActive || !anyPaused ? (
+            <button
+              onClick={() => pauseAll().then(() => anyActive && notify('info', 'All downloads paused'))}
+              className="k-btn"
+              title="Pause every download (⇧Space)"
+            >
+              ❚❚ PAUSE ALL
+            </button>
+          ) : (
+            <button onClick={resumeAll} className="k-btn" data-on="true" title="Resume every paused download (⇧Space)">
+              ▶ RESUME ALL
+            </button>
+          )}
           <button
             onClick={() => {
               setStreamProbe(null);
@@ -1070,9 +1123,95 @@ export default function App() {
                 </button>
               ))}
             </nav>
+
+            <div className="k-side__label k-side__label--row mt-4">
+              <span>Library</span>
+              <span>{formatBytes(library.bytes)}</span>
+            </div>
+            {library.bytes > 0 && (
+              <div
+                className="k-strip"
+                role="img"
+                aria-label={library.stats.map((k) => `${k.label} ${formatBytes(k.bytes)}`).join(', ')}
+              >
+                {library.stats.map((k) => (
+                  <span
+                    key={k.id}
+                    data-k={k.id}
+                    data-dim={tKind !== 'all' && tKind !== k.id ? 'true' : undefined}
+                    style={{ flexGrow: Math.max(k.bytes, library.bytes * 0.01) }}
+                  />
+                ))}
+              </div>
+            )}
+            <nav className="space-y-0.5" aria-label="File types">
+              {KINDS.filter((k) => library.stats.some((s) => s.id === k.id)).map((k) => {
+                const st = library.stats.find((s) => s.id === k.id)!;
+                return (
+                  <button
+                    key={k.id}
+                    onClick={() => setTKind(tKind === k.id ? 'all' : k.id)}
+                    className="k-filter k-filter--kind"
+                    data-k={k.id}
+                    data-active={tKind === k.id}
+                    aria-pressed={tKind === k.id}
+                    title={`${k.label}: ${st.count} · ${formatBytes(st.bytes)}`}
+                  >
+                    <span className="k-filter__dot" />
+                    <span className="k-filter__name">{k.label}</span>
+                    <span className="k-filter__size">{formatBytes(st.bytes)}</span>
+                  </button>
+                );
+              })}
+            </nav>
           </div>
 
           <div className="k-health">
+            <div className="k-health__row" title="Queued downloads start oldest first, inside the active hours">
+              <span>SCHEDULER</span>
+              <span
+                className="k-health__val"
+                data-tone={queueHeld || !schedule.open ? 'warn' : 'good'}
+              >
+                <span className="k-dot" />
+                {queueHeld ? 'held' : schedule.open ? 'open' : `opens ${String(schedule.start).padStart(2, '0')}:00`}
+              </span>
+            </div>
+            <div className="k-health__row">
+              <span>WAITING</span>
+              <span className="k-health__val">
+                {waitingCount} · {snapshot.queueConfig.maxConcurrentDownloads} at once
+              </span>
+            </div>
+            <div className="k-health__row">
+              <span>HOURS</span>
+              <span className="k-health__val">
+                {snapshot.queueConfig.scheduleStartHour === null || snapshot.queueConfig.scheduleEndHour === null
+                  ? 'any time'
+                  : `${String(snapshot.queueConfig.scheduleStartHour).padStart(2, '0')}–${String(snapshot.queueConfig.scheduleEndHour).padStart(2, '0')}`}
+              </span>
+            </div>
+            <button
+              onClick={() => setQueueHeld(!queueHeld)}
+              className="k-btn w-full justify-center"
+              data-tone={queueHeld ? 'warn' : undefined}
+              role="switch"
+              aria-checked={queueHeld}
+              title={queueHeld ? 'Release the queue: waiting downloads start (H)' : 'Hold the queue: nothing new starts; running downloads carry on (H)'}
+            >
+              <span className="k-dot" style={{ opacity: queueHeld ? 1 : 0.25 }} />
+              {queueHeld ? 'Queue held · release' : 'Hold queue'}
+            </button>
+            {finishedCount > 0 && (
+              <button
+                onClick={clearFinished}
+                className="k-btn k-btn--dashed w-full justify-center"
+                title="Takes them off the list. The files stay on disk."
+              >
+                Clear {finishedCount} finished
+              </button>
+            )}
+            <div className="k-health__sep" />
             <div className="k-health__row">
               <span>WORK-STEAL</span>
               <span className="k-health__val" data-tone={stolenCount > 0 ? 'warn' : undefined}>
@@ -1150,13 +1289,51 @@ export default function App() {
 
         {/* Queue */}
         <main className="k-rows">
+          {visibleDownloads.length > 0 && (
+            <div className="k-listbar">
+              <span>
+                {filteredDownloads.length} shown
+                {tKind !== 'all' && (
+                  <button className="k-listbar__chip" onClick={() => setTKind('all')} title="Show every type">
+                    {KINDS.find((k) => k.id === tKind)?.label} ✕
+                  </button>
+                )}
+              </span>
+              <label className="k-listbar__sort">
+                <span>SORT</span>
+                <select value={tSort} onChange={(e) => setTSort(e.target.value as Sort)} aria-label="Sort downloads">
+                  {SORTS.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
           {filteredDownloads.length === 0 ? (
             <div className="k-empty">
-              Nothing here yet. Drop a link anywhere, or hit <b>+ Add download</b> for HTTP files,
-              YouTube/HLS streams and magnets.
+              {visibleDownloads.length > 0 ? (
+                <>No downloads match this filter.</>
+              ) : (
+                <>
+                  Nothing here yet. Drop a link anywhere, or hit <b>+ Add download</b> for HTTP files,
+                  YouTube/HLS streams and magnets.
+                </>
+              )}
             </div>
           ) : (
-            filteredDownloads.map((d) => {
+            tGroups.map((g) => (
+            <div key={g.key} className="k-group" role="group" aria-label={g.label ?? 'Downloads'}>
+            {g.label && (
+              <div className="k-day">
+                <span>{g.label}</span>
+                <span>
+                  {g.rows.length} · {formatBytes(g.rows.reduce((n, d) => n + (d.totalBytes ?? d.downloadedBytes), 0))}
+                </span>
+              </div>
+            )}
+            {g.rows.map((d) => {
               const pct = progressPct(d);
               const isFailed = d.status === 'failed';
               return (
@@ -1175,9 +1352,23 @@ export default function App() {
                     <div className="ml-auto flex items-center gap-2 shrink-0">
                       <span
                         className="k-row__speed"
-                        data-state={d.status === 'active' ? 'live' : isFailed ? 'failed' : 'idle'}
+                        data-state={
+                          d.status === 'active'
+                            ? 'live'
+                            : isFailed
+                              ? 'failed'
+                              : d.status === 'queued' && (queueHeld || !schedule.open)
+                                ? 'held'
+                                : 'idle'
+                        }
                       >
-                        {d.status === 'active' ? formatSpeed(d.speedBps) : d.status}
+                        {d.status === 'active'
+                          ? formatSpeed(d.speedBps)
+                          : d.status === 'queued'
+                            ? (tQueueLine[d.id] ?? d.status)
+                            : d.status === 'completed'
+                              ? `done ${clock(d.updatedAt)}`
+                              : d.status}
                       </span>
                       {d.status !== 'completed' ? (
                         <button
@@ -1282,7 +1473,9 @@ export default function App() {
                   </div>
                 </div>
               );
-            })
+            })}
+            </div>
+            ))
           )}
         </main>
 

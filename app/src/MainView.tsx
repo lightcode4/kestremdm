@@ -1,6 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
 import type { DownloadStatus, DownloadTask, TelemetrySnapshot } from './types';
 import { formatBytes, formatEta, formatSpeed, progressPct } from './format';
+import {
+  KINDS,
+  SORTS,
+  clock,
+  groupByDay,
+  kindOf,
+  libraryStats,
+  queueLines,
+  queueSchedule,
+  sortDownloads,
+  type Kind,
+  type Sort,
+} from './library';
 
 /* The everyday view: one list, one command bar, nothing that needs reading
    twice. Everything about *why* a transfer behaves the way it does lives in
@@ -16,81 +29,6 @@ const FILTERS: { id: Filter; label: string; match: (s: DownloadStatus) => boolea
   { id: 'done', label: 'Done', match: (s) => s === 'completed' },
   { id: 'failed', label: 'Failed', match: (s) => s === 'failed' },
 ];
-
-/* What a download is, by extension: the library rail groups by this. */
-type Kind = 'video' | 'music' | 'archives' | 'apps' | 'documents' | 'images' | 'other';
-const KINDS: { id: Kind; label: string; exts: string[] }[] = [
-  { id: 'video', label: 'Video', exts: ['mp4', 'mkv', 'webm', 'mov', 'avi', 'm4v', 'flv', 'wmv', 'ts', 'm2ts'] },
-  { id: 'music', label: 'Music', exts: ['mp3', 'flac', 'wav', 'm4a', 'ogg', 'opus', 'aac', 'aiff'] },
-  { id: 'archives', label: 'Archives', exts: ['zip', 'rar', '7z', 'gz', 'tgz', 'xz', 'tar', 'bz2', 'zst'] },
-  { id: 'apps', label: 'Apps & ISOs', exts: ['exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'apk', 'appimage', 'iso', 'img'] },
-  { id: 'documents', label: 'Documents', exts: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'epub', 'md', 'csv', 'odt', 'rtf'] },
-  { id: 'images', label: 'Images', exts: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'heic', 'avif', 'tiff'] },
-  { id: 'other', label: 'Other', exts: [] },
-];
-
-function kindOf(d: DownloadTask): Kind {
-  const ext = d.filename.split('.').pop()?.toLowerCase() ?? '';
-  const k = KINDS.find((x) => x.exts.includes(ext));
-  if (k) return k.id;
-  return d.kind === 'stream' ? 'video' : 'other';
-}
-
-/** Bytes a download holds on disk right now. */
-function bytesOf(d: DownloadTask): number {
-  return d.status === 'completed' ? (d.totalBytes ?? d.downloadedBytes) : d.downloadedBytes;
-}
-
-type Sort = 'newest' | 'oldest' | 'name' | 'size';
-const SORTS: { id: Sort; label: string }[] = [
-  { id: 'newest', label: 'Newest first' },
-  { id: 'oldest', label: 'Oldest first' },
-  { id: 'name', label: 'Name' },
-  { id: 'size', label: 'Largest first' },
-];
-
-const pad2 = (n: number) => String(n).padStart(2, '0');
-
-/** Active hours, as the engine reads them: local time, end hour exclusive, may wrap past midnight. */
-function scheduleState(start: number | null, end: number | null) {
-  if (start === null || end === null) return { open: true, text: 'Runs any time', start: null };
-  const h = new Date().getHours();
-  const open = start <= end ? h >= start && h < end : h >= start || h < end;
-  return {
-    open,
-    text: `Runs ${pad2(start)}:00–${pad2(end)}:00${open ? '' : ` · starts at ${pad2(start)}:00`}`,
-    start,
-  };
-}
-
-function ordinal(n: number): string {
-  const s = n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th';
-  return `${n}${s}`;
-}
-
-function dayKey(iso: string): string {
-  const d = new Date(iso);
-  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-}
-
-function dayLabel(iso: string): string {
-  const d = new Date(iso);
-  const today = new Date();
-  const yesterday = new Date();
-  yesterday.setDate(today.getDate() - 1);
-  if (dayKey(iso) === dayKey(today.toISOString())) return 'Today';
-  if (dayKey(iso) === dayKey(yesterday.toISOString())) return 'Yesterday';
-  return d.toLocaleDateString(undefined, {
-    weekday: 'short',
-    day: 'numeric',
-    month: 'short',
-    year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric',
-  });
-}
-
-function clock(iso: string): string {
-  return new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-}
 
 export function isDownloadLink(text: string): boolean {
   const t = text.trim();
@@ -145,17 +83,7 @@ export default function MainView(p: Props) {
     return c;
   }, [p.downloads]);
 
-  const library = useMemo(() => {
-    const stats = KINDS.map((k) => ({ ...k, count: 0, bytes: 0 }));
-    let bytes = 0;
-    for (const d of p.downloads) {
-      const s = stats.find((x) => x.id === kindOf(d))!;
-      s.count += 1;
-      s.bytes += bytesOf(d);
-      bytes += bytesOf(d);
-    }
-    return { stats: stats.filter((s) => s.count > 0), bytes };
-  }, [p.downloads]);
+  const library = useMemo(() => libraryStats(p.downloads), [p.downloads]);
 
   const rows = useMemo(() => {
     const f = FILTERS.find((x) => x.id === filter)!;
@@ -165,48 +93,18 @@ export default function MainView(p: Props) {
         (kind === 'all' || kindOf(d) === kind) &&
         (!q || d.filename.toLowerCase().includes(q) || d.host.toLowerCase().includes(q))
     );
-    const by: Record<Sort, (a: DownloadTask, b: DownloadTask) => number> = {
-      newest: (a, b) => b.createdAt.localeCompare(a.createdAt),
-      oldest: (a, b) => a.createdAt.localeCompare(b.createdAt),
-      name: (a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true, sensitivity: 'base' }),
-      size: (a, b) => (b.totalBytes ?? b.downloadedBytes) - (a.totalBytes ?? a.downloadedBytes),
-    };
-    return [...list].sort(by[sort]);
+    return sortDownloads(list, sort);
   }, [p.downloads, filter, kind, q, sort]);
 
   // Days only make sense as headings while the list is in date order.
-  const groups = useMemo(() => {
-    if (sort !== 'newest' && sort !== 'oldest') return [{ key: 'all', label: null as string | null, rows }];
-    const out: { key: string; label: string | null; rows: DownloadTask[] }[] = [];
-    for (const d of rows) {
-      const key = dayKey(d.createdAt);
-      if (out.length === 0 || out[out.length - 1].key !== key) out.push({ key, label: dayLabel(d.createdAt), rows: [] });
-      out[out.length - 1].rows.push(d);
-    }
-    return out;
-  }, [rows, sort]);
+  const groups = useMemo(() => groupByDay(rows, sort), [rows, sort]);
 
-  // Where each queued download stands. The engine starts them oldest first (skipping a
-  // server that is already at its limit), and only inside the active hours.
-  const schedule = scheduleState(
-    p.snapshot.queueConfig.scheduleStartHour,
-    p.snapshot.queueConfig.scheduleEndHour
-  );
+  const schedule = queueSchedule(p.snapshot);
   const held = !!p.snapshot.queueHeld;
-  const queueLine = useMemo(() => {
-    const line: Record<string, string> = {};
-    p.downloads
-      .filter((d) => d.status === 'queued')
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .forEach((d, i) => {
-        line[d.id] = held
-          ? `Held · ${i === 0 ? 'next' : ordinal(i + 1)}`
-          : !schedule.open && schedule.start !== null
-            ? `Starts ${pad2(schedule.start)}:00`
-            : i === 0 ? 'Next' : `${ordinal(i + 1)} in line`;
-      });
-    return line;
-  }, [p.downloads, schedule.open, schedule.start, held]);
+  const queueLine = useMemo(
+    () => queueLines(p.downloads, schedule, held),
+    [p.downloads, schedule.open, schedule.start, held]
+  );
 
   const current = rows.find((r) => r.id === p.selectedId) ?? null;
   const setCursor = p.onSelect;
