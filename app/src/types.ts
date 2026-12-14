@@ -47,6 +47,16 @@ export interface GrabbedLink {
   category: string;
 }
 
+export interface UrlProbeResult {
+  url: string;
+  filename: string;
+  host: string;
+  totalBytes: number | null;
+  resumable: boolean;
+  contentType: string | null;
+  isStream: boolean;
+}
+
 export interface UpdateCheckResult {
   currentVersion: string;
   latestVersion: string;
@@ -114,10 +124,13 @@ export interface TelemetrySnapshot {
   activeDownloads: number;
   activeSockets: number;
   speedLimitBps: number | null;
+  userSpeedLimitBps: number | null;
   callMode: boolean;
   autoCallMode: boolean;
   detectedCallApp: string | null;
   bridgePort: number;
+  bridgeListening: boolean;
+  bridgeError: string | null;
   bridgeToken: string;
   sidecars: SidecarStatus;
   queueConfig: QueueConfig;

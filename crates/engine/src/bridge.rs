@@ -1,4 +1,4 @@
-use crate::models::AddDownloadRequest;
+use crate::models::{AddDownloadRequest, BridgeStatus};
 use crate::DownloadEngine;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -47,9 +47,20 @@ pub fn spawn_daemon_server(engine: DownloadEngine, bind_host: String, port: u16,
 fn spawn_http_server(engine: DownloadEngine, bind_host: String, port: u16, token: String) {
     tokio::spawn(async move {
         let addr = format!("{bind_host}:{port}");
-        let Ok(listener) = TcpListener::bind(&addr).await else {
-            return;
+        let listener = match TcpListener::bind(&addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                let reason = if e.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("port {port} is already in use (another KestremDM instance?)")
+                } else {
+                    format!("could not listen on {addr}: {e}")
+                };
+                eprintln!("[KestremDM] bridge: {reason}");
+                engine.set_bridge_status(BridgeStatus::Failed(reason));
+                return;
+            }
         };
+        engine.set_bridge_status(BridgeStatus::Listening);
 
         loop {
             if let Ok((stream, _)) = listener.accept().await {

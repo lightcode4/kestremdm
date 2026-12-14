@@ -12,6 +12,7 @@ import type {
   StreamProbeResult,
   TelemetrySnapshot,
   UpdateCheckResult,
+  UrlProbeResult,
 } from './types';
 
 function formatBytes(bytes: number): string {
@@ -43,15 +44,46 @@ function looksLikeStream(url: string): boolean {
   );
 }
 
+const MIB = 1024 * 1024;
+const UNDO_WINDOW_MS = 6000;
+const HOURS = Array.from({ length: 24 }, (_, h) => h);
+
+function newRule(defaultDir: string): RoutingRule {
+  return {
+    id: typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `rule-${Date.now()}`,
+    name: 'New rule',
+    enabled: true,
+    domainContains: null,
+    extensions: [],
+    destinationDir: defaultDir,
+    autoExtract: false,
+    trashArchive: false,
+    postCommand: null,
+  };
+}
+
+/** Problems that would make a rule silently never match or misroute. Empty array = valid. */
+function ruleProblems(rule: RoutingRule): string[] {
+  const out: string[] = [];
+  if (!rule.name.trim()) out.push('needs a name');
+  if (!rule.destinationDir.trim()) out.push('needs a destination folder');
+  if (rule.extensions.length === 0 && !(rule.domainContains ?? '').trim())
+    out.push('needs file types or a domain, otherwise it never matches');
+  return out;
+}
+
 const EMPTY_SNAPSHOT: TelemetrySnapshot = {
   totalSpeedBps: 0,
   activeDownloads: 0,
   activeSockets: 0,
   speedLimitBps: null,
+  userSpeedLimitBps: null,
   callMode: false,
   autoCallMode: false,
   detectedCallApp: null,
   bridgePort: 9420,
+  bridgeListening: false,
+  bridgeError: null,
   bridgeToken: '',
   sidecars: { ytDlpAvailable: false, ffmpegAvailable: false, torrentBackend: null },
   queueConfig: {
@@ -96,11 +128,26 @@ export default function App() {
   const lastClipRef = useRef<string>('');
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
 
+  // Single error channel: nothing in this app fails silently
+  const [toast, setToast] = useState<{ tone: 'error' | 'info'; text: string } | null>(null);
+  const toastTimer = useRef<number | undefined>(undefined);
+  const [toastAction, setToastAction] = useState<{ label: string; run: () => void } | null>(null);
+
+  // Removal is deferred so it can be undone: id -> pending timer + whether it was running
+  const [pendingRemovals, setPendingRemovals] = useState<Record<string, boolean>>({});
+  const removalTimers = useRef<Record<string, number>>({});
+
+  // Pre-flight probe — know size / resumability / type before queueing
+  const [preflight, setPreflight] = useState<UrlProbeResult | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [expectedHash, setExpectedHash] = useState('');
+
   // Rules, Queue & RSS modal state
   const [showSettings, setShowSettings] = useState(false);
   const [editRules, setEditRules] = useState<RoutingRule[]>([]);
   const [editQueue, setEditQueue] = useState<QueueConfig>(EMPTY_SNAPSHOT.queueConfig);
   const [editFeeds, setEditFeeds] = useState<RssFeed[]>([]);
+  const [editSpeedCap, setEditSpeedCap] = useState('');
   const [newFeedUrl, setNewFeedUrl] = useState('');
   const [newFeedFilter, setNewFeedFilter] = useState('');
 
@@ -154,7 +201,10 @@ export default function App() {
       .then((res) => {
         if (res.updateAvailable) setUpdateInfo(res);
       })
-      .catch(() => {});
+      .catch((e) => {
+        // Offline or GitHub unreachable: not worth interrupting the user over
+        console.warn('Update check failed:', e);
+      });
   }, []);
 
   // Opt-in Smart Clipboard Watcher
@@ -198,6 +248,36 @@ export default function App() {
       .catch(() => setDuplicateTask(null));
   }, [newUrl, showAdd]);
 
+  // Pre-flight probe: debounce, then ask the server what this file actually is
+  useEffect(() => {
+    const trimmed = newUrl.trim();
+    if (!showAdd || addMode !== 'single' || !/^https?:\/\//i.test(trimmed)) {
+      setPreflight(null);
+      setProbing(false);
+      return;
+    }
+    let cancelled = false;
+    setPreflight(null);
+    setProbing(true);
+    const timer = window.setTimeout(() => {
+      invoke<UrlProbeResult>('probe_url', { url: trimmed })
+        .then((res) => {
+          if (!cancelled) setPreflight(res);
+        })
+        .catch(() => {
+          // Probe is advisory only — a failure here must not block the download
+        })
+        .finally(() => {
+          if (!cancelled) setProbing(false);
+        });
+    }, 450);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      setProbing(false);
+    };
+  }, [newUrl, showAdd, addMode]);
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
 
@@ -206,7 +286,7 @@ export default function App() {
         setSnapshot(snap);
         if (snap.downloads.length > 0) setSelectedId(snap.downloads[0].id);
       })
-      .catch(() => {});
+      .catch((e) => fail('Loading the queue', e));
 
     listen<TelemetrySnapshot>('telemetry:update', (event) => {
       const snap = event.payload;
@@ -216,7 +296,7 @@ export default function App() {
       .then((fn) => {
         unlisten = fn;
       })
-      .catch(() => {});
+      .catch((e) => fail('Subscribing to live updates', e));
 
     return () => {
       if (unlisten) unlisten();
@@ -254,18 +334,53 @@ export default function App() {
     ctx.stroke();
   }, [history, snapshot.callMode]);
 
+  function notify(
+    tone: 'error' | 'info',
+    text: string,
+    action?: { label: string; run: () => void },
+    durationMs?: number
+  ) {
+    setToast({ tone, text });
+    setToastAction(action ?? null);
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(
+      () => {
+        setToast(null);
+        setToastAction(null);
+      },
+      durationMs ?? (tone === 'error' ? 7000 : 3500)
+    );
+  }
+
+  function fail(action: string, e: unknown) {
+    const msg = typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
+    notify('error', `${action} failed — ${msg}`);
+  }
+
+  const callModeLabel: 'OFF' | 'AUTO' | 'FORCE' = snapshot.callMode
+    ? 'FORCE'
+    : snapshot.autoCallMode
+      ? 'AUTO'
+      : 'OFF';
+
+  const stolenCount = useMemo(
+    () => snapshot.downloads.reduce((n, d) => n + d.segments.filter((s) => s.stolen).length, 0),
+    [snapshot.downloads]
+  );
+
   const filteredDownloads = useMemo(() => {
     return snapshot.downloads.filter((d) => {
+      if (d.id in pendingRemovals) return false;
       if (filter !== 'all' && d.status !== filter) return false;
       if (query && !d.filename.toLowerCase().includes(query.toLowerCase())) return false;
       return true;
     });
-  }, [snapshot.downloads, filter, query]);
+  }, [snapshot.downloads, filter, query, pendingRemovals]);
 
-  const selected = useMemo(
-    () => snapshot.downloads.find((d) => d.id === selectedId) ?? snapshot.downloads[0] ?? null,
-    [snapshot.downloads, selectedId]
-  );
+  const selected = useMemo(() => {
+    const visible = snapshot.downloads.filter((d) => !(d.id in pendingRemovals));
+    return visible.find((d) => d.id === selectedId) ?? visible[0] ?? null;
+  }, [snapshot.downloads, selectedId, pendingRemovals]);
 
   async function handleProbeStream() {
     if (!newUrl.trim()) return;
@@ -340,20 +455,26 @@ export default function App() {
             url: newUrl.trim(),
             mirrors,
             segments: newSegments,
-            filename: streamProbe ? `${streamProbe.title}.mp4` : undefined,
-            formatId: selectedFormatId ?? undefined,
+            destinationDir: null,
+            filename: streamProbe ? `${streamProbe.title}.mp4` : null,
+            formatId: selectedFormatId ?? null,
+            expectedSha256: expectedHash.trim() ? expectedHash.trim().toLowerCase() : null,
+            stream: false,
             headers: {},
           },
         });
         setSelectedId(task.id);
         setNewUrl('');
         setMirrorsText('');
+        setExpectedHash('');
+        setPreflight(null);
         setDuplicateTask(null);
         setStreamProbe(null);
         setSelectedFormatId(null);
         setShowAdd(false);
       }
     } catch (e) {
+      // The add form is open, so the error is shown inline there instead of a second toast
       setErrorMsg(String(e));
     }
   }
@@ -362,14 +483,44 @@ export default function App() {
     setEditRules(snapshot.rules.map((r) => ({ ...r })));
     setEditQueue({ ...snapshot.queueConfig });
     setEditFeeds((snapshot.rssFeeds ?? []).map((f) => ({ ...f })));
+    setEditSpeedCap(
+      snapshot.userSpeedLimitBps ? String(+(snapshot.userSpeedLimitBps / MIB).toFixed(2)) : ''
+    );
     setShowSettings(true);
   }
 
+  const speedCapInvalid =
+    editSpeedCap.trim() !== '' && !(Number(editSpeedCap) > 0 && Number.isFinite(Number(editSpeedCap)));
+  const scheduleInvalid =
+    (editQueue.scheduleStartHour === null) !== (editQueue.scheduleEndHour === null) ||
+    (editQueue.scheduleStartHour !== null && editQueue.scheduleStartHour === editQueue.scheduleEndHour);
+  const invalidRules = editRules.filter((r) => ruleProblems(r).length > 0);
+
   async function handleSaveSettings() {
-    await invoke('save_rules', { rules: editRules }).catch(() => {});
-    await invoke('set_queue_config', { config: editQueue }).catch(() => {});
-    await invoke('save_rss_feeds', { feeds: editFeeds }).catch(() => {});
+    if (speedCapInvalid || scheduleInvalid || invalidRules.length > 0) {
+      notify('error', 'Fix the highlighted fields before saving.');
+      return;
+    }
+    const failures: string[] = [];
+    const capBps = editSpeedCap.trim() ? Math.round(Number(editSpeedCap) * MIB) : null;
+    await invoke('set_speed_limit', { bps: capBps }).catch((e) =>
+      failures.push(`speed limit (${String(e)})`)
+    );
+    await invoke('save_rules', { rules: editRules }).catch((e) =>
+      failures.push(`rules (${String(e)})`)
+    );
+    await invoke('set_queue_config', { config: editQueue }).catch((e) =>
+      failures.push(`queue (${String(e)})`)
+    );
+    await invoke('save_rss_feeds', { feeds: editFeeds }).catch((e) =>
+      failures.push(`feeds (${String(e)})`)
+    );
+    if (failures.length > 0) {
+      notify('error', `Could not save: ${failures.join(', ')}`);
+      return;
+    }
     setShowSettings(false);
+    notify('info', 'Settings saved');
   }
 
   function handleAddRssFeed() {
@@ -394,19 +545,31 @@ export default function App() {
     setNewFeedFilter('');
   }
 
-  async function toggleCallMode() {
-    await invoke('set_call_mode', { enabled: !snapshot.callMode }).catch(() => {});
-  }
-
-  async function toggleAutoCallMode() {
-    await invoke('set_auto_call_mode', { enabled: !snapshot.autoCallMode }).catch(() => {});
+  // One control, three states: OFF → AUTO → FORCE → OFF
+  async function cycleCallMode() {
+    try {
+      if (!snapshot.callMode && !snapshot.autoCallMode) {
+        await invoke('set_auto_call_mode', { enabled: true });
+        notify('info', 'Call Mode: AUTO — throttles only while Zoom/Meet/Discord is active');
+      } else if (snapshot.autoCallMode && !snapshot.callMode) {
+        await invoke('set_auto_call_mode', { enabled: false });
+        await invoke('set_call_mode', { enabled: true });
+        notify('info', 'Call Mode: FORCE — downloads throttled until you turn it off');
+      } else {
+        await invoke('set_call_mode', { enabled: false });
+        await invoke('set_auto_call_mode', { enabled: false });
+        notify('info', 'Call Mode: OFF — full speed on demand');
+      }
+    } catch (e) {
+      fail('Changing call mode', e);
+    }
   }
 
   async function toggleTask(task: DownloadTask) {
     if (task.status === 'active') {
-      await invoke('pause_download', { id: task.id }).catch(() => {});
+      await invoke('pause_download', { id: task.id }).catch((e) => fail('Pause', e));
     } else if (task.status === 'paused' || task.status === 'failed') {
-      await invoke('resume_download', { id: task.id }).catch(() => {});
+      await invoke('resume_download', { id: task.id }).catch((e) => fail('Resume', e));
     }
   }
 
@@ -418,21 +581,66 @@ export default function App() {
     });
   }
 
-  async function removeTask(id: string) {
-    await invoke('remove_download', { id }).catch(() => {});
+  // Hide now, pause if running, and only really remove after the undo window closes
+  async function removeTask(task: DownloadTask) {
+    const id = task.id;
+    const wasActive = task.status === 'active';
+    if (wasActive) {
+      await invoke('pause_download', { id }).catch(() => {
+        // Pausing is best-effort here; the real remove below pauses again
+      });
+    }
+    setPendingRemovals((p) => ({ ...p, [id]: wasActive }));
+    removalTimers.current[id] = window.setTimeout(async () => {
+      delete removalTimers.current[id];
+      try {
+        await invoke('remove_download', { id });
+      } catch (e) {
+        fail(`Removing ${task.filename}`, e);
+      } finally {
+        setPendingRemovals((p) => {
+          const next = { ...p };
+          delete next[id];
+          return next;
+        });
+      }
+    }, UNDO_WINDOW_MS);
+
+    notify(
+      'info',
+      `Removed ${task.filename} from the queue`,
+      {
+        label: 'Undo',
+        run: () => {
+          window.clearTimeout(removalTimers.current[id]);
+          delete removalTimers.current[id];
+          setPendingRemovals((p) => {
+            const next = { ...p };
+            delete next[id];
+            return next;
+          });
+          if (wasActive) {
+            invoke('resume_download', { id }).catch((e) => fail('Resuming after undo', e));
+          }
+        },
+      },
+      UNDO_WINDOW_MS
+    );
   }
 
   async function revealFile(path: string) {
-    await invoke('reveal_in_folder', { path }).catch(() => {});
+    await invoke('reveal_in_folder', { path }).catch((e) => fail('Revealing in folder', e));
   }
 
   async function openDownloadedFile(path: string) {
-    await invoke('open_file', { path }).catch(() => {});
+    await invoke('open_file', { path }).catch((e) => fail('Opening file', e));
   }
 
   async function handleRefreshUrl(id: string) {
     if (!refreshUrlInput.trim()) return;
-    await invoke('refresh_download_url', { id, newUrl: refreshUrlInput.trim() }).catch(() => {});
+    await invoke('refresh_download_url', { id, newUrl: refreshUrlInput.trim() }).catch((e) =>
+      fail('Resuming with new URL', e)
+    );
     setRefreshUrlInput('');
   }
 
@@ -462,7 +670,7 @@ export default function App() {
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
-      className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100 select-none relative"
+      className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100 relative"
     >
       {dragging && (
         <div className="fixed inset-0 bg-zinc-950/85 border-2 border-dashed border-cyan-400 z-50 flex items-center justify-center pointer-events-none">
@@ -472,7 +680,7 @@ export default function App() {
         </div>
       )}
       {/* Header */}
-      <header className="border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5 flex items-center justify-between gap-3">
+      <header className="border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5 flex items-center justify-between gap-3 select-none">
         <div className="flex items-center gap-3">
           <img
             src="/kestrel-icon.png"
@@ -480,9 +688,6 @@ export default function App() {
             className="h-6 w-6 rounded-md border border-zinc-700/80"
           />
           <span className="font-semibold text-sm tracking-tight">KestremDM</span>
-          <span className="font-mono text-xs px-1.5 py-0.5 rounded border border-zinc-800 text-zinc-400">
-            TELEMETRY PRO
-          </span>
           {updateInfo?.updateAvailable && (
             <button
               onClick={() => openDownloadedFile(updateInfo.releaseUrl)}
@@ -517,30 +722,25 @@ export default function App() {
             RULES & QUEUE
           </button>
           <button
-            onClick={toggleAutoCallMode}
-            title="Automatically throttle when Zoom, Meet, Discord, or FaceTime is active"
+            onClick={cycleCallMode}
+            title="Throttle downloads during calls — click to cycle OFF → AUTO (detect Zoom/Meet/Discord) → FORCE (always throttled)"
             className={`px-2.5 py-1 rounded border font-mono cursor-pointer transition ${
-              snapshot.autoCallMode
-                ? snapshot.detectedCallApp
-                  ? 'border-amber-400 text-amber-400 bg-amber-400/15'
-                  : 'border-emerald-400/70 text-emerald-400 bg-emerald-400/10'
-                : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-emerald-400'
+              callModeLabel === 'FORCE'
+                ? 'border-amber-400 text-amber-400 bg-amber-400/15'
+                : callModeLabel === 'AUTO'
+                  ? 'border-emerald-400/70 text-emerald-400 bg-emerald-400/10'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-emerald-400'
             }`}
           >
-            AUTO CALL {snapshot.detectedCallApp ? `(${snapshot.detectedCallApp})` : snapshot.autoCallMode ? 'ON' : 'OFF'}
+            CALL · {callModeLabel}
+            {snapshot.detectedCallApp ? ` (${snapshot.detectedCallApp})` : ''}
           </button>
           <button
-            onClick={toggleCallMode}
-            className={`px-2.5 py-1 rounded border font-mono cursor-pointer transition ${
-              snapshot.callMode
-                ? 'border-amber-400 text-amber-400 bg-amber-400/10'
-                : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-amber-400'
-            }`}
-          >
-            CALL MODE {snapshot.callMode ? 'ON' : 'OFF'}
-          </button>
-          <button
-            onClick={() => invoke('pause_all').catch(() => {})}
+            onClick={() =>
+              invoke('pause_all')
+                .then(() => notify('info', 'All downloads paused'))
+                .catch((e) => fail('Pausing everything', e))
+            }
             className="px-2.5 py-1 rounded border border-zinc-800 bg-zinc-900 hover:border-cyan-400 font-mono cursor-pointer"
           >
             PAUSE ALL
@@ -563,7 +763,18 @@ export default function App() {
       <section className="border-b border-zinc-800 bg-zinc-900/40 px-4 py-3 grid grid-cols-12 gap-4 items-center">
         <div className="col-span-4 grid grid-cols-3 gap-2.5">
           <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950">
-            <div className="text-[11px] font-mono text-zinc-400">DOWNSTREAM</div>
+            <div className="flex justify-between text-[11px] font-mono text-zinc-400">
+              <span>DOWNSTREAM</span>
+              <button
+                onClick={openSettings}
+                title="Bandwidth cap — click to change"
+                className={`cursor-pointer hover:text-cyan-300 ${
+                  snapshot.speedLimitBps ? 'text-amber-400' : 'text-zinc-600'
+                }`}
+              >
+                {snapshot.speedLimitBps ? `cap ${formatSpeed(snapshot.speedLimitBps)}` : 'no cap'}
+              </button>
+            </div>
             <div className="text-base font-mono font-semibold tabular-nums text-cyan-400 mt-0.5">
               {formatSpeed(snapshot.totalSpeedBps)}
             </div>
@@ -589,9 +800,9 @@ export default function App() {
       {/* Main 3-Pane Workspace */}
       <div className="flex-1 grid grid-cols-12 min-h-0">
         {/* Sidebar */}
-        <aside className="col-span-2 border-r border-zinc-800 bg-zinc-900/40 p-3 flex flex-col justify-between gap-4">
+        <aside className="col-span-2 border-r border-zinc-800 bg-zinc-900/40 p-3 flex flex-col justify-between gap-4 min-h-0 overflow-y-auto">
           <nav className="space-y-1 text-xs">
-            {(['all', 'active', 'queued', 'paused', 'completed', 'failed'] as const).map(
+            {(['all', 'active', 'verifying', 'queued', 'paused', 'completed', 'failed'] as const).map(
               (status) => (
                 <button
                   key={status}
@@ -611,7 +822,9 @@ export default function App() {
           <div className="border-t border-zinc-800 pt-3 font-mono text-[11px] text-zinc-500 space-y-1.5">
             <div className="flex justify-between">
               <span>WORK-STEAL</span>
-              <span className="text-amber-400">AUTO</span>
+              <span className={stolenCount > 0 ? 'text-amber-400' : 'text-zinc-600'}>
+                {stolenCount > 0 ? `${stolenCount} STOLEN` : 'IDLE'}
+              </span>
             </div>
             <div className="flex justify-between">
               <span>yt-dlp</span>
@@ -629,10 +842,36 @@ export default function App() {
                 {snapshot.sidecars.torrentBackend ?? 'MISSING'}
               </span>
             </div>
-            <div className="flex justify-between">
+            <div
+              className="flex justify-between"
+              title={
+                snapshot.bridgeError
+                  ? `Browser extension can't reach the app: ${snapshot.bridgeError}`
+                  : snapshot.bridgeListening
+                    ? `Listening on 127.0.0.1:${snapshot.bridgePort}`
+                    : 'Bridge has not started'
+              }
+            >
               <span>EXT BRIDGE</span>
-              <span className="text-emerald-400">:{snapshot.bridgePort}</span>
+              <span
+                className={
+                  snapshot.bridgeListening
+                    ? 'text-emerald-400'
+                    : snapshot.bridgeError
+                      ? 'text-rose-400'
+                      : 'text-zinc-600'
+                }
+              >
+                {snapshot.bridgeListening
+                  ? `:${snapshot.bridgePort}`
+                  : snapshot.bridgeError
+                    ? 'DOWN'
+                    : 'STARTING'}
+              </span>
             </div>
+            {snapshot.bridgeError && (
+              <div className="text-rose-400/90 leading-snug select-text">{snapshot.bridgeError}</div>
+            )}
             <button
               onClick={() => setWatchClipboard((v) => !v)}
               className={`w-full py-1 rounded border cursor-pointer ${
@@ -720,10 +959,11 @@ export default function App() {
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          removeTask(d.id);
+                          removeTask(d);
                         }}
-                        title="Remove from queue"
-                        className="px-1.5 py-0.5 rounded border border-zinc-800 bg-zinc-950 font-mono text-[11px] text-zinc-500 hover:border-rose-400 hover:text-rose-400 cursor-pointer"
+                        title="Remove from queue (undoable)"
+                        aria-label={`Remove ${d.filename} from queue`}
+                        className="ml-3 px-1.5 py-0.5 rounded border border-zinc-800 bg-zinc-950 font-mono text-[11px] text-zinc-500 hover:border-rose-400 hover:text-rose-400 cursor-pointer"
                       >
                         ✕
                       </button>
@@ -731,7 +971,7 @@ export default function App() {
                   </div>
 
                   {/* Segmented Bar */}
-                  <div className="flex gap-[2px] mb-1.5">
+                  <div className="flex gap-[1px] mb-1.5">
                     {d.segments.map((s) => {
                       const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
                       const sp = s.completed
@@ -742,7 +982,7 @@ export default function App() {
                       return (
                         <div
                           key={s.index}
-                          className="flex-1 h-2 bg-zinc-900 rounded-[1px] overflow-hidden border border-zinc-800"
+                          className="flex-1 h-1.5 bg-zinc-900 overflow-hidden"
                         >
                           <div
                             className={`h-full ${
@@ -766,6 +1006,11 @@ export default function App() {
                       {d.segments.some((s) => s.stolen)
                         ? ` (${d.segments.filter((s) => s.stolen).length} stolen)`
                         : ''}
+                      {d.status !== 'completed' && (
+                        <span className={d.resumable ? 'text-zinc-500' : 'text-amber-500'}>
+                          {d.resumable ? ' · resumable' : ' · no-resume'}
+                        </span>
+                      )}
                     </span>
                     <span>
                       {formatBytes(d.downloadedBytes)} /{' '}
@@ -864,7 +1109,7 @@ export default function App() {
                     </span>
                   )}
                 </div>
-                <div className="break-all text-zinc-300">{selected.destination}</div>
+                <div className="break-words text-zinc-300">{selected.destination}</div>
                 {selected.mirrors && selected.mirrors.length > 0 && (
                   <>
                     <div className="text-zinc-500 pt-1">MIRROR POOL</div>
@@ -881,8 +1126,35 @@ export default function App() {
                   </>
                 )}
                 <div className="text-zinc-500 pt-1">SHA-256</div>
-                <div className="break-all text-emerald-400">
-                  {selected.sha256 ?? (selected.kind === 'http' ? 'Pending...' : 'N/A')}
+                <div
+                  className={`break-all ${
+                    !selected.sha256
+                      ? 'text-zinc-500'
+                      : selected.expectedSha256 && selected.sha256 !== selected.expectedSha256
+                        ? 'text-rose-400'
+                        : 'text-emerald-400'
+                  }`}
+                >
+                  {selected.sha256
+                    ? selected.expectedSha256 && selected.sha256 !== selected.expectedSha256
+                      ? `✗ mismatch · ${selected.sha256}`
+                      : selected.expectedSha256
+                        ? `✓ verified · ${selected.sha256}`
+                        : selected.sha256
+                    : selected.kind === 'http'
+                      ? 'pending…'
+                      : 'n/a'}
+                </div>
+                {selected.expectedSha256 && !selected.sha256 && (
+                  <div className="text-zinc-500 text-[11px]">
+                    expected {selected.expectedSha256.slice(0, 16)}…
+                  </div>
+                )}
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-zinc-500">RESUME</span>
+                  <span className={selected.resumable ? 'text-cyan-400' : 'text-amber-400'}>
+                    {selected.resumable ? 'SEGMENTED' : 'RESTART ONLY'}
+                  </span>
                 </div>
                 {selected.error && (
                   <div className="text-rose-400 pt-1">ERROR: {selected.error}</div>
@@ -1034,6 +1306,35 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="space-y-2">
+                    {probing && !preflight && (
+                      <div className="text-[11px] font-mono text-zinc-500">Probing server…</div>
+                    )}
+                    {preflight && (
+                      <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950 font-mono text-[11px] space-y-1">
+                        <div className="flex justify-between gap-3">
+                          <span className="text-zinc-500 shrink-0">FILE</span>
+                          <span className="text-zinc-200 truncate">{preflight.filename}</span>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <span className="text-zinc-500">SIZE</span>
+                          <span className="text-zinc-200 tabular-nums">
+                            {preflight.totalBytes ? formatBytes(preflight.totalBytes) : 'unknown'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <span className="text-zinc-500">RESUME</span>
+                          <span className={preflight.resumable ? 'text-cyan-400' : 'text-amber-400'}>
+                            {preflight.resumable ? 'SEGMENTED' : 'RESTART ONLY (no range support)'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <span className="text-zinc-500">TYPE</span>
+                          <span className="text-zinc-400 truncate">
+                            {preflight.contentType ?? 'unknown'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between text-xs font-mono">
                       <span className="text-zinc-400">SEGMENTS (AUTO WORK-STEAL)</span>
                       <select
@@ -1054,6 +1355,27 @@ export default function App() {
                       placeholder="Optional mirror URLs (one per line) for multi-mirror acceleration..."
                       className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px] focus:outline-none focus:border-cyan-400"
                     />
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-mono text-zinc-400">
+                        EXPECTED SHA-256 <span className="text-zinc-600">(optional · verified on completion)</span>
+                      </div>
+                      <input
+                        value={expectedHash}
+                        onChange={(e) => setExpectedHash(e.target.value)}
+                        placeholder="paste a 64-char hash to verify the finished file"
+                        spellCheck={false}
+                        className={`w-full bg-zinc-950 border rounded px-2 py-1.5 font-mono text-[11px] focus:outline-none ${
+                          expectedHash.trim() && !/^[a-fA-F0-9]{64}$/.test(expectedHash.trim())
+                            ? 'border-rose-400/70 focus:border-rose-400'
+                            : 'border-zinc-800 focus:border-cyan-400'
+                        }`}
+                      />
+                      {expectedHash.trim() && !/^[a-fA-F0-9]{64}$/.test(expectedHash.trim()) && (
+                        <div className="text-[11px] font-mono text-rose-400">
+                          Not a valid SHA-256 — needs exactly 64 hex characters.
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </>
@@ -1189,51 +1511,203 @@ export default function App() {
                   className="w-16 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-right"
                 />
               </label>
+              <label className="flex justify-between items-center gap-2">
+                <span className="text-zinc-400" title="Leave blank for unlimited. Call Mode can lower it temporarily.">
+                  SPEED CAP (MB/s)
+                </span>
+                <input
+                  value={editSpeedCap}
+                  onChange={(e) => setEditSpeedCap(e.target.value)}
+                  inputMode="decimal"
+                  placeholder="∞"
+                  aria-invalid={speedCapInvalid}
+                  className={`w-20 bg-zinc-900 border rounded px-2 py-1 text-right ${
+                    speedCapInvalid ? 'border-rose-400' : 'border-zinc-700'
+                  }`}
+                />
+              </label>
+              <div className="flex justify-between items-center gap-2">
+                <span className="text-zinc-400" title="Queued downloads only start inside this window. Active ones keep going.">
+                  ACTIVE HOURS
+                </span>
+                <span className="flex items-center gap-1">
+                  {(['scheduleStartHour', 'scheduleEndHour'] as const).map((key, i) => (
+                    <span key={key} className="flex items-center gap-1">
+                      {i === 1 && <span className="text-zinc-600">→</span>}
+                      <select
+                        aria-label={i === 0 ? 'Schedule start hour' : 'Schedule end hour'}
+                        value={editQueue[key] ?? ''}
+                        onChange={(e) =>
+                          setEditQueue({
+                            ...editQueue,
+                            [key]: e.target.value === '' ? null : Number(e.target.value),
+                          })
+                        }
+                        className={`bg-zinc-900 border rounded px-1 py-1 ${
+                          scheduleInvalid ? 'border-rose-400' : 'border-zinc-700'
+                        }`}
+                      >
+                        <option value="">any</option>
+                        {HOURS.map((h) => (
+                          <option key={h} value={h}>
+                            {String(h).padStart(2, '0')}:00
+                          </option>
+                        ))}
+                      </select>
+                    </span>
+                  ))}
+                </span>
+              </div>
+              {scheduleInvalid && (
+                <div className="col-span-2 text-rose-400 text-[11px]">
+                  Set both hours (and make them different), or set both to “any” to run around the clock.
+                </div>
+              )}
             </div>
 
             <div className="space-y-2">
-              <div className="text-[11px] font-mono text-zinc-400 uppercase">
-                Routing & Post-Download Pipelines
-              </div>
-              {editRules.map((rule, idx) => (
-                <div
-                  key={rule.id}
-                  className="border border-zinc-800 rounded p-2.5 bg-zinc-950 flex items-center justify-between gap-3 text-xs font-mono"
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-mono text-zinc-400 uppercase">
+                  Routing & Post-Download Pipelines
+                </span>
+                <button
+                  onClick={() =>
+                    setEditRules([...editRules, newRule(editRules[0]?.destinationDir ?? '')])
+                  }
+                  className="px-2 py-0.5 rounded border border-zinc-700 text-[11px] font-mono text-cyan-400 hover:border-cyan-400 cursor-pointer"
                 >
-                  <div className="min-w-0">
-                    <div className="text-zinc-200 font-semibold">{rule.name}</div>
-                    <div className="text-[11px] text-zinc-500 truncate">
-                      .{rule.extensions.join(', .')} → {rule.destinationDir}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-3 shrink-0 text-[11px]">
-                    <label className="flex items-center gap-1 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={rule.autoExtract}
-                        onChange={(e) => {
-                          const next = [...editRules];
-                          next[idx] = { ...rule, autoExtract: e.target.checked };
-                          setEditRules(next);
-                        }}
-                      />
-                      <span>Extract</span>
-                    </label>
-                    <label className="flex items-center gap-1 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={rule.enabled}
-                        onChange={(e) => {
-                          const next = [...editRules];
-                          next[idx] = { ...rule, enabled: e.target.checked };
-                          setEditRules(next);
-                        }}
-                      />
-                      <span>On</span>
-                    </label>
-                  </div>
+                  + Add Rule
+                </button>
+              </div>
+              {editRules.length === 0 && (
+                <div className="text-[11px] font-mono text-zinc-500">
+                  No rules. Downloads go to the default folder.
                 </div>
-              ))}
+              )}
+              {editRules.map((rule, idx) => {
+                const update = (patch: Partial<RoutingRule>) => {
+                  const next = [...editRules];
+                  next[idx] = { ...rule, ...patch };
+                  setEditRules(next);
+                };
+                const problems = ruleProblems(rule);
+                return (
+                  <div
+                    key={rule.id}
+                    className={`border rounded p-2.5 bg-zinc-950 space-y-2 text-xs font-mono ${
+                      problems.length ? 'border-rose-400/60' : 'border-zinc-800'
+                    } ${rule.enabled ? '' : 'opacity-60'}`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <input
+                        value={rule.name}
+                        onChange={(e) => update({ name: e.target.value })}
+                        aria-label="Rule name"
+                        className="flex-1 min-w-0 bg-transparent border-b border-transparent hover:border-zinc-700 focus:border-cyan-400 focus:outline-none text-zinc-200 font-semibold"
+                      />
+                      <label className="flex items-center gap-1 cursor-pointer text-[11px]">
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          onChange={(e) => update({ enabled: e.target.checked })}
+                        />
+                        <span>On</span>
+                      </label>
+                      <button
+                        onClick={() => setEditRules(editRules.filter((r) => r.id !== rule.id))}
+                        aria-label={`Delete rule ${rule.name}`}
+                        title="Delete rule (nothing is saved until you click Save Changes)"
+                        className="ml-2 text-zinc-500 hover:text-rose-400 cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 text-[11px]">
+                      <label className="space-y-0.5">
+                        <span className="text-zinc-500">File types</span>
+                        <input
+                          defaultValue={rule.extensions.join(', ')}
+                          onBlur={(e) =>
+                            update({
+                              extensions: e.target.value
+                                .split(/[\s,]+/)
+                                .map((x) => x.trim().replace(/^\./, '').toLowerCase())
+                                .filter(Boolean),
+                            })
+                          }
+                          placeholder="zip, iso, mp4"
+                          className="w-full bg-zinc-900 border rounded px-2 py-1 focus:outline-none focus:border-cyan-400 border-zinc-700"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-zinc-500">URL contains (optional)</span>
+                        <input
+                          value={rule.domainContains ?? ''}
+                          onChange={(e) => update({ domainContains: e.target.value || null })}
+                          placeholder="github.com"
+                          className="w-full bg-zinc-900 border rounded px-2 py-1 focus:outline-none focus:border-cyan-400 border-zinc-700"
+                        />
+                      </label>
+                      <label className="space-y-0.5 col-span-2">
+                        <span className="text-zinc-500">Save to</span>
+                        <input
+                          value={rule.destinationDir}
+                          onChange={(e) => update({ destinationDir: e.target.value })}
+                          placeholder="/Users/you/Downloads/Archives"
+                          spellCheck={false}
+                          className="w-full bg-zinc-900 border rounded px-2 py-1 focus:outline-none focus:border-cyan-400 border-zinc-700"
+                        />
+                      </label>
+                      <label className="space-y-0.5 col-span-2">
+                        <span className="text-zinc-500">
+                          Run after download (optional · shell command; the file path is in{' '}
+                          <span className="text-zinc-400">$VORTEX_FILE</span>, its hash in{' '}
+                          <span className="text-zinc-400">$VORTEX_SHA256</span>)
+                        </span>
+                        <input
+                          value={rule.postCommand ?? ''}
+                          onChange={(e) => update({ postCommand: e.target.value || null })}
+                          placeholder='e.g. clamscan "$VORTEX_FILE"'
+                          spellCheck={false}
+                          className="w-full bg-zinc-900 border rounded px-2 py-1 focus:outline-none focus:border-cyan-400 border-zinc-700"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center gap-4 text-[11px]">
+                      <label className="flex items-center gap-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={rule.autoExtract}
+                          onChange={(e) =>
+                            update({
+                              autoExtract: e.target.checked,
+                              trashArchive: e.target.checked ? rule.trashArchive : false,
+                            })
+                          }
+                        />
+                        <span>Extract archives</span>
+                      </label>
+                      <label
+                        className={`flex items-center gap-1 ${
+                          rule.autoExtract ? 'cursor-pointer' : 'opacity-40'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          title="Deletes the archive permanently after a successful extraction (it does not go to the Trash)"
+                          disabled={!rule.autoExtract}
+                          checked={rule.trashArchive}
+                          onChange={(e) => update({ trashArchive: e.target.checked })}
+                        />
+                        <span>…then delete the archive</span>
+                      </label>
+                    </div>
+                    {problems.length > 0 && (
+                      <div className="text-[11px] text-rose-400">Rule {problems.join(' · ')}.</div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             <div className="space-y-2 border-t border-zinc-800 pt-3">
@@ -1242,7 +1716,11 @@ export default function App() {
                   RSS Auto-Downloader Feeds
                 </span>
                 <button
-                  onClick={() => invoke('poll_rss_feeds').catch(() => {})}
+                  onClick={() =>
+                    invoke('poll_rss_feeds')
+                      .then((n) => notify('info', `Checked feeds — ${n} new item(s)`))
+                      .catch((e) => fail('Checking feeds', e))
+                  }
                   className="px-2 py-0.5 rounded border border-zinc-700 text-[11px] font-mono text-cyan-400 hover:border-cyan-400 cursor-pointer"
                 >
                   Check Feeds Now
@@ -1344,6 +1822,43 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* Failure / status toast — the single channel for anything that goes wrong */}
+      {toast && (
+        <div
+          className={`fixed bottom-4 left-4 z-[60] max-w-md rounded-lg border px-3 py-2 font-mono text-xs shadow-2xl ${
+            toast.tone === 'error'
+              ? 'bg-rose-950/95 border-rose-400/60 text-rose-100'
+              : 'bg-zinc-900 border-cyan-400/60 text-zinc-200'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            <span className="flex-1 whitespace-pre-wrap break-words select-text">{toast.text}</span>
+            {toastAction && (
+              <button
+                onClick={() => {
+                  toastAction.run();
+                  setToast(null);
+                  setToastAction(null);
+                }}
+                className="shrink-0 px-2 rounded border border-cyan-400/70 text-cyan-300 hover:bg-cyan-400/10 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-400"
+              >
+                {toastAction.label}
+              </button>
+            )}
+            <button
+              onClick={() => {
+                setToast(null);
+                setToastAction(null);
+              }}
+              aria-label="Dismiss"
+              className="text-zinc-500 hover:text-zinc-100 cursor-pointer shrink-0"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Command Palette (Cmd+K) & Time Machine Search */}
       {showPalette && (
         <div
@@ -1374,21 +1889,12 @@ export default function App() {
                 </button>
                 <button
                   onClick={() => {
-                    toggleCallMode();
+                    cycleCallMode();
                     setShowPalette(false);
                   }}
                   className="px-2.5 py-1 rounded border border-zinc-800 hover:border-amber-400 cursor-pointer"
                 >
-                  Toggle Call Mode
-                </button>
-                <button
-                  onClick={() => {
-                    toggleAutoCallMode();
-                    setShowPalette(false);
-                  }}
-                  className="px-2.5 py-1 rounded border border-zinc-800 hover:border-emerald-400 cursor-pointer"
-                >
-                  Toggle Auto Call
+                  Cycle Call Mode ({callModeLabel})
                 </button>
                 <button
                   onClick={() => {

@@ -178,17 +178,32 @@ pub struct SidecarStatus {
     pub torrent_backend: Option<String>,
 }
 
+/// Lifecycle of the localhost bridge, so the UI reports what is true rather than what was intended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeStatus {
+    NotStarted,
+    Listening,
+    Failed(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySnapshot {
     pub total_speed_bps: u64,
     pub active_downloads: usize,
     pub active_sockets: usize,
+    /// The cap actually in force right now (the user's cap, or Call Mode's if stricter).
     pub speed_limit_bps: Option<u64>,
+    /// The cap the user set, independent of Call Mode.
+    pub user_speed_limit_bps: Option<u64>,
     pub call_mode: bool,
     pub auto_call_mode: bool,
     pub detected_call_app: Option<String>,
     pub bridge_port: u16,
+    /// True only once the bridge socket is actually bound and accepting connections.
+    pub bridge_listening: bool,
+    /// Why the bridge could not start (e.g. the port is already in use), if it failed.
+    pub bridge_error: Option<String>,
     pub bridge_token: String,
     pub sidecars: SidecarStatus,
     pub queue_config: QueueConfig,
