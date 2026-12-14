@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
 import type { DownloadStatus, DownloadTask, TelemetrySnapshot } from './types';
 import { formatBytes, formatEta, formatSpeed, progressPct } from './format';
 
@@ -16,6 +16,81 @@ const FILTERS: { id: Filter; label: string; match: (s: DownloadStatus) => boolea
   { id: 'done', label: 'Done', match: (s) => s === 'completed' },
   { id: 'failed', label: 'Failed', match: (s) => s === 'failed' },
 ];
+
+/* What a download is, by extension: the library rail groups by this. */
+type Kind = 'video' | 'music' | 'archives' | 'apps' | 'documents' | 'images' | 'other';
+const KINDS: { id: Kind; label: string; exts: string[] }[] = [
+  { id: 'video', label: 'Video', exts: ['mp4', 'mkv', 'webm', 'mov', 'avi', 'm4v', 'flv', 'wmv', 'ts', 'm2ts'] },
+  { id: 'music', label: 'Music', exts: ['mp3', 'flac', 'wav', 'm4a', 'ogg', 'opus', 'aac', 'aiff'] },
+  { id: 'archives', label: 'Archives', exts: ['zip', 'rar', '7z', 'gz', 'tgz', 'xz', 'tar', 'bz2', 'zst'] },
+  { id: 'apps', label: 'Apps & ISOs', exts: ['exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'apk', 'appimage', 'iso', 'img'] },
+  { id: 'documents', label: 'Documents', exts: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'epub', 'md', 'csv', 'odt', 'rtf'] },
+  { id: 'images', label: 'Images', exts: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'heic', 'avif', 'tiff'] },
+  { id: 'other', label: 'Other', exts: [] },
+];
+
+function kindOf(d: DownloadTask): Kind {
+  const ext = d.filename.split('.').pop()?.toLowerCase() ?? '';
+  const k = KINDS.find((x) => x.exts.includes(ext));
+  if (k) return k.id;
+  return d.kind === 'stream' ? 'video' : 'other';
+}
+
+/** Bytes a download holds on disk right now. */
+function bytesOf(d: DownloadTask): number {
+  return d.status === 'completed' ? (d.totalBytes ?? d.downloadedBytes) : d.downloadedBytes;
+}
+
+type Sort = 'newest' | 'oldest' | 'name' | 'size';
+const SORTS: { id: Sort; label: string }[] = [
+  { id: 'newest', label: 'Newest first' },
+  { id: 'oldest', label: 'Oldest first' },
+  { id: 'name', label: 'Name' },
+  { id: 'size', label: 'Largest first' },
+];
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** Active hours, as the engine reads them: local time, end hour exclusive, may wrap past midnight. */
+function scheduleState(start: number | null, end: number | null) {
+  if (start === null || end === null) return { open: true, text: 'Runs any time', start: null };
+  const h = new Date().getHours();
+  const open = start <= end ? h >= start && h < end : h >= start || h < end;
+  return {
+    open,
+    text: `Runs ${pad2(start)}:00–${pad2(end)}:00${open ? '' : ` · starts at ${pad2(start)}:00`}`,
+    start,
+  };
+}
+
+function ordinal(n: number): string {
+  const s = n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th';
+  return `${n}${s}`;
+}
+
+function dayKey(iso: string): string {
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function dayLabel(iso: string): string {
+  const d = new Date(iso);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  if (dayKey(iso) === dayKey(today.toISOString())) return 'Today';
+  if (dayKey(iso) === dayKey(yesterday.toISOString())) return 'Yesterday';
+  return d.toLocaleDateString(undefined, {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric',
+  });
+}
+
+function clock(iso: string): string {
+  return new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
 
 export function isDownloadLink(text: string): boolean {
   const t = text.trim();
@@ -41,6 +116,10 @@ interface Props {
   onCycleCallMode: () => void;
   onToggle: (task: DownloadTask) => void;
   onRemove: (task: DownloadTask) => void;
+  onPauseAll: () => void;
+  onResumeAll: () => void;
+  /** Takes finished downloads off the list (one Undo); the files stay where they are. */
+  onClearFinished: () => void;
   onReveal: (path: string) => void;
   onOpenFile: (path: string) => void;
 }
@@ -49,6 +128,9 @@ export default function MainView(p: Props) {
   const [command, setCommand] = useState('');
   const [adding, setAdding] = useState(false);
   const [filter, setFilter] = useState<Filter>('all');
+  const [kind, setKind] = useState<Kind | 'all'>('all');
+  const [hotKind, setHotKind] = useState<Kind | null>(null);
+  const [sort, setSort] = useState<Sort>('newest');
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -61,19 +143,72 @@ export default function MainView(p: Props) {
     return c;
   }, [p.downloads]);
 
+  const library = useMemo(() => {
+    const stats = KINDS.map((k) => ({ ...k, count: 0, bytes: 0 }));
+    let bytes = 0;
+    for (const d of p.downloads) {
+      const s = stats.find((x) => x.id === kindOf(d))!;
+      s.count += 1;
+      s.bytes += bytesOf(d);
+      bytes += bytesOf(d);
+    }
+    return { stats: stats.filter((s) => s.count > 0), bytes };
+  }, [p.downloads]);
+
   const rows = useMemo(() => {
     const f = FILTERS.find((x) => x.id === filter)!;
-    return p.downloads.filter(
+    const list = p.downloads.filter(
       (d) =>
         f.match(d.status) &&
+        (kind === 'all' || kindOf(d) === kind) &&
         (!q || d.filename.toLowerCase().includes(q) || d.host.toLowerCase().includes(q))
     );
-  }, [p.downloads, filter, q]);
+    const by: Record<Sort, (a: DownloadTask, b: DownloadTask) => number> = {
+      newest: (a, b) => b.createdAt.localeCompare(a.createdAt),
+      oldest: (a, b) => a.createdAt.localeCompare(b.createdAt),
+      name: (a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true, sensitivity: 'base' }),
+      size: (a, b) => (b.totalBytes ?? b.downloadedBytes) - (a.totalBytes ?? a.downloadedBytes),
+    };
+    return [...list].sort(by[sort]);
+  }, [p.downloads, filter, kind, q, sort]);
+
+  // Days only make sense as headings while the list is in date order.
+  const groups = useMemo(() => {
+    if (sort !== 'newest' && sort !== 'oldest') return [{ key: 'all', label: null as string | null, rows }];
+    const out: { key: string; label: string | null; rows: DownloadTask[] }[] = [];
+    for (const d of rows) {
+      const key = dayKey(d.createdAt);
+      if (out.length === 0 || out[out.length - 1].key !== key) out.push({ key, label: dayLabel(d.createdAt), rows: [] });
+      out[out.length - 1].rows.push(d);
+    }
+    return out;
+  }, [rows, sort]);
+
+  // Where each queued download stands. The engine starts them oldest first (skipping a
+  // server that is already at its limit), and only inside the active hours.
+  const schedule = scheduleState(
+    p.snapshot.queueConfig.scheduleStartHour,
+    p.snapshot.queueConfig.scheduleEndHour
+  );
+  const queueLine = useMemo(() => {
+    const line: Record<string, string> = {};
+    p.downloads
+      .filter((d) => d.status === 'queued')
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .forEach((d, i) => {
+        line[d.id] = !schedule.open && schedule.start !== null
+          ? `Starts ${pad2(schedule.start)}:00`
+          : i === 0 ? 'Next' : `${ordinal(i + 1)} in line`;
+      });
+    return line;
+  }, [p.downloads, schedule.open, schedule.start]);
 
   const current = rows.find((r) => r.id === p.selectedId) ?? null;
   const setCursor = p.onSelect;
 
   const active = p.downloads.filter((d) => d.status === 'active');
+  const paused = p.downloads.filter((d) => d.status === 'paused');
+  const finished = p.downloads.filter((d) => d.status === 'completed');
   const bytesLeft = p.downloads.reduce(
     (n, d) =>
       d.status !== 'completed' && d.totalBytes ? n + Math.max(0, d.totalBytes - d.downloadedBytes) : n,
@@ -131,7 +266,11 @@ export default function MainView(p: Props) {
           move(i < 0 ? 1 : -1);
           break;
         case ' ':
-          if (current && current.status !== 'completed') {
+          if (e.shiftKey) {
+            e.preventDefault();
+            if (active.length > 0) p.onPauseAll();
+            else if (paused.length > 0) p.onResumeAll();
+          } else if (current && current.status !== 'completed') {
             e.preventDefault();
             p.onToggle(current);
           }
@@ -255,6 +394,73 @@ export default function MainView(p: Props) {
         </div>
       </header>
 
+      <div className="pu-body">
+      <aside className="pu-rail" aria-label="Library">
+        <div className="pu-rail-head">
+          <span>Library</span>
+          <b>{formatBytes(library.bytes)}</b>
+        </div>
+        {library.bytes > 0 && (
+          <div
+            className="pu-strip"
+            role="img"
+            aria-label={library.stats.map((k) => `${k.label} ${formatBytes(k.bytes)}`).join(', ')}
+          >
+            {library.stats
+              .filter((k) => k.bytes > 0)
+              .map((k) => (
+                <i
+                  key={k.id}
+                  style={{ flexGrow: k.bytes }}
+                  data-on={kind === k.id || hotKind === k.id || undefined}
+                  title={`${k.label} · ${formatBytes(k.bytes)}`}
+                />
+              ))}
+          </div>
+        )}
+        <nav className="pu-kinds" aria-label="File types">
+          <button aria-pressed={kind === 'all'} onClick={() => setKind('all')}>
+            <IconStack />
+            <span>All downloads</span>
+            <em>{p.downloads.length}</em>
+          </button>
+          {library.stats.map((k) => (
+            <button
+              key={k.id}
+              aria-pressed={kind === k.id}
+              onClick={() => setKind(kind === k.id ? 'all' : k.id)}
+              onMouseEnter={() => setHotKind(k.id)}
+              onMouseLeave={() => setHotKind(null)}
+              title={`${k.count} · ${formatBytes(k.bytes)}`}
+            >
+              {KIND_ICON[k.id]}
+              <span>{k.label}</span>
+              <small>{formatBytes(k.bytes)}</small>
+              <em>{k.count}</em>
+            </button>
+          ))}
+        </nav>
+
+        <div className="pu-queue">
+          <div className="pu-rail-label">Queue</div>
+          <p>
+            {counts.waiting > 0 ? `${counts.waiting} waiting` : 'Nothing waiting'} ·{' '}
+            {p.snapshot.queueConfig.maxConcurrentDownloads} at a time
+          </p>
+          <p data-closed={!schedule.open || undefined}>{schedule.text}</p>
+          <button className="pu-link" onClick={p.onOpenSettings}>
+            Change
+          </button>
+        </div>
+        {finished.length > 0 && (
+          <button className="pu-clear" onClick={p.onClearFinished} title="Takes them off the list. The files stay on disk.">
+            <IconSweep />
+            Clear {finished.length} finished
+          </button>
+        )}
+      </aside>
+
+      <section className="pu-main">
       <div className="pu-sub">
         <div className="pu-summary" aria-live="polite">
           {active.length > 0 ? (
@@ -277,6 +483,7 @@ export default function MainView(p: Props) {
           )}
         </div>
         <HoverLine snapshot={p.snapshot} live={active.length > 0} />
+        <div className="pu-filters">
         <div className="pu-tabs" role="tablist" aria-label="Filter downloads">
           {FILTERS.map((f) => (
             <button
@@ -290,6 +497,28 @@ export default function MainView(p: Props) {
             </button>
           ))}
         </div>
+        <label className="pu-sort" title="Sort">
+          <IconSort />
+          <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label="Sort downloads">
+            {SORTS.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        {active.length > 0 ? (
+          <button className="pu-chip pu-bulk" onClick={p.onPauseAll} title="Pause every download (⇧Space)">
+            <IconPause />
+            Pause all
+          </button>
+        ) : paused.length > 0 ? (
+          <button className="pu-chip pu-bulk" onClick={p.onResumeAll} title="Resume every paused download (⇧Space)">
+            <IconPlay />
+            Resume all
+          </button>
+        ) : null}
+        </div>
       </div>
 
       <div
@@ -302,10 +531,21 @@ export default function MainView(p: Props) {
         {rows.length === 0 ? (
           <Empty hasAny={p.downloads.length > 0} filtering={!!q || filter !== 'all'} onAdd={() => p.onOpenAdd()} />
         ) : (
-          rows.map((d) => (
+          groups.map((g) => (
+            <div key={g.key} role="group" aria-labelledby={g.label ? `pu-day-${g.key}` : undefined} className="pu-group">
+              {g.label && (
+                <div className="pu-day" id={`pu-day-${g.key}`}>
+                  <span>{g.label}</span>
+                  <small>
+                    {g.rows.length} · {formatBytes(g.rows.reduce((n, d) => n + (d.totalBytes ?? d.downloadedBytes), 0))}
+                  </small>
+                </div>
+              )}
+              {g.rows.map((d) => (
             <Row
               key={d.id}
               task={d}
+              line={queueLine[d.id]}
               selected={current?.id === d.id}
               onSelect={() => setCursor(d.id)}
               onPrimary={() => primaryAction(d)}
@@ -314,8 +554,12 @@ export default function MainView(p: Props) {
               onRemove={() => p.onRemove(d)}
               onInspect={() => p.onOpenTelemetry(d.id)}
             />
+              ))}
+            </div>
           ))
         )}
+      </div>
+      </section>
       </div>
 
       <footer className="pu-foot">
@@ -324,7 +568,8 @@ export default function MainView(p: Props) {
           {bridge.text}
         </span>
         <span className="pu-keys" aria-hidden="true">
-          <kbd>↑</kbd><kbd>↓</kbd> select <kbd>Space</kbd> pause <kbd>↵</kbd> open <kbd>⌫</kbd> remove{' '}
+          <kbd>↑</kbd><kbd>↓</kbd> select <kbd>Space</kbd> pause <kbd>⇧Space</kbd> all <kbd>↵</kbd> open{' '}
+          <kbd>⌫</kbd> remove{' '}
           <kbd>I</kbd> inspect <kbd>⌘K</kbd> commands
         </span>
       </footer>
@@ -332,14 +577,14 @@ export default function MainView(p: Props) {
   );
 }
 
-function statusLine(d: DownloadTask): { text: string; tone?: 'acc' | 'bad' | 'muted' } {
+function statusLine(d: DownloadTask, line?: string): { text: string; tone?: 'acc' | 'bad' | 'muted' } {
   switch (d.status) {
     case 'active':
       return { text: formatSpeed(d.speedBps), tone: 'acc' };
     case 'verifying':
       return { text: 'Verifying', tone: 'acc' };
     case 'queued':
-      return { text: 'Queued', tone: 'muted' };
+      return { text: line ?? 'Queued', tone: 'muted' };
     case 'paused':
       return { text: 'Paused', tone: 'muted' };
     case 'completed':
@@ -353,6 +598,7 @@ function metaLine(d: DownloadTask): string {
   const parts = [d.host];
   if (d.status === 'completed') {
     if (d.totalBytes) parts.push(formatBytes(d.totalBytes));
+    parts.push(`finished ${clock(d.updatedAt)}`);
   } else if (d.totalBytes) {
     parts.push(`${formatBytes(d.downloadedBytes)} of ${formatBytes(d.totalBytes)}`);
     if (d.status === 'active' && d.speedBps > 0) {
@@ -367,6 +613,8 @@ function metaLine(d: DownloadTask): string {
 
 function Row(props: {
   task: DownloadTask;
+  /** Where a queued download stands: "Next", "3rd in line", "Starts 01:00". */
+  line?: string;
   selected: boolean;
   onSelect: () => void;
   onPrimary: () => void;
@@ -377,7 +625,7 @@ function Row(props: {
 }) {
   const d = props.task;
   const pct = progressPct(d);
-  const status = statusLine(d);
+  const status = statusLine(d, props.line);
   const canToggle = d.status !== 'completed' && d.status !== 'verifying';
   const ribbon = hasRibbon(d);
   return (
@@ -608,18 +856,22 @@ const IconPause = () => <Svg><path d="M9 5v14M15 5v14" /></Svg>;
 const IconPlay = () => <Svg><path d="M7 4.5v15l12-7.5Z" /></Svg>;
 const IconRetry = () => <Svg><path d="M20 11a8 8 0 1 0-2.3 5.7" /><path d="M20 4v7h-7" /></Svg>;
 const IconFolder = () => <Svg><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z" /></Svg>;
+const IconStack = () => <Svg><path d="m12 3.5 8.5 4.5-8.5 4.5L3.5 8Z" /><path d="m3.5 12 8.5 4.5 8.5-4.5" /><path d="m3.5 16 8.5 4.5 8.5-4.5" /></Svg>;
+const IconSort = () => <Svg><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5" /><path d="M14 6h7M14 11h5M14 16h3" /></Svg>;
+const IconSweep = () => <Svg><path d="M5 20h14" /><path d="M8 16 16 4" /><path d="m6 17 3.5-5.5L13 14l-2.5 3" /></Svg>;
 const IconX = () => <Svg><path d="M6 6l12 12M18 6 6 18" /></Svg>;
 
+const KIND_ICON: Record<Kind, JSX.Element> = {
+  video: <Svg><rect x="3.5" y="5.5" width="17" height="13" rx="2" /><path d="m10.5 9.5 4 2.5-4 2.5Z" /></Svg>,
+  music: <Svg><path d="M9 18V6l10-2v12" /><circle cx="6.5" cy="18" r="2.5" /><circle cx="16.5" cy="16" r="2.5" /></Svg>,
+  archives: <Svg><path d="M6 3.5h9l3.5 3.5v13.5H6Z" /><path d="M11 3.5v2M11 7.5v2M11 11.5v2" /></Svg>,
+  apps: <Svg><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="2" /></Svg>,
+  documents: <Svg><path d="M6 3.5h8.5L19 8v12.5H6Z" /><path d="M14 3.5V8h5" /><path d="M9 13h6M9 16.5h4" /></Svg>,
+  images: <Svg><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><circle cx="9" cy="9.5" r="1.5" /><path d="m4 17 5-4.5 4 3.5 3-2.5 4 3.5" /></Svg>,
+  other: <Svg><path d="M6 3.5h8.5L19 8v12.5H6Z" /><path d="M14 3.5V8h5" /></Svg>,
+};
+
 function KindIcon({ task }: { task: DownloadTask }) {
-  const ext = task.filename.split('.').pop()?.toLowerCase() ?? '';
   if (task.kind === 'torrent') return <Svg><path d="M6 4v8a6 6 0 0 0 12 0V4" /><path d="M6 8h4M14 8h4" /></Svg>;
-  if (task.kind === 'stream' || ['mp4', 'mkv', 'webm', 'mov', 'avi', 'm4v'].includes(ext))
-    return <Svg><rect x="3.5" y="5.5" width="17" height="13" rx="2" /><path d="m10.5 9.5 4 2.5-4 2.5Z" /></Svg>;
-  if (['zip', 'rar', '7z', 'gz', 'tgz', 'xz', 'tar', 'bz2'].includes(ext))
-    return <Svg><path d="M6 3.5h9l3.5 3.5v13.5H6Z" /><path d="M11 3.5v2M11 7.5v2M11 11.5v2" /></Svg>;
-  if (['iso', 'dmg', 'img'].includes(ext))
-    return <Svg><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="2" /></Svg>;
-  if (['mp3', 'flac', 'wav', 'm4a', 'ogg', 'opus'].includes(ext))
-    return <Svg><path d="M9 18V6l10-2v12" /><circle cx="6.5" cy="18" r="2.5" /><circle cx="16.5" cy="16" r="2.5" /></Svg>;
-  return <Svg><path d="M6 3.5h8.5L19 8v12.5H6Z" /><path d="M14 3.5V8h5" /></Svg>;
+  return KIND_ICON[kindOf(task)];
 }

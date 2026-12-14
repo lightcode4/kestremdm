@@ -729,51 +729,77 @@ export default function App() {
     });
   }
 
-  // Hide now, pause if running, and only really remove after the undo window closes
-  async function removeTask(task: DownloadTask) {
-    const id = task.id;
-    const wasActive = task.status === 'active';
-    if (wasActive) {
-      await invoke('pause_download', { id }).catch(() => {
-        // Pausing is best-effort here; the real remove below pauses again
-      });
-    }
-    setPendingRemovals((p) => ({ ...p, [id]: wasActive }));
-    removalTimers.current[id] = window.setTimeout(async () => {
-      delete removalTimers.current[id];
-      try {
-        await invoke('remove_download', { id });
-      } catch (e) {
-        fail(`Removing ${task.filename}`, e);
-      } finally {
-        setPendingRemovals((p) => {
-          const next = { ...p };
-          delete next[id];
-          return next;
+  // Hide now, pause if running, and only really remove after the undo window closes.
+  // Several at once (clear finished) share one timer and one Undo.
+  async function removeMany(list: DownloadTask[], message: string) {
+    if (list.length === 0) return;
+    const wasActive: Record<string, boolean> = {};
+    for (const task of list) {
+      wasActive[task.id] = task.status === 'active';
+      if (wasActive[task.id]) {
+        await invoke('pause_download', { id: task.id }).catch(() => {
+          // Pausing is best-effort here; the real remove below pauses again
         });
       }
+    }
+    const ids = list.map((t) => t.id);
+    const key = ids.join('|');
+    const forget = () =>
+      setPendingRemovals((p) => {
+        const next = { ...p };
+        for (const id of ids) delete next[id];
+        return next;
+      });
+    setPendingRemovals((p) => ({ ...p, ...wasActive }));
+    removalTimers.current[key] = window.setTimeout(async () => {
+      delete removalTimers.current[key];
+      for (const task of list) {
+        await invoke('remove_download', { id: task.id }).catch((e) => fail(`Removing ${task.filename}`, e));
+      }
+      forget();
     }, UNDO_WINDOW_MS);
 
     notify(
       'info',
-      `Removed ${task.filename} from the queue`,
+      message,
       {
         label: 'Undo',
         run: () => {
-          window.clearTimeout(removalTimers.current[id]);
-          delete removalTimers.current[id];
-          setPendingRemovals((p) => {
-            const next = { ...p };
-            delete next[id];
-            return next;
-          });
-          if (wasActive) {
-            invoke('resume_download', { id }).catch((e) => fail('Resuming after undo', e));
+          window.clearTimeout(removalTimers.current[key]);
+          delete removalTimers.current[key];
+          forget();
+          for (const id of ids) {
+            if (wasActive[id]) {
+              invoke('resume_download', { id }).catch((e) => fail('Resuming after undo', e));
+            }
           }
         },
       },
       UNDO_WINDOW_MS
     );
+  }
+
+  function removeTask(task: DownloadTask) {
+    return removeMany([task], `Removed ${task.filename} from the queue`);
+  }
+
+  function clearFinished() {
+    const done = visibleDownloads.filter((d) => d.status === 'completed');
+    return removeMany(
+      done,
+      `Cleared ${done.length} finished download${done.length === 1 ? '' : 's'} from the list. The files stay on disk.`
+    );
+  }
+
+  async function pauseAll() {
+    await invoke('pause_all').catch((e) => fail('Pausing everything', e));
+  }
+
+  async function resumeAll() {
+    const paused = visibleDownloads.filter((d) => d.status === 'paused');
+    for (const d of paused) {
+      await invoke('resume_download', { id: d.id }).catch((e) => fail(`Resuming ${d.filename}`, e));
+    }
   }
 
   async function revealFile(path: string) {
@@ -849,6 +875,9 @@ export default function App() {
           onCycleCallMode={cycleCallMode}
           onToggle={toggleTask}
           onRemove={removeTask}
+          onPauseAll={pauseAll}
+          onResumeAll={resumeAll}
+          onClearFinished={clearFinished}
           onReveal={revealFile}
           onOpenFile={openDownloadedFile}
         />
