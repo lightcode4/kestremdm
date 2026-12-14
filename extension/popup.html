@@ -41,6 +41,10 @@
       }
       button:hover { background: #67e8f9; }
       button:disabled { opacity: .6; cursor: default; }
+      button.secondary { background: #18181b; color: #f4f4f5; border: 1px solid #3f3f46; margin-bottom: 10px; }
+      button.secondary:hover { background: #27272a; }
+      details { margin-bottom: 10px; }
+      summary { cursor: pointer; margin-bottom: 4px; }
       .wide { width: 100%; }
       .muted { color: #a1a1aa; font-size: 11px; }
       .section { margin: 4px 0 12px; }
@@ -91,10 +95,17 @@
       <input id="interceptToggle" type="checkbox" checked />
     </div>
 
-    <div>
-      <div class="muted">PAIRING TOKEN (copy from KestremDM sidebar)</div>
-      <input id="tokenInput" type="text" placeholder="ks_..." />
+    <div class="row">
+      <span>Pairing</span>
+      <span id="pairBadge" class="badge err">NOT PAIRED</span>
     </div>
+    <div id="pairHint" class="muted" style="margin: -4px 0 8px;"></div>
+    <button id="pairBtn" class="wide secondary" type="button" hidden>Pair automatically</button>
+
+    <details id="manualPair">
+      <summary class="muted">Manual pairing (paste token from KestremDM sidebar)</summary>
+      <input id="tokenInput" type="text" placeholder="ks_..." />
+    </details>
 
     <button id="sendTabBtn" class="wide">Send Current Tab URL to KestremDM</button>
 

@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod grabber;
 pub mod hash;
 pub mod models;
+pub mod native_host;
 pub mod rss;
 pub mod rules;
 pub mod segment;

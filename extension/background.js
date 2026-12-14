@@ -1,7 +1,8 @@
-const BRIDGE_BASE = 'http://127.0.0.1:9420';
+const NATIVE_HOST = 'dev.kestremdm.host';
+const DEFAULT_BRIDGE_PORT = 9420;
 
 // ---------------------------------------------------------------------------
-// Config + bridge
+// Config + pairing + bridge
 // ---------------------------------------------------------------------------
 
 async function getConfig() {
@@ -9,8 +10,47 @@ async function getConfig() {
     interceptEnabled: true,
     overlayEnabled: true,
     bridgeToken: '',
+    bridgePort: DEFAULT_BRIDGE_PORT,
+    pairedVia: '', // 'native' (automatic) or 'manual' (pasted token)
     segments: 16,
   });
+}
+
+function bridgeBase(cfg) {
+  return `http://127.0.0.1:${cfg.bridgePort || DEFAULT_BRIDGE_PORT}`;
+}
+
+/**
+ * Ask the KestremDM app (through Chrome's native-messaging host) for the bridge token.
+ * Resolves to { token, port, running } or { error, notInstalled }.
+ */
+async function autoPair() {
+  let res;
+  try {
+    res = await chrome.runtime.sendNativeMessage(NATIVE_HOST, { type: 'pair' });
+  } catch (err) {
+    // "Specified native messaging host not found." → app not installed / never opened.
+    return { error: 'KestremDM app not found. Install it and open it once.', notInstalled: true, detail: err?.message };
+  }
+  if (res?.ok && res.token) {
+    const port = Number(res.bridgePort) || DEFAULT_BRIDGE_PORT;
+    await chrome.storage.local.set({ bridgeToken: res.token, bridgePort: port, pairedVia: 'native' });
+    return { token: res.token, port, running: Boolean(res.running) };
+  }
+  return { error: res?.error || 'Automatic pairing failed' };
+}
+
+/** The stored token, pairing automatically first if there is none. */
+async function ensurePaired() {
+  const cfg = await getConfig();
+  if (cfg.bridgeToken) return cfg;
+  const paired = await autoPair();
+  if (paired.token) return getConfig();
+  throw new Error(
+    paired.notInstalled
+      ? 'Not paired: install KestremDM and open it once, or paste the token in the extension popup'
+      : `Not paired: ${paired.error}`
+  );
 }
 
 async function getCookieHeader(url) {
@@ -22,33 +62,43 @@ async function getCookieHeader(url) {
   }
 }
 
-async function sendToKestrem({ url, filename, referer, stream }) {
-  const { bridgeToken, segments } = await getConfig();
-  if (!bridgeToken) {
-    throw new Error('Not paired: paste the token from KestremDM into the extension popup');
-  }
-  const cookies = await getCookieHeader(url);
-  let resp;
+async function postDownload(cfg, payload) {
   try {
-    resp = await fetch(`${BRIDGE_BASE}/download`, {
+    return await fetch(`${bridgeBase(cfg)}/download`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-Kestrem-Token': bridgeToken,
+        'X-Kestrem-Token': cfg.bridgeToken,
       },
-      body: JSON.stringify({
-        url,
-        filename: filename || undefined,
-        cookies,
-        userAgent: navigator.userAgent,
-        referer: referer || undefined,
-        segments,
-        stream: Boolean(stream),
-      }),
+      body: JSON.stringify(payload),
     });
   } catch {
     throw new Error('KestremDM is not running');
   }
+}
+
+async function sendToKestrem({ url, filename, referer, stream }) {
+  let cfg = await ensurePaired();
+  const payload = {
+    url,
+    filename: filename || undefined,
+    cookies: await getCookieHeader(url),
+    userAgent: navigator.userAgent,
+    referer: referer || undefined,
+    segments: cfg.segments,
+    stream: Boolean(stream),
+  };
+  let resp = await postDownload(cfg, payload);
+
+  // Token rejected (app data reset, or a stale pasted token): re-pair once and retry.
+  if (resp.status === 401) {
+    const paired = await autoPair();
+    if (paired.token) {
+      cfg = await getConfig();
+      resp = await postDownload(cfg, payload);
+    }
+  }
+
   if (!resp.ok) {
     const text = await resp.text();
     let msg = text;
@@ -59,6 +109,18 @@ async function sendToKestrem({ url, filename, referer, stream }) {
   }
   return resp.json();
 }
+
+// Pair as soon as the extension is installed or the browser starts.
+async function pairIfNeeded() {
+  const cfg = await getConfig();
+  if (!cfg.bridgeToken) await autoPair();
+}
+chrome.runtime.onInstalled.addListener(() => {
+  pairIfNeeded();
+});
+chrome.runtime.onStartup.addListener(() => {
+  pairIfNeeded();
+});
 
 // ---------------------------------------------------------------------------
 // Media detection
@@ -314,15 +376,21 @@ async function resolveVideoRequest({ tabId, tabUrl, tabTitle, frameUrl, videoSrc
 // ---------------------------------------------------------------------------
 
 chrome.downloads.onCreated.addListener(async (item) => {
-  const { interceptEnabled, bridgeToken } = await getConfig();
-  if (!interceptEnabled || !bridgeToken) return;
+  const { interceptEnabled } = await getConfig();
+  if (!interceptEnabled) return;
+  let cfg;
+  try {
+    cfg = await ensurePaired();
+  } catch {
+    return; // Not paired: let the browser handle it.
+  }
 
   const url = item.finalUrl || item.url;
   if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) return;
 
   try {
     // Verify KestremDM is running before cancelling Chrome's download
-    const health = await fetch(`${BRIDGE_BASE}/health`);
+    const health = await fetch(`${bridgeBase(cfg)}/health`);
     if (!health.ok) return;
 
     const filename = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
@@ -348,6 +416,28 @@ function reply(promise, sendResponse) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   switch (msg?.type) {
+    case 'PAIR_STATUS':
+      return reply(
+        (async () => {
+          const cfg = await getConfig();
+          let running = false;
+          try {
+            running = (await fetch(`${bridgeBase(cfg)}/health`)).ok;
+          } catch {}
+          return { paired: Boolean(cfg.bridgeToken), pairedVia: cfg.pairedVia, port: cfg.bridgePort, running };
+        })(),
+        sendResponse
+      );
+
+    case 'AUTO_PAIR':
+      return reply(
+        autoPair().then((r) => {
+          if (!r.token) throw new Error(r.error);
+          return { running: r.running };
+        }),
+        sendResponse
+      );
+
     case 'SEND_URL':
       return reply(sendToKestrem(msg.payload).then((task) => ({ task })), sendResponse);
 

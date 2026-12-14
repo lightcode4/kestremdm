@@ -57,7 +57,10 @@ docker compose up -d
 ### Browser Extension (Chrome / Brave / Arc / Edge)
 1. Download `kestremdm-extension.zip` from [GitHub Releases](https://github.com/lightcode4/kestremdm/releases/latest) and unzip it (or use the `extension/` folder).
 2. Open `chrome://extensions` → enable **Developer mode** → **Load unpacked**.
-3. Click **Copy Ext Token** in KestremDM's sidebar and paste it into the extension popup.
+3. Open KestremDM once. The extension pairs with the app automatically — no token to paste.
+   (Fallback: click **Copy Ext Token** in KestremDM's sidebar and paste it under **Manual pairing** in the extension popup.)
+
+Headless / CLI-only setups can register the pairing host with `kestrem --register-native-host`.
 
 ---
 
