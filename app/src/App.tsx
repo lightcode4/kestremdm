@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import MainView, { type Theme } from './MainView';
+import { MIB, formatBytes, formatEta, formatSpeed, progressPct } from './format';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
@@ -16,31 +18,6 @@ import type {
   UrlProbeResult,
 } from './types';
 
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(i >= 2 ? 2 : 0)} ${units[i]}`;
-}
-
-function formatSpeed(bps: number): string {
-  return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
-}
-
-/** Remaining time at the current rate, in the same compact style as the speed. */
-function formatEta(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '—';
-  if (seconds < 60) return `${Math.ceil(seconds)}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${String(Math.ceil(seconds % 60)).padStart(2, '0')}s`;
-  return `${Math.floor(seconds / 3600)}h ${String(Math.floor((seconds % 3600) / 60)).padStart(2, '0')}m`;
-}
-
-function progressPct(task: DownloadTask): number {
-  if (task.status === 'completed') return 100;
-  if (!task.totalBytes || task.totalBytes === 0) return 0;
-  return Math.min(100, (task.downloadedBytes / task.totalBytes) * 100);
-}
-
 function looksLikeStream(url: string): boolean {
   const lower = url.toLowerCase();
   return (
@@ -53,7 +30,6 @@ function looksLikeStream(url: string): boolean {
   );
 }
 
-const MIB = 1024 * 1024;
 const UNDO_WINDOW_MS = 6000;
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 
@@ -130,8 +106,24 @@ function segmentColor(s: { completed: boolean; stolen: boolean; retries: number 
   return 'bg-cyan-400';
 }
 
+type View = 'main' | 'telemetry';
+
+function storedView(): View {
+  return localStorage.getItem('kestrem.view') === 'telemetry' ? 'telemetry' : 'main';
+}
+
+function storedTheme(): Theme {
+  const saved = localStorage.getItem('kestrem.theme');
+  if (saved === 'light' || saved === 'dark') return saved;
+  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+
 export default function App() {
   const [snapshot, setSnapshot] = useState<TelemetrySnapshot>(EMPTY_SNAPSHOT);
+  // The main view is the everyday one; telemetry is a keystroke away. Both
+  // choices are remembered on this machine.
+  const [view, setView] = useState<View>(storedView);
+  const [theme, setTheme] = useState<Theme>(storedTheme);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [filter, setFilter] = useState<'all' | DownloadStatus>('all');
   const [query, setQuery] = useState('');
@@ -219,12 +211,18 @@ export default function App() {
     };
     window.addEventListener('paste', onPaste);
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && (e.key === '1' || e.key === '2')) {
+        e.preventDefault();
+        setView(e.key === '1' ? 'main' : 'telemetry');
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteQuery('');
         setShowPalette((prev) => !prev);
       } else if (e.key === 'Escape') {
+        // Every dialog shows an Esc keycap, so Esc closes whichever is open.
         setShowPalette(false);
+        setShowAdd(false);
+        setShowSettings(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -233,6 +231,13 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
+
+  useEffect(() => {
+    localStorage.setItem('kestrem.view', view);
+    localStorage.setItem('kestrem.theme', theme);
+    // Overscroll and window resizes show the body, so it follows the light theme too.
+    document.body.style.background = view === 'main' && theme === 'light' ? '#f6f7f9' : '';
+  }, [view, theme]);
 
   // Check for newer GitHub release once on boot
   useEffect(() => {
@@ -472,6 +477,14 @@ export default function App() {
     });
   }, [snapshot.downloads, filter, query, pendingRemovals]);
 
+  // Dialogs follow the chosen theme in the main view; over telemetry they stay dark.
+  const dialogTheme: Theme = view === 'main' ? theme : 'dark';
+
+  const visibleDownloads = useMemo(
+    () => snapshot.downloads.filter((d) => !(d.id in pendingRemovals)),
+    [snapshot.downloads, pendingRemovals]
+  );
+
   const selected = useMemo(() => {
     const visible = snapshot.downloads.filter((d) => !(d.id in pendingRemovals));
     return visible.find((d) => d.id === selectedId) ?? visible[0] ?? null;
@@ -571,6 +584,46 @@ export default function App() {
     } catch (e) {
       // The add form is open, so the error is shown inline there instead of a second toast
       setErrorMsg(String(e));
+    }
+  }
+
+  function openAdd(url?: string) {
+    setStreamProbe(null);
+    setSelectedFormatId(null);
+    setErrorMsg(null);
+    setAddMode('single');
+    if (url) setNewUrl(url);
+    setShowAdd(true);
+  }
+
+  // Return in the main view's command bar: start straight away with the usual
+  // defaults. Anything that needs a decision (a stream's format, a file that is
+  // already in the queue) opens the full sheet instead, which explains why.
+  async function quickAdd(url: string): Promise<boolean> {
+    try {
+      if (looksLikeStream(url) || (await invoke<DownloadTask | null>('check_duplicate', { url }))) {
+        openAdd(url);
+        return true;
+      }
+      const task = await invoke<DownloadTask>('add_download', {
+        req: {
+          url,
+          mirrors: [],
+          segments: newSegments,
+          destinationDir: null,
+          filename: null,
+          formatId: null,
+          expectedSha256: null,
+          stream: false,
+          headers: {},
+        },
+      });
+      setSelectedId(task.id);
+      notify('info', `Downloading ${task.filename}`);
+      return true;
+    } catch (e) {
+      fail('Adding the download', e);
+      return false;
     }
   }
 
@@ -768,12 +821,39 @@ export default function App() {
       className="k-app"
     >
       {dragging && (
+        <div className="pu-layer" data-theme={dialogTheme}>
         <div className="fixed inset-0 bg-zinc-950/85 border-2 border-dashed border-cyan-400 z-50 flex items-center justify-center pointer-events-none">
           <div className="font-mono text-sm text-cyan-300 bg-zinc-900 px-6 py-4 rounded-lg border border-cyan-400/50">
-            Drop URL, Magnet Link, or Batch List to Download in KestremDM
+            Drop a link, magnet or list of links to download it
           </div>
         </div>
+        </div>
       )}
+      {view === 'main' ? (
+        <MainView
+          snapshot={snapshot}
+          downloads={visibleDownloads}
+          theme={theme}
+          selectedId={selectedId}
+          onSelect={setSelectedId}
+          blocked={showAdd || showSettings || showPalette}
+          callModeLabel={callModeLabel}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onOpenTelemetry={(id) => {
+            if (id) setSelectedId(id);
+            setView('telemetry');
+          }}
+          onQuickAdd={quickAdd}
+          onOpenAdd={openAdd}
+          onOpenSettings={openSettings}
+          onCycleCallMode={cycleCallMode}
+          onToggle={toggleTask}
+          onRemove={removeTask}
+          onReveal={revealFile}
+          onOpenFile={openDownloadedFile}
+        />
+      ) : (
+      <>
       {/* Header */}
       <header className="k-top">
         <div className="k-brand">
@@ -818,6 +898,9 @@ export default function App() {
         )}
 
         <div className="ml-auto flex items-center gap-2">
+          <button onClick={() => setView('main')} className="k-btn" title="Back to the main view (⌘1)">
+            ← MAIN VIEW
+          </button>
           <button onClick={openSettings} className="k-btn">
             RULES &amp; QUEUE
           </button>
@@ -1444,7 +1527,10 @@ export default function App() {
           )}
         </aside>
       </div>
+      </>
+      )}
 
+      <div className="pu-layer" data-theme={dialogTheme}>
       {/* Add URL / Batch Modal */}
       {showAdd && (
         <div className="k-scrim"
@@ -1457,28 +1543,30 @@ export default function App() {
                   className="k-tab"
                   data-on={addMode === 'single'}
                 >
-                  SINGLE URL / MAGNET
+                  Link or magnet
                 </button>
                 <button
                   onClick={() => setAddMode('batch')}
                   className="k-tab"
                   data-on={addMode === 'batch'}
                 >
-                  BATCH EXPANDER
+                  Batch
                 </button>
                 <button
                   onClick={() => setAddMode('grabber')}
                   className="k-tab"
                   data-on={addMode === 'grabber'}
                 >
-                  SITE GRABBER
+                  From a page
                 </button>
               </div>
               <button
                 onClick={() => setShowAdd(false)}
-                className="font-mono text-xs text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                className="pu-esc"
+                aria-label="Close"
+                title="Close (Esc)"
               >
-                ESC
+                <kbd>Esc</kbd>
               </button>
             </div>
 
@@ -1501,15 +1589,15 @@ export default function App() {
                       disabled={probingStream}
                       className="px-3 py-2 rounded border border-amber-400/70 text-amber-400 font-mono text-xs hover:bg-amber-400/10 cursor-pointer shrink-0"
                     >
-                      {probingStream ? 'Probing...' : 'Probe Formats'}
+                      {probingStream ? 'Probing…' : 'Get formats'}
                     </button>
                   )}
                 </div>
 
                 {duplicateTask && (
                   <div className="border border-amber-400/50 bg-amber-400/10 rounded px-3 py-2 text-xs font-mono text-amber-300">
-                    Duplicate detected: already in queue as "{duplicateTask.filename}" (
-                    {duplicateTask.status.toUpperCase()}).
+                    Already in the queue as "{duplicateTask.filename}" (
+                    {duplicateTask.status}).
                   </div>
                 )}
 
@@ -1518,7 +1606,7 @@ export default function App() {
                     <div className="text-xs font-medium text-zinc-200 truncate">
                       {streamProbe.title}
                     </div>
-                    <div className="text-[11px] font-mono text-zinc-400">SELECT STREAM FORMAT</div>
+                    <div className="text-[11px] font-mono text-zinc-400">Format</div>
                     <div className="flex flex-wrap gap-1.5">
                       {streamProbe.formats.map((fmt: StreamFormat) => (
                         <button
@@ -1543,23 +1631,23 @@ export default function App() {
                     {preflight && (
                       <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950 font-mono text-[11px] space-y-1">
                         <div className="flex justify-between gap-3">
-                          <span className="text-zinc-500 shrink-0">FILE</span>
+                          <span className="text-zinc-500 shrink-0">File</span>
                           <span className="text-zinc-200 truncate">{preflight.filename}</span>
                         </div>
                         <div className="flex justify-between gap-3">
-                          <span className="text-zinc-500">SIZE</span>
+                          <span className="text-zinc-500">Size</span>
                           <span className="text-zinc-200 tabular-nums">
                             {preflight.totalBytes ? formatBytes(preflight.totalBytes) : 'unknown'}
                           </span>
                         </div>
                         <div className="flex justify-between gap-3">
-                          <span className="text-zinc-500">RESUME</span>
+                          <span className="text-zinc-500">Resume</span>
                           <span className={preflight.resumable ? 'text-cyan-400' : 'text-amber-400'}>
-                            {preflight.resumable ? 'SEGMENTED' : 'RESTART ONLY (no range support)'}
+                            {preflight.resumable ? 'Segmented' : 'Restart only (no range support)'}
                           </span>
                         </div>
                         <div className="flex justify-between gap-3">
-                          <span className="text-zinc-500">TYPE</span>
+                          <span className="text-zinc-500">Type</span>
                           <span className="text-zinc-400 truncate">
                             {preflight.contentType ?? 'unknown'}
                           </span>
@@ -1567,7 +1655,7 @@ export default function App() {
                       </div>
                     )}
                     <div className="flex items-center justify-between text-xs font-mono">
-                      <span className="text-zinc-400">SEGMENTS (AUTO WORK-STEAL)</span>
+                      <span className="text-zinc-400">Connections</span>
                       <select
                         value={newSegments}
                         onChange={(e) => setNewSegments(Number(e.target.value))}
@@ -1583,17 +1671,17 @@ export default function App() {
                       rows={2}
                       value={mirrorsText}
                       onChange={(e) => setMirrorsText(e.target.value)}
-                      placeholder="Optional mirror URLs (one per line) for multi-mirror acceleration..."
+                      placeholder="Mirror links, one per line (optional)"
                       className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px] focus:outline-none focus:border-cyan-400"
                     />
                     <div className="space-y-1">
                       <div className="text-[11px] font-mono text-zinc-400">
-                        EXPECTED SHA-256 <span className="text-zinc-600">(optional · verified on completion)</span>
+                        Expected SHA-256 <span className="text-zinc-600">(optional · verified on completion)</span>
                       </div>
                       <input
                         value={expectedHash}
                         onChange={(e) => setExpectedHash(e.target.value)}
-                        placeholder="paste a 64-char hash to verify the finished file"
+                        placeholder="64 hex characters"
                         spellCheck={false}
                         className={`w-full bg-zinc-950 border rounded px-2 py-1.5 font-mono text-[11px] focus:outline-none ${
                           expectedHash.trim() && !/^[a-fA-F0-9]{64}$/.test(expectedHash.trim())
@@ -1637,13 +1725,13 @@ export default function App() {
                     disabled={grabbing}
                     className="px-3 py-2 rounded border border-cyan-400/70 text-cyan-300 font-mono text-xs hover:bg-cyan-400/10 cursor-pointer shrink-0"
                   >
-                    {grabbing ? 'Scanning...' : 'Scan Page'}
+                    {grabbing ? 'Scanning…' : 'Scan page'}
                   </button>
                 </div>
                 <div className="max-h-44 overflow-y-auto border border-zinc-800 rounded bg-zinc-950 divide-y divide-zinc-800/70 text-xs font-mono">
                   {grabbedLinks.length === 0 ? (
                     <div className="p-3 text-zinc-500">
-                      Paste any webpage URL and click Scan Page to extract downloadable files.
+                      Paste a page’s address and scan it to list the files it links to.
                     </div>
                   ) : (
                     grabbedLinks.map((link) => {
@@ -1691,10 +1779,10 @@ export default function App() {
                 className="k-btn k-btn--accent"
               >
                 {addMode === 'batch'
-                  ? `Queue ${batchPreview.length} URLs`
+                  ? `Queue ${batchPreview.length} links`
                   : addMode === 'grabber'
-                    ? `Queue ${selectedGrabUrls.length} Selected`
-                    : 'Start Download'}
+                    ? `Queue ${selectedGrabUrls.length} selected`
+                    : 'Start download'}
               </button>
             </div>
           </div>
@@ -1707,18 +1795,20 @@ export default function App() {
         style={{ alignItems: 'center' }}>
           <div className="k-sheet" style={{ maxWidth: 760, padding: 16, maxHeight: '85vh' }}>
             <div className="flex justify-between items-center pb-3" style={{ borderBottom: '1px solid var(--line)' }}>
-              <span className="text-sm font-semibold">Auto-Routing Rules & Queue Scheduler</span>
+              <span className="text-sm font-semibold">Settings</span>
               <button
                 onClick={() => setShowSettings(false)}
-                className="font-mono text-xs text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                className="pu-esc"
+                aria-label="Close"
+                title="Close (Esc)"
               >
-                ESC
+                <kbd>Esc</kbd>
               </button>
             </div>
 
             <div className="grid grid-cols-2 gap-3 text-xs font-mono border border-zinc-800 rounded p-3 bg-zinc-950">
               <label className="flex justify-between items-center gap-2">
-                <span className="text-zinc-400">MAX CONCURRENT</span>
+                <span className="text-zinc-400">Downloads at once</span>
                 <input
                   type="number"
                   min={1}
@@ -1731,7 +1821,7 @@ export default function App() {
                 />
               </label>
               <label className="flex justify-between items-center gap-2">
-                <span className="text-zinc-400">MAX PER HOST</span>
+                <span className="text-zinc-400">Per server</span>
                 <input
                   type="number"
                   min={1}
@@ -1745,7 +1835,7 @@ export default function App() {
               </label>
               <label className="flex justify-between items-center gap-2">
                 <span className="text-zinc-400" title="Leave blank for unlimited. Call Mode can lower it temporarily.">
-                  SPEED CAP (MB/s)
+                  Speed cap (MB/s)
                 </span>
                 <input
                   value={editSpeedCap}
@@ -1760,7 +1850,7 @@ export default function App() {
               </label>
               <div className="flex justify-between items-center gap-2">
                 <span className="text-zinc-400" title="Queued downloads only start inside this window. Active ones keep going.">
-                  ACTIVE HOURS
+                  Active hours
                 </span>
                 <span className="flex items-center gap-1">
                   {(['scheduleStartHour', 'scheduleEndHour'] as const).map((key, i) => (
@@ -1799,8 +1889,8 @@ export default function App() {
 
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-mono text-zinc-400 uppercase">
-                  Routing & Post-Download Pipelines
+                <span className="pu-section-title">
+                  Routing rules
                 </span>
                 <button
                   onClick={() =>
@@ -1808,7 +1898,7 @@ export default function App() {
                   }
                   className="px-2 py-0.5 rounded border border-zinc-700 text-[11px] font-mono text-cyan-400 hover:border-cyan-400 cursor-pointer"
                 >
-                  + Add Rule
+                  Add rule
                 </button>
               </div>
               {editRules.length === 0 && (
@@ -1835,7 +1925,7 @@ export default function App() {
                         value={rule.name}
                         onChange={(e) => update({ name: e.target.value })}
                         aria-label="Rule name"
-                        className="flex-1 min-w-0 bg-transparent border-b border-transparent hover:border-zinc-700 focus:border-cyan-400 focus:outline-none text-zinc-200 font-semibold"
+                        className="pu-sans flex-1 min-w-0 bg-transparent border-b border-transparent hover:border-zinc-700 focus:border-cyan-400 focus:outline-none text-zinc-200 font-semibold"
                       />
                       <label className="flex items-center gap-1 cursor-pointer text-[11px]">
                         <input
@@ -1848,7 +1938,7 @@ export default function App() {
                       <button
                         onClick={() => setEditRules(editRules.filter((r) => r.id !== rule.id))}
                         aria-label={`Delete rule ${rule.name}`}
-                        title="Delete rule (nothing is saved until you click Save Changes)"
+                        title="Delete rule (nothing is saved until you click Save)"
                         className="ml-2 text-zinc-500 hover:text-rose-400 cursor-pointer"
                       >
                         ✕
@@ -1944,8 +2034,8 @@ export default function App() {
 
             <div className="space-y-2 border-t border-zinc-800 pt-3">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-mono text-zinc-400 uppercase">
-                  RSS Auto-Downloader Feeds
+                <span className="pu-section-title">
+                  RSS feeds
                 </span>
                 <button
                   onClick={() =>
@@ -1955,7 +2045,7 @@ export default function App() {
                   }
                   className="px-2 py-0.5 rounded border border-zinc-700 text-[11px] font-mono text-cyan-400 hover:border-cyan-400 cursor-pointer"
                 >
-                  Check Feeds Now
+                  Check now
                 </button>
               </div>
               <div className="flex gap-2 text-xs font-mono">
@@ -1968,14 +2058,14 @@ export default function App() {
                 <input
                   value={newFeedFilter}
                   onChange={(e) => setNewFeedFilter(e.target.value)}
-                  placeholder="Keyword filter (opt)"
+                  placeholder="Keyword"
                   className="w-36 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5"
                 />
                 <button
                   onClick={handleAddRssFeed}
                   className="px-3 py-1.5 rounded bg-zinc-800 text-cyan-300 hover:bg-zinc-700 cursor-pointer"
                 >
-                  + Add
+                  Add
                 </button>
               </div>
               {editFeeds.map((feed, idx) => (
@@ -2021,7 +2111,7 @@ export default function App() {
                 onClick={handleSaveSettings}
                 className="k-btn k-btn--accent"
               >
-                Save Changes
+                Save
               </button>
             </div>
           </div>
@@ -2030,8 +2120,8 @@ export default function App() {
 
       {/* Smart Clipboard Watcher Toast */}
       {clipboardToastUrl && (
-        <div className="fixed bottom-4 right-4 bg-zinc-900 border border-cyan-400/70 rounded-lg p-3 shadow-2xl max-w-sm z-50 font-mono text-xs space-y-2">
-          <div className="text-cyan-400 font-semibold">Clipboard URL Detected</div>
+        <div className="fixed bottom-4 right-4 bg-zinc-900 border border-zinc-700 rounded-lg p-3 shadow-2xl max-w-sm z-50 font-mono text-xs space-y-2">
+          <div className="text-cyan-400 font-semibold">Link on your clipboard</div>
           <div className="text-zinc-300 truncate">{clipboardToastUrl}</div>
           <div className="flex justify-end gap-2">
             <button
@@ -2060,7 +2150,7 @@ export default function App() {
           className={`fixed bottom-4 left-4 z-[60] max-w-md rounded-lg border px-3 py-2 font-mono text-xs shadow-2xl ${
             toast.tone === 'error'
               ? 'bg-rose-950/95 border-rose-400/60 text-rose-100'
-              : 'bg-zinc-900 border-cyan-400/60 text-zinc-200'
+              : 'bg-zinc-900 border-zinc-700 text-zinc-100'
           }`}
         >
           <div className="flex items-start gap-3">
@@ -2106,7 +2196,7 @@ export default function App() {
               value={paletteQuery}
               onChange={(e) => setPaletteQuery(e.target.value)}
               placeholder="Search downloads (filename, host, SHA-256) or run a command..."
-              className="w-full bg-zinc-950 border-b border-zinc-800 px-4 py-3 font-mono text-xs focus:outline-none"
+              className="pu-palette-input"
             />
             <div className="max-h-72 overflow-y-auto divide-y divide-zinc-800/70 text-xs font-mono">
               <div className="p-2 flex flex-wrap gap-1.5 bg-zinc-950/60">
@@ -2117,7 +2207,7 @@ export default function App() {
                   }}
                   className="px-2.5 py-1 rounded border border-zinc-800 hover:border-cyan-400 cursor-pointer"
                 >
-                  + Add URL
+                  Add download
                 </button>
                 <button
                   onClick={() => {
@@ -2126,7 +2216,7 @@ export default function App() {
                   }}
                   className="px-2.5 py-1 rounded border border-zinc-800 hover:border-amber-400 cursor-pointer"
                 >
-                  Cycle Call Mode ({callModeLabel})
+                  Call mode: {callModeLabel === 'OFF' ? 'off' : callModeLabel === 'AUTO' ? 'auto' : 'force'}
                 </button>
                 <button
                   onClick={() => {
@@ -2135,7 +2225,7 @@ export default function App() {
                   }}
                   className="px-2.5 py-1 rounded border border-zinc-800 hover:border-cyan-400 cursor-pointer"
                 >
-                  Rules & Queue
+                  Settings
                 </button>
               </div>
               {snapshot.downloads
@@ -2163,13 +2253,14 @@ export default function App() {
                       <div className="text-zinc-100 truncate">{d.filename}</div>
                       <div className="text-[11px] text-zinc-500 truncate">{d.host}</div>
                     </div>
-                    <span className="text-[11px] text-cyan-400 shrink-0 uppercase">{d.status}</span>
+                    <span className="text-[11px] text-zinc-500 shrink-0 capitalize">{d.status}</span>
                   </button>
                 ))}
             </div>
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

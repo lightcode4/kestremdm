@@ -193,7 +193,7 @@ function snapshot(wander = 1): TelemetrySnapshot {
     },
     rules: [],
     rssFeeds: [],
-    downloads: tasks,
+    downloads: [...tasks],
     diagnoses: { t1: diagnosis, t2: diagnosis, t3: diagnosis, t4: diagnosis },
     hostBudgets: {
       'cdn.example.org': { limit: 12, inFlight: 12 },
@@ -257,6 +257,27 @@ export function installMockBridge() {
           isStream: false,
         };
       if (cmd === 'expand_batch') return [String(args?.input ?? '')];
+      if (cmd === 'add_download') {
+        const req = (args?.req ?? {}) as { url?: string };
+        const url = String(req.url ?? '');
+        const name = decodeURIComponent(url.split(/[?#]/)[0].split('/').pop() || 'download.bin');
+        const task: DownloadTask = {
+          ...tasks[tasks.length - 1],
+          id: `mock_${Date.now()}`,
+          url,
+          filename: name,
+          host: (() => { try { return new URL(url).hostname; } catch { return 'unknown'; } })(),
+          status: 'queued',
+          downloadedBytes: 0,
+          speedBps: 0,
+          sha256: null,
+          expectedSha256: null,
+          segments: [],
+          createdAt: new Date().toISOString(),
+        };
+        tasks.unshift(task);
+        return task;
+      }
       return null;
     },
   };

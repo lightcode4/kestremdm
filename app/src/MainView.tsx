@@ -1,0 +1,507 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { DownloadStatus, DownloadTask, TelemetrySnapshot } from './types';
+import { formatBytes, formatEta, formatSpeed, progressPct } from './format';
+
+/* The everyday view: one list, one command bar, nothing that needs reading
+   twice. Everything about *why* a transfer behaves the way it does lives in
+   the telemetry view, one keystroke away. */
+
+export type Theme = 'dark' | 'light';
+type Filter = 'all' | 'active' | 'waiting' | 'done' | 'failed';
+
+const FILTERS: { id: Filter; label: string; match: (s: DownloadStatus) => boolean }[] = [
+  { id: 'all', label: 'All', match: () => true },
+  { id: 'active', label: 'Active', match: (s) => s === 'active' || s === 'verifying' },
+  { id: 'waiting', label: 'Waiting', match: (s) => s === 'queued' || s === 'paused' },
+  { id: 'done', label: 'Done', match: (s) => s === 'completed' },
+  { id: 'failed', label: 'Failed', match: (s) => s === 'failed' },
+];
+
+export function isDownloadLink(text: string): boolean {
+  const t = text.trim();
+  return /^(https?|ftp):\/\/\S+$/i.test(t) || t.startsWith('magnet:?');
+}
+
+interface Props {
+  snapshot: TelemetrySnapshot;
+  /** Downloads still on screen: anything waiting out its undo window is already gone. */
+  downloads: DownloadTask[];
+  theme: Theme;
+  /** Shared with the telemetry view, so switching views keeps your place. */
+  selectedId: string | null;
+  onSelect: (id: string | null) => void;
+  /** A dialog is open: keyboard shortcuts belong to it, not to the list. */
+  blocked: boolean;
+  callModeLabel: 'OFF' | 'AUTO' | 'FORCE';
+  onToggleTheme: () => void;
+  onOpenTelemetry: (focusId?: string) => void;
+  onQuickAdd: (url: string) => Promise<boolean>;
+  onOpenAdd: (url?: string) => void;
+  onOpenSettings: () => void;
+  onCycleCallMode: () => void;
+  onToggle: (task: DownloadTask) => void;
+  onRemove: (task: DownloadTask) => void;
+  onReveal: (path: string) => void;
+  onOpenFile: (path: string) => void;
+}
+
+export default function MainView(p: Props) {
+  const [command, setCommand] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [filter, setFilter] = useState<Filter>('all');
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const isLink = isDownloadLink(command);
+  const q = isLink ? '' : command.trim().toLowerCase();
+
+  const counts = useMemo(() => {
+    const c = {} as Record<Filter, number>;
+    for (const f of FILTERS) c[f.id] = p.downloads.filter((d) => f.match(d.status)).length;
+    return c;
+  }, [p.downloads]);
+
+  const rows = useMemo(() => {
+    const f = FILTERS.find((x) => x.id === filter)!;
+    return p.downloads.filter(
+      (d) =>
+        f.match(d.status) &&
+        (!q || d.filename.toLowerCase().includes(q) || d.host.toLowerCase().includes(q))
+    );
+  }, [p.downloads, filter, q]);
+
+  const current = rows.find((r) => r.id === p.selectedId) ?? null;
+  const setCursor = p.onSelect;
+
+  const active = p.downloads.filter((d) => d.status === 'active');
+  const bytesLeft = p.downloads.reduce(
+    (n, d) =>
+      d.status !== 'completed' && d.totalBytes ? n + Math.max(0, d.totalBytes - d.downloadedBytes) : n,
+    0
+  );
+
+  async function submitCommand(withOptions: boolean) {
+    const url = command.trim();
+    if (!isDownloadLink(url) || adding) return;
+    if (withOptions) {
+      p.onOpenAdd(url);
+      setCommand('');
+      return;
+    }
+    setAdding(true);
+    const added = await p.onQuickAdd(url);
+    setAdding(false);
+    if (added) {
+      setCommand('');
+      setFilter('all');
+    }
+  }
+
+  function primaryAction(task: DownloadTask) {
+    if (task.status === 'completed') p.onOpenFile(task.destination);
+    else p.onToggle(task);
+  }
+
+  // Keyboard: the list is driven like a launcher. Arrows or j/k move, Space
+  // pauses, Return opens, Delete removes (with the usual undo), I inspects.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (p.blocked || e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      const typing = el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA' || el?.isContentEditable;
+      if (e.key === '/' && !typing) {
+        e.preventDefault();
+        inputRef.current?.focus();
+        return;
+      }
+      if (typing || rows.length === 0) return;
+      const i = current ? rows.indexOf(current) : -1;
+      const move = (d: number) => {
+        e.preventDefault();
+        const next = rows[Math.max(0, Math.min(rows.length - 1, i + d))];
+        setCursor(next.id);
+      };
+      switch (e.key) {
+        case 'ArrowDown':
+        case 'j':
+          move(1);
+          break;
+        case 'ArrowUp':
+        case 'k':
+          move(i < 0 ? 1 : -1);
+          break;
+        case ' ':
+          if (current && current.status !== 'completed') {
+            e.preventDefault();
+            p.onToggle(current);
+          }
+          break;
+        case 'Enter':
+          if (current) {
+            e.preventDefault();
+            primaryAction(current);
+          }
+          break;
+        case 'Backspace':
+        case 'Delete':
+          if (current) {
+            e.preventDefault();
+            const next = rows[i + 1] ?? rows[i - 1] ?? null;
+            p.onRemove(current);
+            setCursor(next?.id ?? null);
+          }
+          break;
+        case 'i':
+          if (current) p.onOpenTelemetry(current.id);
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  useEffect(() => {
+    if (current) document.getElementById(`pu-row-${current.id}`)?.scrollIntoView({ block: 'nearest' });
+  }, [current?.id]);
+
+  const bridge = p.snapshot.bridgeListening
+    ? { tone: 'ok', text: 'Browser extension connected' }
+    : p.snapshot.bridgeError
+      ? { tone: 'bad', text: `Extension bridge down — ${p.snapshot.bridgeError}` }
+      : { tone: 'idle', text: 'Starting extension bridge…' };
+
+  return (
+    <div className="pu" data-theme={p.theme}>
+      <header className="pu-bar">
+        <div className="pu-brand">
+          <img src="/kestrel-icon.png" alt="" />
+          <span>KestremDM</span>
+        </div>
+
+        <div className="pu-command" data-link={isLink || undefined}>
+          {isLink ? <IconArrowDown /> : <IconSearch />}
+          <input
+            ref={inputRef}
+            value={command}
+            onChange={(e) => setCommand(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                if (isLink) submitCommand(e.shiftKey);
+                else if (rows[0]) {
+                  setCursor(rows[0].id);
+                  inputRef.current?.blur();
+                }
+              } else if (e.key === 'ArrowDown' && rows[0]) {
+                e.preventDefault();
+                setCursor((current ?? rows[0]).id);
+                inputRef.current?.blur();
+              } else if (e.key === 'Escape') {
+                if (command) setCommand('');
+                else inputRef.current?.blur();
+              }
+            }}
+            placeholder="Paste a link to download, or type to filter"
+            aria-label="Paste a link to download, or type to filter"
+            spellCheck={false}
+          />
+          {isLink ? (
+            <span className="pu-hint">
+              {adding ? 'Adding…' : (
+                <>
+                  <kbd>↵</kbd> Download <kbd>⇧↵</kbd> Options
+                </>
+              )}
+            </span>
+          ) : (
+            <kbd className="pu-hint-key">/</kbd>
+          )}
+        </div>
+
+        <div className="pu-actions">
+          {p.snapshot.speedLimitBps !== null && (
+            <button
+              className="pu-chip"
+              onClick={p.onOpenSettings}
+              title="Bandwidth cap — click to change"
+            >
+              Cap {formatSpeed(p.snapshot.speedLimitBps)}
+            </button>
+          )}
+          <button
+            className="pu-chip"
+            data-on={p.callModeLabel !== 'OFF' || undefined}
+            onClick={p.onCycleCallMode}
+            title="Throttle downloads during calls: Off → Auto (detects Zoom/Meet/Discord) → Force"
+          >
+            Call · {p.callModeLabel === 'OFF' ? 'Off' : p.callModeLabel === 'AUTO' ? 'Auto' : 'Force'}
+          </button>
+          <button
+            className="pu-icon"
+            onClick={p.onToggleTheme}
+            aria-label={p.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={p.theme === 'dark' ? 'Light theme' : 'Dark theme'}
+          >
+            {p.theme === 'dark' ? <IconSun /> : <IconMoon />}
+          </button>
+          <button className="pu-icon" onClick={p.onOpenSettings} aria-label="Settings" title="Settings">
+            <IconSliders />
+          </button>
+          <button className="pu-switch" onClick={() => p.onOpenTelemetry()} title="Telemetry view (⌘2)">
+            <IconPulse />
+            Telemetry
+            <kbd>⌘2</kbd>
+          </button>
+        </div>
+      </header>
+
+      <div className="pu-sub">
+        <div className="pu-summary" aria-live="polite">
+          {active.length > 0 ? (
+            <>
+              <b>{formatSpeed(p.snapshot.totalSpeedBps)}</b>
+              <span>
+                {active.length} active
+                {bytesLeft > 0 && ` · ${formatBytes(bytesLeft)} left`}
+              </span>
+            </>
+          ) : (
+            <span>
+              {p.downloads.length === 0
+                ? 'Nothing queued'
+                : `Idle · ${counts.done} done${counts.waiting ? ` · ${counts.waiting} waiting` : ''}`}
+            </span>
+          )}
+        </div>
+        <div className="pu-tabs" role="tablist" aria-label="Filter downloads">
+          {FILTERS.map((f) => (
+            <button
+              key={f.id}
+              role="tab"
+              aria-selected={filter === f.id}
+              onClick={() => setFilter(f.id)}
+            >
+              {f.label}
+              {f.id !== 'all' && counts[f.id] > 0 && <span>{counts[f.id]}</span>}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div
+        className="pu-list"
+        ref={listRef}
+        role="listbox"
+        aria-label="Downloads"
+        aria-activedescendant={current ? `pu-row-${current.id}` : undefined}
+      >
+        {rows.length === 0 ? (
+          <Empty hasAny={p.downloads.length > 0} filtering={!!q || filter !== 'all'} onAdd={() => p.onOpenAdd()} />
+        ) : (
+          rows.map((d) => (
+            <Row
+              key={d.id}
+              task={d}
+              selected={current?.id === d.id}
+              onSelect={() => setCursor(d.id)}
+              onPrimary={() => primaryAction(d)}
+              onToggle={() => p.onToggle(d)}
+              onReveal={() => p.onReveal(d.destination)}
+              onRemove={() => p.onRemove(d)}
+              onInspect={() => p.onOpenTelemetry(d.id)}
+            />
+          ))
+        )}
+      </div>
+
+      <footer className="pu-foot">
+        <span className="pu-bridge" data-tone={bridge.tone} title={bridge.text}>
+          <i />
+          {bridge.text}
+        </span>
+        <span className="pu-keys" aria-hidden="true">
+          <kbd>↑</kbd><kbd>↓</kbd> select <kbd>Space</kbd> pause <kbd>↵</kbd> open <kbd>⌫</kbd> remove{' '}
+          <kbd>I</kbd> inspect <kbd>⌘K</kbd> commands
+        </span>
+      </footer>
+    </div>
+  );
+}
+
+function statusLine(d: DownloadTask): { text: string; tone?: 'acc' | 'bad' | 'muted' } {
+  switch (d.status) {
+    case 'active':
+      return { text: formatSpeed(d.speedBps), tone: 'acc' };
+    case 'verifying':
+      return { text: 'Verifying', tone: 'acc' };
+    case 'queued':
+      return { text: 'Queued', tone: 'muted' };
+    case 'paused':
+      return { text: 'Paused', tone: 'muted' };
+    case 'completed':
+      return { text: d.sha256 && d.expectedSha256 ? 'Verified' : 'Done', tone: 'muted' };
+    case 'failed':
+      return { text: 'Failed', tone: 'bad' };
+  }
+}
+
+function metaLine(d: DownloadTask): string {
+  const parts = [d.host];
+  if (d.status === 'completed') {
+    if (d.totalBytes) parts.push(formatBytes(d.totalBytes));
+  } else if (d.totalBytes) {
+    parts.push(`${formatBytes(d.downloadedBytes)} of ${formatBytes(d.totalBytes)}`);
+    if (d.status === 'active' && d.speedBps > 0) {
+      parts.push(`${formatEta((d.totalBytes - d.downloadedBytes) / d.speedBps)} left`);
+    }
+  } else if (d.downloadedBytes > 0) {
+    parts.push(formatBytes(d.downloadedBytes));
+  }
+  if (d.status === 'failed' && d.error) parts.push(d.error);
+  return parts.join(' · ');
+}
+
+function Row(props: {
+  task: DownloadTask;
+  selected: boolean;
+  onSelect: () => void;
+  onPrimary: () => void;
+  onToggle: () => void;
+  onReveal: () => void;
+  onRemove: () => void;
+  onInspect: () => void;
+}) {
+  const d = props.task;
+  const pct = progressPct(d);
+  const status = statusLine(d);
+  const canToggle = d.status !== 'completed' && d.status !== 'verifying';
+  return (
+    <div
+      id={`pu-row-${d.id}`}
+      className="pu-row"
+      role="option"
+      aria-selected={props.selected}
+      data-status={d.status}
+      onClick={props.onSelect}
+      onDoubleClick={props.onPrimary}
+    >
+      <div className="pu-glyph" aria-hidden="true">
+        <KindIcon task={d} />
+      </div>
+      <div className="pu-text">
+        <div className="pu-name" title={d.filename}>
+          {d.filename}
+        </div>
+        <div className="pu-meta" title={metaLine(d)}>
+          {metaLine(d)}
+        </div>
+      </div>
+      <div className="pu-status" data-tone={status.tone}>
+        {status.text}
+      </div>
+      <div className="pu-rowacts">
+        {canToggle && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onToggle();
+            }}
+            aria-label={d.status === 'active' ? `Pause ${d.filename}` : `Resume ${d.filename}`}
+            title={d.status === 'active' ? 'Pause (Space)' : d.status === 'failed' ? 'Retry (Space)' : 'Resume (Space)'}
+          >
+            {d.status === 'active' ? <IconPause /> : d.status === 'failed' ? <IconRetry /> : <IconPlay />}
+          </button>
+        )}
+        {d.fileExists && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onReveal();
+            }}
+            aria-label={`Show ${d.filename} in folder`}
+            title="Show in folder"
+          >
+            <IconFolder />
+          </button>
+        )}
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            props.onInspect();
+          }}
+          aria-label={`Inspect ${d.filename} in the telemetry view`}
+          title="Inspect (I)"
+        >
+          <IconPulse />
+        </button>
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            props.onRemove();
+          }}
+          aria-label={`Remove ${d.filename}`}
+          title="Remove (⌫)"
+        >
+          <IconX />
+        </button>
+      </div>
+      {/* The row's own bottom hairline is the progress meter. */}
+      <div className="pu-meter" aria-hidden="true">
+        <span style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function Empty(props: { hasAny: boolean; filtering: boolean; onAdd: () => void }) {
+  if (props.hasAny && props.filtering) {
+    return <div className="pu-empty"><p>No downloads match.</p></div>;
+  }
+  return (
+    <div className="pu-empty">
+      <div className="pu-keycaps" aria-hidden="true">
+        <kbd>⌘</kbd>
+        <kbd>V</kbd>
+      </div>
+      <p>Paste a link anywhere to start a download.</p>
+      <button className="pu-link" onClick={props.onAdd}>
+        Or add one with options
+      </button>
+    </div>
+  );
+}
+
+/* ---------- icons: 16px, 1.5 stroke, drawn to match the hairlines ---------- */
+
+function Svg(props: { children: ReactNode }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {props.children}
+    </svg>
+  );
+}
+const IconSearch = () => <Svg><circle cx="11" cy="11" r="6.5" /><path d="m20 20-4.2-4.2" /></Svg>;
+const IconArrowDown = () => <Svg><path d="M12 4v12" /><path d="m6.5 10.5 5.5 5.5 5.5-5.5" /><path d="M5 20h14" /></Svg>;
+const IconSun = () => <Svg><circle cx="12" cy="12" r="4" /><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4" /></Svg>;
+const IconMoon = () => <Svg><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z" /></Svg>;
+const IconSliders = () => <Svg><path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2" /><circle cx="10" cy="17" r="2" /></Svg>;
+const IconPulse = () => <Svg><path d="M3 12h4l2.5-6 5 12L17 12h4" /></Svg>;
+const IconPause = () => <Svg><path d="M9 5v14M15 5v14" /></Svg>;
+const IconPlay = () => <Svg><path d="M7 4.5v15l12-7.5Z" /></Svg>;
+const IconRetry = () => <Svg><path d="M20 11a8 8 0 1 0-2.3 5.7" /><path d="M20 4v7h-7" /></Svg>;
+const IconFolder = () => <Svg><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z" /></Svg>;
+const IconX = () => <Svg><path d="M6 6l12 12M18 6 6 18" /></Svg>;
+
+function KindIcon({ task }: { task: DownloadTask }) {
+  const ext = task.filename.split('.').pop()?.toLowerCase() ?? '';
+  if (task.kind === 'torrent') return <Svg><path d="M6 4v8a6 6 0 0 0 12 0V4" /><path d="M6 8h4M14 8h4" /></Svg>;
+  if (task.kind === 'stream' || ['mp4', 'mkv', 'webm', 'mov', 'avi', 'm4v'].includes(ext))
+    return <Svg><rect x="3.5" y="5.5" width="17" height="13" rx="2" /><path d="m10.5 9.5 4 2.5-4 2.5Z" /></Svg>;
+  if (['zip', 'rar', '7z', 'gz', 'tgz', 'xz', 'tar', 'bz2'].includes(ext))
+    return <Svg><path d="M6 3.5h9l3.5 3.5v13.5H6Z" /><path d="M11 3.5v2M11 7.5v2M11 11.5v2" /></Svg>;
+  if (['iso', 'dmg', 'img'].includes(ext))
+    return <Svg><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="2" /></Svg>;
+  if (['mp3', 'flac', 'wav', 'm4a', 'ogg', 'opus'].includes(ext))
+    return <Svg><path d="M9 18V6l10-2v12" /><circle cx="6.5" cy="18" r="2.5" /><circle cx="16.5" cy="16" r="2.5" /></Svg>;
+  return <Svg><path d="M6 3.5h8.5L19 8v12.5H6Z" /><path d="M14 3.5V8h5" /></Svg>;
+}
