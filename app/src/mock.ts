@@ -1,0 +1,261 @@
+/**
+ * A browser-only stand-in for the Tauri bridge, so the interface can be opened,
+ * screenshotted and reviewed without the Rust side running (`?mock=1`).
+ * It deliberately lives outside the app code path: nothing here is imported
+ * unless the query flag is present.
+ */
+import type { Diagnosis, DownloadTask, SegmentState, TelemetrySnapshot } from './types';
+
+const MiB = 1024 * 1024;
+
+function segments(count: number, size: number, done: number, opts: { stolen?: number[]; retries?: Record<number, number> } = {}) {
+  const per = Math.floor(size / count);
+  const out: SegmentState[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const start = i * per;
+    const end = i === count - 1 ? size - 1 : start + per - 1;
+    const total = end - start + 1;
+    const filled = i < done ? total : i === done ? Math.floor(total * 0.42) : 0;
+    const stolen = opts.stolen?.includes(i) ?? false;
+    const retries = opts.retries?.[i] ?? 0;
+    out.push({
+      index: i,
+      startByte: start,
+      endByte: end,
+      downloadedBytes: filled,
+      speedBps: filled > 0 && filled < total ? 2.1 * MiB : 0,
+      completed: filled >= total,
+      retries,
+      stolen,
+      ttfbMs: 40 + ((i * 37) % 160),
+      lastError: retries > 0 ? 'connection reset by peer' : null,
+      netMs: 900,
+      diskMs: 40,
+      throttleMs: retries > 0 ? 260 : 0,
+    });
+  }
+  return out;
+}
+
+function sum(segs: SegmentState[]) {
+  return segs.reduce((n, s) => n + s.downloadedBytes, 0);
+}
+
+const httpSize = 4.94 * 1024 * MiB;
+const httpSegs = segments(16, httpSize, 11, { stolen: [7, 13], retries: { 3: 2, 9: 1 } });
+
+const torrentSize = 8.2 * 1024 * MiB;
+const torrentSegs = segments(12, torrentSize, 8, { stolen: [4] });
+
+const brokenSize = 114.44 * MiB;
+const brokenSegs = segments(8, brokenSize, 2, { retries: { 2: 5, 5: 3 } });
+
+const tasks: DownloadTask[] = [
+  {
+    id: 't1',
+    url: 'https://cdn.example.org/releases/ubuntu-24.04.1-desktop-amd64.iso',
+    mirrors: ['https://mirror-a.example.org/u.iso', 'https://mirror-b.example.org/u.iso'],
+    filename: 'ubuntu-24.04.1-desktop-amd64.iso',
+    host: 'cdn.example.org',
+    destination: '/Users/Apple/Downloads/Images/ubuntu-24.04.1-desktop-amd64.iso',
+    fileExists: true,
+    totalBytes: httpSize,
+    downloadedBytes: sum(httpSegs),
+    speedBps: 11.9 * MiB,
+    resumable: true,
+    status: 'active',
+    kind: 'http',
+    segments: httpSegs,
+    formatId: null,
+    matchedRuleId: 'r1 · Images',
+    pipelineNote: null,
+    peers: null,
+    sha256: null,
+    expectedSha256: '9c1f5a0b7e2d4c8a1b3f6e9d2c5a8b1e4f7a0c3d6e9b2f5a8c1d4e7f0a3b6c9d',
+    error: null,
+    createdAt: '2026-12-11T09:02:00Z',
+    updatedAt: '2026-12-11T09:14:00Z',
+  },
+  {
+    id: 't2',
+    url: 'magnet:?xt=urn:btih:3f2a1c',
+    mirrors: [],
+    filename: 'Big.Buck.Bunny.2160p.mkv',
+    host: 'dht · 41 peers',
+    destination: '/Users/Apple/Downloads/Big.Buck.Bunny.2160p.mkv',
+    fileExists: false,
+    totalBytes: torrentSize,
+    downloadedBytes: sum(torrentSegs),
+    speedBps: 3.9 * MiB,
+    resumable: true,
+    status: 'active',
+    kind: 'torrent',
+    segments: torrentSegs,
+    formatId: null,
+    matchedRuleId: null,
+    pipelineNote: null,
+    peers: 41,
+    sha256: null,
+    expectedSha256: null,
+    error: null,
+    createdAt: '2026-12-11T08:40:00Z',
+    updatedAt: '2026-12-11T09:14:00Z',
+  },
+  {
+    id: 't3',
+    url: 'https://slow.example.com/broken.zip',
+    mirrors: [],
+    filename: 'broken.zip',
+    host: 'slow.example.com',
+    destination: '/Users/Apple/Downloads/broken.zip',
+    fileExists: false,
+    totalBytes: brokenSize,
+    downloadedBytes: sum(brokenSegs),
+    speedBps: 0,
+    resumable: false,
+    status: 'failed',
+    kind: 'http',
+    segments: brokenSegs,
+    formatId: null,
+    matchedRuleId: null,
+    pipelineNote: null,
+    peers: null,
+    sha256: null,
+    expectedSha256: null,
+    error: 'Range not supported — restart only',
+    createdAt: '2026-12-11T08:12:00Z',
+    updatedAt: '2026-12-11T08:31:00Z',
+  },
+  {
+    id: 't4',
+    url: 'https://cdn.example.org/tools/ffmpeg-7.1.dmg',
+    mirrors: [],
+    filename: 'ffmpeg-7.1.dmg',
+    host: 'cdn.example.org',
+    destination: '/Users/Apple/Downloads/ffmpeg-7.1.dmg',
+    fileExists: true,
+    totalBytes: 96 * MiB,
+    downloadedBytes: 96 * MiB,
+    speedBps: 0,
+    resumable: true,
+    status: 'completed',
+    kind: 'http',
+    segments: segments(4, 96 * MiB, 4),
+    formatId: null,
+    matchedRuleId: null,
+    pipelineNote: null,
+    peers: null,
+    sha256: 'a7f3c9e1b5d80246c3e9a1f7b4d80c26e5a9f1b3d7c04862af19b5e3d7c20468',
+    expectedSha256: 'a7f3c9e1b5d80246c3e9a1f7b4d80c26e5a9f1b3d7c04862af19b5e3d7c20468',
+    error: null,
+    createdAt: '2026-12-11T07:55:00Z',
+    updatedAt: '2026-12-11T08:01:00Z',
+  },
+];
+
+const diagnosis: Diagnosis = {
+  bottleneck: 'perConnectionCap',
+  headline: 'The server allows 12 sockets, so sixteen segments queue behind them.',
+  facts: ['median first byte 92 ms', '3 segments retried', 'no speed cap', 'disk idle'],
+  activeConnections: 12,
+  throttledConnections: 4,
+  medianTtfbMs: 92,
+  networkPct: 88,
+  diskPct: 4,
+  throttlePct: 8,
+};
+
+function snapshot(wander = 1): TelemetrySnapshot {
+  const live = tasks.filter((t) => t.status === 'active');
+  return {
+    totalSpeedBps: live.reduce((n, t) => n + t.speedBps, 0) * wander,
+    activeDownloads: live.length,
+    activeSockets: 31,
+    speedLimitBps: 15 * MiB,
+    userSpeedLimitBps: null,
+    callMode: false,
+    autoCallMode: true,
+    detectedCallApp: null,
+    bridgePort: 9420,
+    bridgeListening: true,
+    bridgeError: null,
+    bridgeToken: 'ks_mock_token_for_preview_only',
+    sidecars: { ytDlpAvailable: true, ffmpegAvailable: true, torrentBackend: 'libtorrent 2.0' },
+    queueConfig: {
+      maxConcurrentDownloads: 4,
+      maxPerHost: 4,
+      scheduleStartHour: null,
+      scheduleEndHour: null,
+    },
+    rules: [],
+    rssFeeds: [],
+    downloads: tasks,
+    diagnoses: { t1: diagnosis, t2: diagnosis, t3: diagnosis, t4: diagnosis },
+    hostBudgets: {
+      'cdn.example.org': { limit: 12, inFlight: 12 },
+      'slow.example.com': { limit: 4, inFlight: 0 },
+    },
+  };
+}
+
+export function installMockBridge() {
+  const callbacks = new Map<number, (payload: unknown) => void>();
+  let nextId = 1;
+  let tick = 0;
+
+  const step = () => {
+    tick += 1;
+    for (const task of tasks) {
+      if (task.status !== 'active') continue;
+      task.segments.forEach((s) => {
+        const total = s.endByte - s.startByte + 1;
+        if (s.completed) return;
+        s.downloadedBytes = Math.min(total, s.downloadedBytes + total * 0.006);
+        s.speedBps = (1.4 + Math.sin(tick / 5 + s.index) * 0.9) * MiB;
+        if (s.downloadedBytes >= total) s.completed = true;
+      });
+      task.downloadedBytes = sum(task.segments);
+      task.speedBps = (task.kind === 'torrent' ? 3.9 : 11.9) * MiB;
+    }
+    // A little wander so the sparkline has a shape instead of a straight edge.
+    const wander = 1 + Math.sin(tick / 6) * 0.15 + Math.sin(tick / 2.3) * 0.06;
+    const snap = snapshot(wander);
+    callbacks.forEach((cb) => cb({ event: 'telemetry:update', id: 0, payload: snap }));
+    return snap;
+  };
+
+  const internals = {
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { windowLabel: 'main', label: 'main' } },
+    transformCallback(cb: (payload: unknown) => void) {
+      const id = nextId++;
+      callbacks.set(id, cb);
+      return id;
+    },
+    async invoke(cmd: string, args?: Record<string, unknown>) {
+      if (cmd === 'get_snapshot') return snapshot();
+      if (cmd === 'plugin:event|listen') {
+        // Prime the sparkline with a full minute of samples before going live.
+        for (let i = 0; i < 60; i += 1) step();
+        setInterval(step, 700);
+        return args?.handler ?? 1;
+      }
+      if (cmd === 'plugin:event|unlisten') return null;
+      if (cmd === 'check_update') return { currentVersion: '0.3.0', latestVersion: '0.3.0', updateAvailable: false, releaseUrl: '' };
+      if (cmd === 'check_duplicate') return null;
+      if (cmd === 'probe_url')
+        return {
+          url: args?.url,
+          filename: String(args?.url ?? '').split('/').pop() || 'file.bin',
+          host: 'example.org',
+          totalBytes: 512 * MiB,
+          resumable: true,
+          contentType: 'application/octet-stream',
+          isStream: false,
+        };
+      if (cmd === 'expand_batch') return [String(args?.input ?? '')];
+      return null;
+    },
+  };
+
+  (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = internals;
+}

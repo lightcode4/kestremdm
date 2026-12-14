@@ -12,6 +12,9 @@ download managers, not to produce a flattering headline:
                 work-stealing abandons it
   resume        SIGKILL mid-transfer, restart, and count how many bytes the
                 origin had to serve again
+  connections   four downloads against a per-IP connection ceiling
+  ipthrottle    one address, one token bucket: more connections are slower, and
+                the client has to notice
 
 Every run is verified against the origin's SHA-256, because a transfer that
 returns the wrong bytes at high speed is not a fast download, it is corruption.
@@ -60,7 +63,7 @@ def free_port() -> int:
 
 class Origin:
     def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int, straggler: bool,
-                 max_conns: int = 0):
+                 max_conns: int = 0, shared_rate: float = 0.0, penalty: float = 0.0):
         self.size_mb = size_mb
         self.per_conn_mbs = per_conn_mbs
         self.latency_ms = latency_ms
@@ -68,6 +71,10 @@ class Origin:
         # A per-IP connection ceiling, the way a CDN edge enforces one: the extra
         # connections are reset, not queued.
         self.max_conns = max_conns
+        # A per-IP token bucket: every connection draws from one budget, and each
+        # extra connection also shortens it (the handshake and slow-start cost).
+        self.shared_rate = shared_rate
+        self.penalty = penalty
         self.proc = None
         self.info = {}
 
@@ -85,6 +92,8 @@ class Origin:
             cmd.append("--straggler")
         if self.max_conns:
             cmd += ["--max-conns", str(self.max_conns)]
+        if self.shared_rate:
+            cmd += ["--shared-rate", str(self.shared_rate), "--penalty", str(self.penalty)]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         line = self.proc.stdout.readline()
         if not line:
@@ -285,12 +294,12 @@ def re_downloaded(ranges, spans) -> int:
                 total += hi - lo + 1
     return total
 
-def run_kestrem(url, workdir: Path, timeout: float) -> Result:
+def run_kestrem_n(url, workdir: Path, timeout: float, segments: int = 16) -> Result:
     workdir.mkdir(parents=True, exist_ok=True)
     cpu0 = child_cpu()
     started = time.perf_counter()
     proc = subprocess.run(
-        [str(KESTREM), url, "16", str(workdir), "--json"],
+        [str(KESTREM), url, str(segments), str(workdir), "--json"],
         capture_output=True, text=True, timeout=timeout,
         env=kestrem_env(workdir),
     )
@@ -308,7 +317,12 @@ def run_kestrem(url, workdir: Path, timeout: float) -> Result:
 
     path = Path(done["path"])
     ok = path.exists() and done.get("sha256") == sha256_of(path)
-    return Result("kestrem", seconds, cpu, path.stat().st_size, ok, "16 segments, work-stealing")
+    label = "16 segments, work-stealing" if segments == 16 else f"{segments} segments"
+    return Result("kestrem", seconds, cpu, path.stat().st_size, ok, label)
+
+
+def run_kestrem(url, workdir: Path, timeout: float) -> Result:
+    return run_kestrem_n(url, workdir, timeout, 16)
 
 
 def run_aria2(url, workdir: Path, timeout: float) -> Result:
@@ -403,8 +417,8 @@ def run_aria2_mirror(primary, mirror, workdir: Path, timeout: float) -> Result:
     return Result("aria2", seconds, cpu, out.stat().st_size, True, "both URIs listed")
 
 
-def run_curl16(url, workdir: Path, timeout: float) -> Result:
-    """Control group: 16 independent curls, one byte range each.
+def run_curl_parts(url, workdir: Path, timeout: float, parts: int) -> Result:
+    """Control group: N independent curls, one byte range each.
 
     Nothing coordinates them, so this is the best any client could do against
     this origin. If kestrem matches it the origin is not the bottleneck; if it
@@ -412,7 +426,6 @@ def run_curl16(url, workdir: Path, timeout: float) -> Result:
     """
     workdir.mkdir(parents=True, exist_ok=True)
     size = int(url_size(url))
-    parts = 16
     span = size // parts
     cpu0 = child_cpu()
     started = time.perf_counter()
@@ -430,9 +443,14 @@ def run_curl16(url, workdir: Path, timeout: float) -> Result:
     seconds = time.perf_counter() - started
     cpu = child_cpu() - cpu0
     total = sum(p.stat().st_size for p in workdir.iterdir() if p.is_file())
+    label = f"curl x{parts}"
     if any(p.returncode != 0 for p in procs) or total != size:
-        return Result("curl x16", seconds, cpu, total, False, "control group incomplete")
-    return Result("curl x16", seconds, cpu, total, True, "16 unmanaged connections (server ceiling)")
+        return Result(label, seconds, cpu, total, False, "control group incomplete")
+    return Result(label, seconds, cpu, total, True, f"{parts} unmanaged connections")
+
+
+def run_curl16(url, workdir: Path, timeout: float) -> Result:
+    return run_curl_parts(url, workdir, timeout, 16)
 
 
 def kestrem_env_tls(workdir: Path, cert: str) -> dict:
@@ -1201,6 +1219,67 @@ def run_connections_scenario(size_mb, per_conn, latency, timeout, reps=1):
     }
 
 
+def run_ipthrottle_scenario(size_mb, latency, timeout, reps=1):
+    """One address, one token bucket: more connections can make it slower.
+
+    A CDN that meters per source IP hands every connection a share of the same
+    budget, so sixteen sockets get a sixteenth each and the extra handshakes and
+    slow-starts cost more than they buy. Nothing in the response says so, which
+    is why a client that assumes more connections are better gets slower without
+    ever being told.
+
+    The control is the same fan-out done by plain curl: it has the same handicap
+    and no way to notice, so the gap between the two columns is what an adaptive
+    client is worth.
+    """
+    rates = [1, 4, 8, 16]
+    rows = []
+    for parts in rates:
+        kestrem_runs, curl_runs = [], []
+        for rep in range(reps):
+            with Origin(size_mb, 8.0, latency, False, shared_rate=8.0, penalty=0.2) as origin:
+                workdir = TMP_ROOT / f"ip-{parts}-kestrem-{rep}"
+                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    kestrem_runs.append(run_kestrem_n(origin.info["url"], workdir, timeout, parts))
+                except subprocess.TimeoutExpired:
+                    kestrem_runs.append(Result("kestrem", None, 0, 0, False, "timed out"))
+                # Same server state for the control: the bucket refills per peer,
+                # and kestrem has just been drinking from it.
+                origin.reset()
+                workdir = TMP_ROOT / f"ip-{parts}-curl-{rep}"
+                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    curl_runs.append(run_curl_parts(origin.info["url"], workdir, timeout, parts))
+                except subprocess.TimeoutExpired:
+                    curl_runs.append(Result(f"curl x{parts}", None, 0, 0, False, "timed out"))
+
+        def median_seconds(runs):
+            usable = [r.seconds for r in runs if r.seconds is not None]
+            return None if not usable else round(sorted(usable)[len(usable) // 2], 2)
+
+        rows.append({
+            "parts": parts,
+            "kestrem": median_seconds(kestrem_runs),
+            "kestrem_verified": all(r.ok for r in kestrem_runs),
+            "curl": median_seconds(curl_runs),
+            "curl_verified": all(r.ok for r in curl_runs),
+        })
+
+    return {
+        "scenario": "ipthrottle",
+        "title": "One address, one token bucket: when more connections are slower",
+        "size_mb": size_mb,
+        "per_conn_mbs": 8.0,
+        "latency_ms": latency,
+        "straggler": False,
+        "reps": reps,
+        "shared_rate": 8.0,
+        "penalty": 0.2,
+        "rows": rows,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # reporting
 # --------------------------------------------------------------------------- #
@@ -1254,6 +1333,26 @@ def render_markdown(report) -> str:
             lines.append("`refused` counts connections the origin reset because the ceiling was")
             lines.append("already reached. A fixed sixteen is right on one row of this table and")
             lines.append("wrong on the others; a fixed sixty-four is right on a different row.")
+        elif sc["scenario"] == "ipthrottle":
+            lines.append("| connections | kestrem | plain curl x n | floor |")
+            lines.append("| --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                floor = sc["size_mb"] / sc["shared_rate"]
+                lines.append(
+                    f"| {r['parts']} | {r['kestrem']:.2f} | {r['curl']:.2f} | {floor:.2f} |"
+                )
+            lines.append("")
+            lines.append(
+                f"The address gets {sc['shared_rate']:g} MiB/s in total, less "
+                f"{sc['penalty']:g} of it for every connection past the first.\n"
+                f"`floor` is the file divided by the whole bucket: {sc['size_mb']:g} MB can never\n"
+                "arrive faster than that, however many sockets are open."
+            )
+            lines.append("")
+            lines.append("Plain curl does exactly what it is told and pays the handicap. \n"
+                         "kestrem measures the rate at sixteen, halves the pool, keeps the smaller\n"
+                         "pool when the rate holds, and reports the change — so the number stops\n"
+                         "falling off a cliff as connections are added.")
         elif sc["scenario"] == "h2cap":
             lines.append("| tool | done in (s) | completed | verified | note |")
             lines.append("| --- | --- | --- | --- | --- |")
@@ -1310,7 +1409,7 @@ def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
     ap.add_argument("--scenario", default="all",
                     choices=["all", "segment-cap", "straggler", "resume", "resume-h2", "h2", "h2cap",
-                             "mirror", "tamper", "connections"])
+                             "mirror", "tamper", "connections", "ipthrottle"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -1357,6 +1456,9 @@ def main():
         # every ceiling, which is the whole point of the scenario.
         scenarios.append(run_connections_scenario(
             max(args.size_mb, 32), args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "ipthrottle"):
+        scenarios.append(run_ipthrottle_scenario(
+            args.size_mb, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "resume-h2") and shutil.which("node"):
         scenarios.append(run_resume_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout, tls=True))

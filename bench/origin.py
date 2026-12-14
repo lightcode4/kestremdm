@@ -39,11 +39,20 @@ def make_block(seed: int = 20261210) -> bytes:
 
 
 class Origin:
-    def __init__(self, size_bytes: int, per_conn_rate: int, latency_ms: int, straggler: bool):
+    def __init__(self, size_bytes: int, per_conn_rate: int, latency_ms: int, straggler: bool,
+                 shared_rate: int = 0, penalty: float = 0.0):
         self.size_bytes = size_bytes
         self.per_conn_rate = per_conn_rate
         self.latency_ms = latency_ms
         self.straggler = straggler
+        # A per-IP rate limiter, which is a different animal from a per-connection
+        # cap. Real edges exist that allow sixteen connections and then hand the
+        # address as a whole less than they handed one connection: measured on
+        # proof.ovh.net, one stream moved 3.7 MB/s, sixteen moved 0.75 MB/s, and a
+        # later single stream was refused outright. The aggregate is
+        # shared_rate / (1 + penalty * (n - 1)) and every connection splits it.
+        self.shared_rate = shared_rate
+        self.penalty = penalty
         self.straggler_slots = 4
         self.block = make_block()
         # Materialise the payload once. Slicing a prebuilt buffer keeps the
@@ -271,6 +280,14 @@ def make_handler(origin: Origin):
                     sent += take
                     with origin.lock:
                         origin.bytes_served += take
+                    if origin.shared_rate:
+                        # The whole address shares one bucket, so what this socket
+                        # gets depends on how many are open — the feedback loop that
+                        # makes more connections slower rather than faster.
+                        with origin.lock:
+                            n = max(1, origin.live)
+                        total = origin.shared_rate / (1.0 + origin.penalty * (n - 1))
+                        rate = max(4096.0, total / n)
                     # Token bucket: keep the socket at `rate` bytes/sec.
                     target = sent / rate
                     elapsed = time.perf_counter() - started
@@ -295,12 +312,17 @@ def main():
     ap.add_argument("--close", action="store_true",
                     help="close the socket after each range (default: keep-alive, like a real CDN)")
     ap.add_argument("--no-range", action="store_true", help="pretend byte ranges are unsupported")
+    ap.add_argument("--shared-rate", type=float, default=0.0,
+                    help="MiB/s for the whole address, split across open connections; 0 = per-connection only")
+    ap.add_argument("--penalty", type=float, default=0.0,
+                    help="how much the aggregate shrinks per extra connection (0.2 = -17%% at 16 open)")
     ap.add_argument("--max-conns", type=int, default=0,
                     help="concurrent connection ceiling per client, like a CDN's per-IP limit; 0 = unlimited")
     args = ap.parse_args()
 
     size_bytes = int(args.size_mb * (1 << 20))
-    origin = Origin(size_bytes, int(args.per_conn_rate * (1 << 20)), args.latency_ms, args.straggler)
+    origin = Origin(size_bytes, int(args.per_conn_rate * (1 << 20)), args.latency_ms, args.straggler,
+                    shared_rate=int(args.shared_rate * (1 << 20)), penalty=args.penalty)
     origin.keep_alive = not args.close
     origin.ranges_enabled = not args.no_range
     origin.max_conns = args.max_conns

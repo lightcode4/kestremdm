@@ -27,6 +27,14 @@ function formatSpeed(bps: number): string {
   return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
+/** Remaining time at the current rate, in the same compact style as the speed. */
+function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '—';
+  if (seconds < 60) return `${Math.ceil(seconds)}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${String(Math.ceil(seconds % 60)).padStart(2, '0')}s`;
+  return `${Math.floor(seconds / 3600)}h ${String(Math.floor((seconds % 3600) / 60)).padStart(2, '0')}m`;
+}
+
 function progressPct(task: DownloadTask): number {
   if (task.status === 'completed') return 100;
   if (!task.totalBytes || task.totalBytes === 0) return 0;
@@ -128,7 +136,13 @@ export default function App() {
   const [query, setQuery] = useState('');
 
   // Add / Batch / Grabber modal state
-  const [showAdd, setShowAdd] = useState(false);
+  // `?add=1` (with ?mock=1) opens this dialog on boot so the design can be
+  // screenshotted and reviewed like any other surface.
+  const [showAdd, setShowAdd] = useState(
+    () =>
+      new URLSearchParams(window.location.search).get('mock') === '1' &&
+      new URLSearchParams(window.location.search).get('add') === '1'
+  );
   const [addMode, setAddMode] = useState<'single' | 'batch' | 'grabber'>('single');
   const [newUrl, setNewUrl] = useState('');
   const [mirrorsText, setMirrorsText] = useState('');
@@ -342,20 +356,66 @@ export default function App() {
     const h = rect.height;
     ctx.clearRect(0, 0, w, h);
 
-    const maxVal = Math.max(20, ...history) * 1.15;
+    // Leave a strip at the top for the caption and a hair at the bottom so a
+    // zero sample still sits on the baseline instead of the edge.
+    const top = 20;
+    const bottom = 6;
+    const maxVal = Math.max(1, ...history) * 1.08;
     const step = w / (history.length - 1);
-    const stroke = snapshot.callMode ? '#f59e0b' : '#22d3ee';
+    const stroke = snapshot.callMode ? '#f5b14c' : '#38e1d0';
 
+    // Baseline grid: four hairlines, no labels — enough to read the shape of a burst.
+    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 3; i += 1) {
+      const y = Math.round(top + ((h - top - bottom) / 3) * i) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    const point = (v: number, i: number): [number, number] => [
+      i * step,
+      h - bottom - (v / maxVal) * (h - top - bottom),
+    ];
+
+    // Filled area under the curve, fading to nothing at the baseline.
+    const fill = ctx.createLinearGradient(0, 0, 0, h);
+    fill.addColorStop(0, snapshot.callMode ? 'rgba(245,177,76,0.28)' : 'rgba(56,225,208,0.26)');
+    fill.addColorStop(1, 'rgba(56,225,208,0)');
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    history.forEach((v, i) => {
+      const [x, y] = point(v, i);
+      ctx.lineTo(x, y);
+    });
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+
+    // The line itself.
     ctx.beginPath();
     history.forEach((v, i) => {
-      const x = i * step;
-      const y = h - (v / maxVal) * (h - 8) - 4;
+      const [x, y] = point(v, i);
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
     ctx.strokeStyle = stroke;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 1.75;
+    ctx.lineJoin = 'round';
+    ctx.shadowColor = stroke;
+    ctx.shadowBlur = 8;
     ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Leading edge: a dot on the newest sample, so the graph reads as live.
+    const [lx, ly] = point(history[history.length - 1], history.length - 1);
+    ctx.beginPath();
+    ctx.arc(lx - 1, ly, 2.4, 0, Math.PI * 2);
+    ctx.fillStyle = stroke;
+    ctx.fill();
   }, [history, snapshot.callMode]);
 
   function notify(
@@ -694,7 +754,7 @@ export default function App() {
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
-      className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100 relative"
+      className="k-app"
     >
       {dragging && (
         <div className="fixed inset-0 bg-zinc-950/85 border-2 border-dashed border-cyan-400 z-50 flex items-center justify-center pointer-events-none">
@@ -704,67 +764,74 @@ export default function App() {
         </div>
       )}
       {/* Header */}
-      <header className="border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5 flex items-center justify-between gap-3 select-none">
-        <div className="flex items-center gap-3">
-          <img
-            src="/kestrel-icon.png"
-            alt="KestremDM"
-            className="h-6 w-6 rounded-md border border-zinc-700/80"
-          />
-          <span className="font-semibold text-sm tracking-tight">KestremDM</span>
-          {updateInfo?.updateAvailable && (
-            <button
-              onClick={() => openDownloadedFile(updateInfo.releaseUrl)}
-              className="font-mono text-[11px] px-2 py-0.5 rounded border border-emerald-400/70 bg-emerald-400/15 text-emerald-300 cursor-pointer"
-            >
-              Update v{updateInfo.latestVersion} ↗
-            </button>
-          )}
+      <header className="k-top">
+        <div className="k-brand">
+          <img src="/kestrel-icon.png" alt="KestremDM" />
+          <div className="leading-tight">
+            <b className="block">KestremDM</b>
+            <span>segment engine</span>
+          </div>
+        </div>
+
+        <div className="k-search">
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.4"
+            className="shrink-0 text-zinc-500"
+            aria-hidden="true"
+          >
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.2-3.2" />
+          </svg>
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter queue..."
-            className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1 text-xs w-48 focus:outline-none focus:border-cyan-400"
+            placeholder="Filter the queue"
+            aria-label="Filter the queue"
           />
+          <kbd onClick={() => { setPaletteQuery(''); setShowPalette(true); }}>⌘K</kbd>
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
+        {updateInfo?.updateAvailable && (
           <button
-            onClick={() => {
-              setPaletteQuery('');
-              setShowPalette(true);
-            }}
-            className="px-2 py-1 rounded border border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-cyan-400 hover:text-zinc-200 font-mono cursor-pointer"
-            title="Open Command Palette & Time Machine Search"
+            onClick={() => openDownloadedFile(updateInfo.releaseUrl)}
+            className="k-btn"
+            data-tone="good"
           >
-            ⌘K
+            Update v{updateInfo.latestVersion} ↗
           </button>
-          <button
-            onClick={openSettings}
-            className="px-2.5 py-1 rounded border border-zinc-800 bg-zinc-900 hover:border-cyan-400 font-mono cursor-pointer"
-          >
-            RULES & QUEUE
+        )}
+
+        <div className="ml-auto flex items-center gap-2">
+          <button onClick={openSettings} className="k-btn">
+            RULES &amp; QUEUE
           </button>
           {snapshot.speedLimitBps !== null && (
             <button
               onClick={openSettings}
               title={`Bandwidth capped at ${formatSpeed(snapshot.speedLimitBps)} — click to change`}
-              className="px-2.5 py-1 rounded border border-amber-400/60 text-amber-400 bg-amber-400/10 font-mono cursor-pointer hover:bg-amber-400/20"
+              className="k-btn"
+              data-tone="warn"
             >
+              <span className="k-dot" style={{ opacity: 0.8 }} />
               CAP {formatSpeed(snapshot.speedLimitBps)}
             </button>
           )}
           <button
             onClick={cycleCallMode}
             title="Throttle downloads during calls — click to cycle OFF → AUTO (detect Zoom/Meet/Discord) → FORCE (always throttled)"
-            className={`px-2.5 py-1 rounded border font-mono cursor-pointer transition ${
-              callModeLabel === 'FORCE'
-                ? 'border-amber-400 text-amber-400 bg-amber-400/15'
-                : callModeLabel === 'AUTO'
-                  ? 'border-emerald-400/70 text-emerald-400 bg-emerald-400/10'
-                  : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-emerald-400'
-            }`}
+            className="k-btn"
+            data-on={callModeLabel !== 'OFF'}
+            data-tone={callModeLabel === 'FORCE' ? 'warn' : undefined}
           >
+            <span
+              className="k-dot"
+              style={{ opacity: callModeLabel === 'OFF' ? 0.35 : 1 }}
+            />
             CALL · {callModeLabel}
             {snapshot.detectedCallApp ? ` (${snapshot.detectedCallApp})` : ''}
           </button>
@@ -774,7 +841,7 @@ export default function App() {
                 .then(() => notify('info', 'All downloads paused'))
                 .catch((e) => fail('Pausing everything', e))
             }
-            className="px-2.5 py-1 rounded border border-zinc-800 bg-zinc-900 hover:border-cyan-400 font-mono cursor-pointer"
+            className="k-btn"
           >
             PAUSE ALL
           </button>
@@ -785,89 +852,106 @@ export default function App() {
               setErrorMsg(null);
               setShowAdd(true);
             }}
-            className="px-3 py-1 rounded bg-cyan-400 text-zinc-950 font-semibold hover:bg-cyan-300 cursor-pointer"
+            className="k-btn k-btn--accent"
           >
-            + Add URL / Batch
+            + Add download
           </button>
         </div>
       </header>
 
-      {/* Telemetry Strip */}
-      <section className="border-b border-zinc-800 bg-zinc-900/40 px-4 py-3 grid grid-cols-12 gap-4 items-center">
-        <div className="col-span-4 grid grid-cols-3 gap-2.5">
-          <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950">
-            <div className="flex justify-between text-[11px] font-mono text-zinc-400">
-              <span>DOWNSTREAM</span>
-            </div>
-            <div className="text-base font-mono font-semibold tabular-nums text-cyan-400 mt-0.5">
-              {formatSpeed(snapshot.totalSpeedBps)}
-            </div>
-          </div>
-          <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950">
-            <div className="text-[11px] font-mono text-zinc-400">SOCKETS</div>
-            <div className="text-base font-mono font-semibold tabular-nums mt-0.5">
-              {snapshot.activeSockets}
-            </div>
-          </div>
-          <div className="border border-zinc-800 rounded p-2.5 bg-zinc-950">
-            <div className="text-[11px] font-mono text-zinc-400">SLOTS</div>
-            <div className="text-base font-mono font-semibold tabular-nums text-emerald-400 mt-0.5">
-              {snapshot.activeDownloads}/{snapshot.queueConfig.maxConcurrentDownloads}
-            </div>
+      {/* Telemetry strip */}
+      <section className="k-stats">
+        <div className="k-stat">
+          <div className="k-stat__k">Downstream</div>
+          <div className="k-stat__v" data-tone="acc">
+            {formatSpeed(snapshot.totalSpeedBps)}
           </div>
         </div>
-        <div className="col-span-8 h-14 rounded border border-zinc-800 bg-zinc-950 overflow-hidden">
-          <canvas ref={canvasRef} className="w-full h-full block" />
+        <div className="k-stat">
+          <div className="k-stat__k">Open sockets</div>
+          <div className="k-stat__v">
+            {snapshot.activeSockets}
+          </div>
+        </div>
+        <div className="k-stat">
+          <div className="k-stat__k">Slots in use</div>
+          <div className="k-stat__v" data-tone="good">
+            {snapshot.activeDownloads}<small>/ {snapshot.queueConfig.maxConcurrentDownloads}</small>
+          </div>
+        </div>
+        <div className="k-chart">
+          <span className="k-chart__tag">Downstream · last 60 s</span>
+          <canvas ref={canvasRef} />
         </div>
       </section>
 
-      {/* Main 3-Pane Workspace */}
-      <div className="flex-1 grid grid-cols-12 min-h-0">
+      {/* Main workspace */}
+      <div className="k-work">
         {/* Sidebar */}
-        <aside className="col-span-2 border-r border-zinc-800 bg-zinc-900/40 p-3 flex flex-col justify-between gap-4 min-h-0 overflow-y-auto">
-          <nav className="space-y-1 text-xs">
-            {(['all', 'active', 'verifying', 'queued', 'paused', 'completed', 'failed'] as const).map(
-              (status) => (
+        <aside className="k-side">
+          <div>
+            <div className="k-side__label">Queue</div>
+            <nav className="space-y-0.5">
+              {(
+                [
+                  { key: 'all', label: 'All', tone: '#8b93a7' },
+                  { key: 'active', label: 'Active', tone: 'var(--acc)' },
+                  { key: 'verifying', label: 'Verifying', tone: '#a78bfa' },
+                  { key: 'queued', label: 'Queued', tone: '#a9b2c6' },
+                  { key: 'paused', label: 'Paused', tone: 'var(--warn)' },
+                  { key: 'completed', label: 'Completed', tone: 'var(--good)' },
+                  { key: 'failed', label: 'Failed', tone: 'var(--bad)' },
+                ] as const
+              ).map((entry) => (
                 <button
-                  key={status}
-                  onClick={() => setFilter(status)}
-                  className={`w-full text-left px-2.5 py-1.5 rounded font-mono uppercase cursor-pointer ${
-                    filter === status
-                      ? 'bg-zinc-800 text-cyan-400 font-semibold'
-                      : 'text-zinc-400 hover:bg-zinc-900'
-                  }`}
+                  key={entry.key}
+                  onClick={() => setFilter(entry.key)}
+                  className="k-filter"
+                  data-active={filter === entry.key}
+                  aria-current={filter === entry.key}
                 >
-                  {status}
+                  <span className="k-filter__dot" style={{ color: entry.tone }} />
+                  <span className="k-filter__name">{entry.label}</span>
+                  <span className="k-filter__count">
+                    {entry.key === 'all'
+                      ? snapshot.downloads.length
+                      : snapshot.downloads.filter((d) => d.status === entry.key).length}
+                  </span>
                 </button>
-              )
-            )}
-          </nav>
+              ))}
+            </nav>
+          </div>
 
-          <div className="border-t border-zinc-800 pt-3 font-mono text-[11px] text-zinc-500 space-y-1.5">
-            <div className="flex justify-between">
+          <div className="k-health">
+            <div className="k-health__row">
               <span>WORK-STEAL</span>
-              <span className={stolenCount > 0 ? 'text-amber-400' : 'text-zinc-600'}>
-                {stolenCount > 0 ? `${stolenCount} STOLEN` : 'IDLE'}
+              <span className="k-health__val" data-tone={stolenCount > 0 ? 'warn' : undefined}>
+                <span className="k-dot" style={{ opacity: stolenCount > 0 ? 1 : 0.2 }} />
+                {stolenCount > 0 ? `${stolenCount} stolen` : 'idle'}
               </span>
             </div>
-            <div className="flex justify-between">
-              <span>yt-dlp</span>
+            <div className="k-health__row">
+              <span>YT-DLP</span>
               <span
-                className={snapshot.sidecars.ytDlpAvailable ? 'text-emerald-400' : 'text-zinc-600'}
+                className="k-health__val"
+                data-tone={snapshot.sidecars.ytDlpAvailable ? 'good' : undefined}
               >
-                {snapshot.sidecars.ytDlpAvailable ? 'READY' : 'MISSING'}
+                <span className="k-dot" style={{ opacity: snapshot.sidecars.ytDlpAvailable ? 1 : 0.2 }} />
+                {snapshot.sidecars.ytDlpAvailable ? 'ready' : 'missing'}
               </span>
             </div>
-            <div className="flex justify-between">
+            <div className="k-health__row">
               <span>TORRENT</span>
               <span
-                className={snapshot.sidecars.torrentBackend ? 'text-emerald-400' : 'text-zinc-600'}
+                className="k-health__val"
+                data-tone={snapshot.sidecars.torrentBackend ? 'good' : undefined}
               >
-                {snapshot.sidecars.torrentBackend ?? 'MISSING'}
+                <span className="k-dot" style={{ opacity: snapshot.sidecars.torrentBackend ? 1 : 0.2 }} />
+                {snapshot.sidecars.torrentBackend ?? 'missing'}
               </span>
             </div>
             <div
-              className="flex justify-between"
+              className="k-health__row"
               title={
                 snapshot.bridgeError
                   ? `Browser extension can't reach the app: ${snapshot.bridgeError}`
@@ -878,24 +962,21 @@ export default function App() {
             >
               <span>EXT BRIDGE</span>
               <span
-                className={
-                  snapshot.bridgeListening
-                    ? 'text-emerald-400'
-                    : snapshot.bridgeError
-                      ? 'text-rose-400'
-                      : 'text-zinc-600'
-                }
+                className="k-health__val"
+                data-tone={snapshot.bridgeListening ? 'good' : snapshot.bridgeError ? 'bad' : undefined}
               >
+                <span className="k-dot" style={{ opacity: snapshot.bridgeListening ? 1 : 0.2 }} />
                 {snapshot.bridgeListening
                   ? `:${snapshot.bridgePort}`
                   : snapshot.bridgeError
-                    ? 'DOWN'
-                    : 'STARTING'}
+                    ? 'down'
+                    : 'starting'}
               </span>
             </div>
             {snapshot.bridgeError && (
               <div
-                className="text-rose-400/90 leading-snug select-text break-words line-clamp-2"
+                className="text-[10px] leading-snug select-text break-words line-clamp-2"
+                style={{ color: 'var(--bad)' }}
                 title={snapshot.bridgeError}
               >
                 {snapshot.bridgeError}
@@ -903,64 +984,50 @@ export default function App() {
             )}
             <button
               onClick={() => setWatchClipboard((v) => !v)}
-              className={`w-full py-1 rounded border cursor-pointer ${
-                watchClipboard
-                  ? 'border-cyan-400/70 bg-cyan-400/10 text-cyan-300'
-                  : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-cyan-400'
-              }`}
+              className="k-btn mt-1 w-full justify-center"
+              data-on={watchClipboard}
             >
-              CLIPBOARD: {watchClipboard ? 'WATCHING' : 'OFF'}
+              <span className="k-dot" style={{ opacity: watchClipboard ? 1 : 0.25 }} />
+              Clip watch: {watchClipboard ? 'on' : 'off'}
             </button>
             {snapshot.bridgeToken && (
-              <button
-                onClick={copyBridgeToken}
-                className="w-full mt-1 py-1 rounded border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-cyan-400 cursor-pointer"
-              >
-                {copiedToken ? '✓ Token Copied' : 'Copy Ext Token'}
+              <button onClick={copyBridgeToken} className="k-btn w-full justify-center">
+                {copiedToken ? '✓ Token copied' : 'Copy ext token'}
               </button>
             )}
           </div>
         </aside>
 
         {/* Queue */}
-        <main className="col-span-6 border-r border-zinc-800 divide-y divide-zinc-800/80 overflow-y-auto">
+        <main className="k-rows">
           {filteredDownloads.length === 0 ? (
-            <div className="p-10 text-center font-mono text-xs text-zinc-500">
-              No downloads yet. Click <span className="text-cyan-400">+ Add URL / Batch</span> to
-              add HTTP files, YouTube/HLS streams, or Magnet links.
+            <div className="k-empty">
+              Nothing here yet. Drop a link anywhere, or hit <b>+ Add download</b> for HTTP files,
+              YouTube/HLS streams and magnets.
             </div>
           ) : (
             filteredDownloads.map((d) => {
               const pct = progressPct(d);
-              const badgeStyle =
-                d.kind === 'torrent'
-                  ? 'border-emerald-400/60 text-emerald-400'
-                  : d.kind === 'stream'
-                    ? 'border-amber-400/60 text-amber-400'
-                    : 'border-cyan-400/50 text-cyan-400';
-
+              const isFailed = d.status === 'failed';
               return (
                 <div
                   key={d.id}
                   onClick={() => setSelectedId(d.id)}
-                  className={`px-4 py-3 cursor-pointer border-l-2 transition ${
-                    selected?.id === d.id
-                      ? 'bg-zinc-900/80 border-l-cyan-400'
-                      : 'border-l-transparent hover:bg-zinc-900/40'
-                  }`}
+                  className="k-row"
+                  data-sel={selected?.id === d.id}
+                  data-failed={isFailed}
                 >
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="text-xs font-medium truncate">{d.filename}</span>
+                  <div className="k-row__head">
+                    <span className="k-row__name">{d.filename}</span>
+                    <span className="k-badge" data-kind={d.kind}>
+                      {d.kind === 'torrent' ? 'BT' : d.kind}
+                    </span>
+                    <div className="ml-auto flex items-center gap-2 shrink-0">
                       <span
-                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded border shrink-0 uppercase ${badgeStyle}`}
+                        className="k-row__speed"
+                        data-state={d.status === 'active' ? 'live' : isFailed ? 'failed' : 'idle'}
                       >
-                        {d.kind === 'torrent' ? 'BT' : d.kind}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="font-mono text-xs tabular-nums text-cyan-400">
-                        {d.status === 'active' ? formatSpeed(d.speedBps) : d.status.toUpperCase()}
+                        {d.status === 'active' ? formatSpeed(d.speedBps) : d.status}
                       </span>
                       {d.status !== 'completed' ? (
                         <button
@@ -969,7 +1036,8 @@ export default function App() {
                             toggleTask(d);
                           }}
                           title={d.status === 'active' ? 'Pause' : 'Resume'}
-                          className="px-2 py-0.5 rounded border border-zinc-700 bg-zinc-950 font-mono text-[11px] hover:border-cyan-400 cursor-pointer"
+                          aria-label={d.status === 'active' ? `Pause ${d.filename}` : `Resume ${d.filename}`}
+                          className="k-iconbtn"
                         >
                           {d.status === 'active' ? '❚❚' : '▶'}
                         </button>
@@ -980,9 +1048,11 @@ export default function App() {
                             revealFile(d.destination);
                           }}
                           title="Reveal in Finder / Explorer"
-                          className="px-2 py-0.5 rounded border border-zinc-700 bg-zinc-950 font-mono text-[11px] hover:border-emerald-400 text-emerald-400 cursor-pointer"
+                          aria-label={`Reveal ${d.filename}`}
+                          className="k-iconbtn"
+                          data-tone="good"
                         >
-                          OPEN DIR
+                          ⌕
                         </button>
                       )}
                       <button
@@ -992,15 +1062,16 @@ export default function App() {
                         }}
                         title="Remove from queue (undoable)"
                         aria-label={`Remove ${d.filename} from queue`}
-                        className="ml-3 px-1.5 py-0.5 rounded border border-zinc-800 bg-zinc-950 font-mono text-[11px] text-zinc-500 hover:border-rose-400 hover:text-rose-400 cursor-pointer"
+                        className="k-iconbtn"
+                        data-tone="bad"
                       >
                         ✕
                       </button>
                     </div>
                   </div>
 
-                  {/* Segmented Bar */}
-                  <div className="flex gap-[1px] mb-1.5">
+                  {/* One tick per segment, tick width = that segment's progress */}
+                  <div className="k-bar" data-live={d.status === 'active'}>
                     {d.segments.map((s) => {
                       const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
                       const sp = s.completed
@@ -1008,42 +1079,55 @@ export default function App() {
                         : total > 0
                           ? Math.min(100, (s.downloadedBytes / total) * 100)
                           : 0;
+                      const state = s.completed
+                        ? 'done'
+                        : s.retries > 0
+                          ? 'retried'
+                          : s.stolen
+                            ? 'stolen'
+                            : 'live';
                       return (
-                        <div
-                          key={s.index}
-                          className="flex-1 h-1.5 bg-zinc-900 overflow-hidden"
-                        >
-                          <div
-                            className={`h-full ${
-                              s.completed
-                                ? 'bg-emerald-400'
-                                : s.stolen
-                                  ? 'bg-amber-400'
-                                  : 'bg-cyan-400'
-                            }`}
-                            style={{ width: `${sp}%` }}
-                          />
-                        </div>
+                        <span key={s.index} className="k-bar__seg">
+                          <span className="k-bar__fill" data-s={state} style={{ width: `${sp}%` }} />
+                        </span>
                       );
                     })}
                   </div>
 
-                  <div className="flex justify-between font-mono text-[11px] text-zinc-400 tabular-nums">
-                    <span>
+                  <div className="k-meta">
+                    <span className="k-meta__l">
                       {d.host}
-                      {d.peers !== null ? ` · ${d.peers} peers` : ` · ${d.segments.length} segs`}
-                      {d.segments.some((s) => s.stolen)
-                        ? ` (${d.segments.filter((s) => s.stolen).length} stolen)`
-                        : ''}
+                      <span className="k-sep">·</span>
+                      {d.peers !== null ? `${d.peers} peers` : `${d.segments.length} segments`}
+                      {d.segments.some((s) => s.stolen) && (
+                        <>
+                          <span className="k-sep">·</span>
+                          <span className="k-meta__warn">
+                            {d.segments.filter((s) => s.stolen).length} stolen
+                          </span>
+                        </>
+                      )}
                       {d.status !== 'completed' && (
-                        <span className={d.resumable ? 'text-zinc-500' : 'text-amber-500'}>
-                          {d.resumable ? ' · resumable' : ' · no-resume'}
-                        </span>
+                        <>
+                          <span className="k-sep">·</span>
+                          <span className={d.resumable ? undefined : 'k-meta__warn'}>
+                            {d.resumable ? 'resumable' : 'no-resume'}
+                          </span>
+                        </>
                       )}
                     </span>
-                    <span>
-                      {formatBytes(d.downloadedBytes)} /{' '}
-                      {d.totalBytes ? formatBytes(d.totalBytes) : '?'} ({pct.toFixed(1)}%)
+                    <span className="k-meta__r">
+                      {formatBytes(d.downloadedBytes)} / {d.totalBytes ? formatBytes(d.totalBytes) : '?'}
+                      <span className="k-sep"> · </span>
+                      {pct.toFixed(1)}%
+                      {d.status === 'active' && d.speedBps > 0 && d.totalBytes && (
+                        <>
+                          <span className="k-sep"> · </span>
+                          <span style={{ color: 'var(--text-2)' }}>
+                            {formatEta((d.totalBytes - d.downloadedBytes) / d.speedBps)} left
+                          </span>
+                        </>
+                      )}
                     </span>
                   </div>
                 </div>
@@ -1052,20 +1136,18 @@ export default function App() {
           )}
         </main>
 
-        {/* Right Segment Inspector */}
-        <aside className="col-span-4 bg-zinc-900/30 p-4 overflow-y-auto">
+        {/* Transfer inspector */}
+        <aside className="k-insp">
           {!selected ? (
-            <div className="font-mono text-xs text-zinc-500">
-              Select a download to inspect live segment telemetry.
+            <div className="k-empty">
+              Select a download to watch its segments, connections and first-byte times live.
             </div>
           ) : (
-            <div className="space-y-4">
-              <div className="border-b border-zinc-800 pb-3">
-                <div className="text-[11px] font-mono text-zinc-400 uppercase">
-                  Transfer Inspector
-                </div>
-                <div className="text-sm font-semibold break-all mt-1">{selected.filename}</div>
-                <div className="text-xs font-mono text-zinc-400 mt-1">{selected.host}</div>
+            <>
+              <div>
+                <div className="k-eyebrow">Transfer inspector</div>
+                <div className="k-insp__title">{selected.filename}</div>
+                <div className="k-insp__host">{selected.host}</div>
                 {(() => {
                   const budget = snapshot.hostBudgets?.[selected.host];
                   if (!budget) return null;
@@ -1075,13 +1157,14 @@ export default function App() {
                   // slow download and a failed one.
                   const pushedBack = budget.limit < 16;
                   return (
-                    <div className="text-[11px] font-mono text-zinc-400 mt-1.5">
-                      <span className="uppercase">connections</span>{' '}
-                      <span className={pushedBack ? 'text-amber-400' : 'text-zinc-200'}>
-                        {budget.inFlight} / {budget.limit}
+                    <div className="mt-2 flex items-center gap-2">
+                      <span className="k-pill" data-tone={pushedBack ? 'warn' : 'acc'}>
+                        {budget.inFlight} / {budget.limit} sockets
                       </span>
                       {pushedBack && (
-                        <span className="text-zinc-500"> · this host reset us above {budget.limit}</span>
+                        <span className="text-[10.5px] text-zinc-500">
+                          host resets above {budget.limit}
+                        </span>
                       )}
                     </div>
                   );
@@ -1094,31 +1177,31 @@ export default function App() {
                 if (!dx) {
                   return selected.kind !== 'http' ? (
                     <div className="text-[11px] font-mono text-zinc-500">
-                      Speed diagnosis covers direct downloads. {selected.kind === 'stream' ? 'Streams' : 'Torrents'} are
-                      fetched by {selected.kind === 'stream' ? 'yt-dlp' : 'the torrent backend'}.
+                      Speed diagnosis covers direct downloads.{' '}
+                      {selected.kind === 'stream' ? 'Streams' : 'Torrents'} are fetched by{' '}
+                      {selected.kind === 'stream' ? 'yt-dlp' : 'the torrent backend'}.
                     </div>
                   ) : null;
                 }
                 const style = BOTTLENECK_STYLE[dx.bottleneck];
                 return (
-                  <section
-                    aria-label="Why this speed"
-                    className="border border-zinc-800 rounded p-3 bg-zinc-950 space-y-2"
-                  >
+                  <section aria-label="Why this speed" className="k-card k-card--accent space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-mono text-zinc-400 uppercase">Why this speed</span>
+                      <span className="k-eyebrow">Why this speed</span>
                       <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${style.tone}`}>
                         {style.label}
                       </span>
                     </div>
-                    <p className="text-[13px] leading-snug text-zinc-100 select-text">{dx.headline}</p>
+                    <p className="text-[12.5px] leading-snug text-zinc-100 select-text">{dx.headline}</p>
                     {dx.facts.length > 0 && (
-                      <p className="text-[11px] font-mono text-zinc-500 select-text">{dx.facts.join(' · ')}</p>
+                      <p className="text-[10.5px] font-mono text-zinc-500 select-text">
+                        {dx.facts.join(' · ')}
+                      </p>
                     )}
                     {dx.networkPct + dx.diskPct + dx.throttlePct > 0 && (
-                      <div className="space-y-1">
+                      <div className="space-y-1.5">
                         <div
-                          className="flex h-1.5 rounded overflow-hidden bg-zinc-900"
+                          className="flex h-1 rounded-full overflow-hidden bg-white/5"
                           role="img"
                           aria-label={`Time spent: network ${dx.networkPct}%, disk ${dx.diskPct}%, waiting on cap ${dx.throttlePct}%`}
                         >
@@ -1127,9 +1210,15 @@ export default function App() {
                           <div className="bg-amber-400" style={{ width: `${dx.throttlePct}%` }} />
                         </div>
                         <div className="flex gap-3 text-[10px] font-mono text-zinc-500">
-                          <span><span className="text-cyan-400">■</span> network {dx.networkPct}%</span>
-                          <span><span className="text-rose-400">■</span> disk {dx.diskPct}%</span>
-                          <span><span className="text-amber-400">■</span> cap wait {dx.throttlePct}%</span>
+                          <span>
+                            <span className="text-cyan-400">■</span> network {dx.networkPct}%
+                          </span>
+                          <span>
+                            <span className="text-rose-400">■</span> disk {dx.diskPct}%
+                          </span>
+                          <span>
+                            <span className="text-amber-400">■</span> cap wait {dx.throttlePct}%
+                          </span>
                         </div>
                       </div>
                     )}
@@ -1138,20 +1227,26 @@ export default function App() {
               })()}
 
               <div>
-                <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400 uppercase mb-2">
-                  <span>
-                    {selected.kind === 'torrent' ? 'Pieces' : 'Connections'} ({selected.segments.length})
+                <div className="flex items-center justify-between mb-2">
+                  <span className="k-eyebrow">
+                    {selected.kind === 'torrent' ? 'Pieces' : 'Connections'} · {selected.segments.length}
                   </span>
-                  <span className="flex gap-2 normal-case text-[10px]">
-                    <span className="text-emerald-400">■ done</span>
-                    <span className="text-amber-400">■ stolen</span>
-                    <span className="text-rose-400">■ retried</span>
+                  <span className="flex gap-3 text-[9.5px] font-mono text-zinc-500">
+                    <span>
+                      <span style={{ color: 'var(--good)' }}>■</span> done
+                    </span>
+                    <span>
+                      <span style={{ color: 'var(--warn)' }}>■</span> stolen
+                    </span>
+                    <span>
+                      <span style={{ color: 'var(--bad)' }}>■</span> retried
+                    </span>
                   </span>
                 </div>
                 <div className="flex gap-3">
                   {/* One strip mapped to byte offset: top = byte 0, bottom = end of file */}
                   <div
-                    className="relative w-3 shrink-0 h-56 rounded bg-zinc-900 overflow-hidden"
+                    className="k-segmap h-52"
                     role="img"
                     aria-label="File map by byte offset"
                     title="Whole file, top = start, bottom = end"
@@ -1162,53 +1257,66 @@ export default function App() {
                         const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
                         const done = s.completed ? total : Math.min(total, s.downloadedBytes);
                         return (
-                          <div
+                          <i
                             key={s.index}
-                            className="absolute left-0 right-0"
+                            className={segmentColor(s)}
                             style={{
                               top: `${(s.startByte / fileEnd) * 100}%`,
-                              height: `${(done / fileEnd) * 100}%`,
+                              height: `${Math.max(0.4, (done / fileEnd) * 100)}%`,
                             }}
-                          >
-                            <div className={`h-full ${segmentColor(s)}`} />
-                          </div>
+                          />
                         );
                       });
                     })()}
                   </div>
-                  <div className="flex-1 min-w-0 max-h-56 overflow-y-auto font-mono text-[11px] tabular-nums">
-                    <div className="grid grid-cols-[2rem_1fr_3.5rem_2rem] gap-x-2 text-zinc-600 pb-1 sticky top-0 bg-zinc-900">
+                  <div className="k-seglist flex-1 min-w-0">
+                    <div
+                      className="grid grid-cols-[20px_58px_minmax(0,1fr)_42px_16px] gap-2 text-[9.5px] uppercase tracking-wider pb-1 sticky top-0"
+                      style={{ color: 'var(--text-3)', background: 'var(--ink-0)' }}
+                    >
                       <span>#</span>
                       <span>speed</span>
-                      <span className="text-right" title="Time to first byte of the latest request">1st byte</span>
-                      <span className="text-right" title="Retries">rt</span>
+                      <span />
+                      <span className="text-right" title="Time to first byte of the latest request">
+                        ttfb
+                      </span>
+                      <span className="text-right" title="Retries">
+                        rt
+                      </span>
                     </div>
                     {selected.segments.map((s) => {
                       const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
-                      const sp = s.completed ? 100 : total > 0 ? Math.min(100, (s.downloadedBytes / total) * 100) : 0;
+                      const sp = s.completed
+                        ? 100
+                        : total > 0
+                          ? Math.min(100, (s.downloadedBytes / total) * 100)
+                          : 0;
                       const win = s.netMs + s.diskMs + s.throttleMs;
                       return (
                         <div
                           key={s.index}
-                          className="grid grid-cols-[2rem_1fr_3.5rem_2rem] gap-x-2 items-center py-0.5"
+                          className="k-segrow"
+                          data-done={s.completed}
                           title={s.lastError ? `Last retry: ${s.lastError}` : undefined}
                         >
-                          <span className="text-zinc-500">{String(s.index + 1).padStart(2, '0')}</span>
-                          <span className="flex items-center gap-1.5 min-w-0">
-                            <span className={`w-14 shrink-0 ${s.completed ? 'text-emerald-400' : 'text-zinc-200'}`}>
-                              {s.completed ? 'done' : formatSpeed(s.speedBps)}
-                            </span>
-                            <span className="flex-1 h-1 bg-zinc-800 rounded overflow-hidden">
-                              <span className={`block h-full ${segmentColor(s)}`} style={{ width: `${sp}%` }} />
-                            </span>
-                            {!s.completed && win > 0 && s.throttleMs * 2 > win && (
-                              <span className="text-amber-400" title="Mostly waiting on a speed cap">cap</span>
-                            )}
+                          <span className="text-zinc-600">{String(s.index + 1).padStart(2, '0')}</span>
+                          <span>{s.completed ? 'done' : formatSpeed(s.speedBps)}</span>
+                          <span className="k-segrow__bar">
+                            <i className={segmentColor(s)} style={{ width: `${sp}%` }} />
                           </span>
-                          <span className={`text-right ${(s.ttfbMs ?? 0) >= 1000 ? 'text-amber-400' : 'text-zinc-500'}`}>
+                          <span
+                            className={`text-right ${(s.ttfbMs ?? 0) >= 1000 ? 'text-amber-400' : 'text-zinc-500'}`}
+                          >
                             {s.ttfbMs != null ? `${s.ttfbMs}ms` : '—'}
                           </span>
-                          <span className={`text-right ${s.retries > 0 ? 'text-rose-400' : 'text-zinc-600'}`}>
+                          <span
+                            className={`text-right ${s.retries > 0 ? 'text-rose-400' : 'text-zinc-600'}`}
+                            title={
+                              !s.completed && win > 0 && s.throttleMs * 2 > win
+                                ? 'Mostly waiting on a speed cap'
+                                : undefined
+                            }
+                          >
                             {s.retries}
                           </span>
                         </div>
@@ -1218,106 +1326,102 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="border border-zinc-800 rounded p-3 bg-zinc-950 font-mono text-xs space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-500">DESTINATION</span>
-                  {selected.status === 'completed' && (
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                        selected.fileExists
-                          ? 'border-emerald-400/50 text-emerald-400'
-                          : 'border-rose-400/50 text-rose-400'
-                      }`}
-                    >
-                      {selected.fileExists ? 'ON DISK' : 'MOVED / DELETED'}
-                    </span>
-                  )}
-                </div>
-                <div className="break-words text-zinc-300">{selected.destination}</div>
-                {selected.mirrors && selected.mirrors.length > 0 && (
-                  <>
-                    <div className="text-zinc-500 pt-1">MIRROR POOL</div>
-                    <div className="text-cyan-400">{selected.mirrors.length + 1} active sources</div>
-                  </>
-                )}
-                {selected.matchedRuleId && (
-                  <>
-                    <div className="text-zinc-500 pt-1">ROUTING RULE</div>
-                    <div className="text-cyan-400">
-                      {selected.matchedRuleId}
-                      {selected.pipelineNote ? ` · ${selected.pipelineNote}` : ''}
-                    </div>
-                  </>
-                )}
-                <div className="text-zinc-500 pt-1">SHA-256</div>
-                <div
-                  className={`break-all ${
-                    !selected.sha256
-                      ? 'text-zinc-500'
-                      : selected.expectedSha256 && selected.sha256 !== selected.expectedSha256
-                        ? 'text-rose-400'
-                        : 'text-emerald-400'
-                  }`}
-                >
-                  {selected.sha256
-                    ? selected.expectedSha256 && selected.sha256 !== selected.expectedSha256
-                      ? `✗ mismatch · ${selected.sha256}`
-                      : selected.expectedSha256
-                        ? `✓ verified · ${selected.sha256}`
-                        : selected.sha256
-                    : selected.kind === 'http'
-                      ? 'pending…'
-                      : 'n/a'}
-                </div>
-                {selected.expectedSha256 && !selected.sha256 && (
-                  <div className="text-zinc-500 text-[11px]">
-                    expected {selected.expectedSha256.slice(0, 16)}…
-                  </div>
-                )}
-                <div className="flex items-center justify-between pt-1">
-                  <span className="text-zinc-500">RESUME</span>
-                  <span className={selected.resumable ? 'text-cyan-400' : 'text-amber-400'}>
-                    {selected.resumable ? 'SEGMENTED' : 'RESTART ONLY'}
-                  </span>
-                </div>
-                {selected.error && (
-                  <div className="text-rose-400 pt-1">ERROR: {selected.error}</div>
-                )}
-
-                <div className="flex gap-2 pt-2">
-                  {selected.status === 'completed' && (
+              <div className="k-card">
+                <dl className="k-kv">
+                  <dt>Save to</dt>
+                  <dd className="flex items-start justify-between gap-2">
+                    <span>{selected.destination}</span>
+                    {selected.status === 'completed' && (
+                      <span className="k-pill" data-tone={selected.fileExists ? 'good' : 'bad'}>
+                        {selected.fileExists ? 'on disk' : 'moved'}
+                      </span>
+                    )}
+                  </dd>
+                  {selected.mirrors && selected.mirrors.length > 0 && (
                     <>
-                      <button
-                        onClick={() => openDownloadedFile(selected.destination)}
-                        className="flex-1 py-1.5 rounded bg-cyan-400 text-zinc-950 font-semibold hover:bg-cyan-300 cursor-pointer"
-                      >
-                        Open File
-                      </button>
-                      <button
-                        onClick={() => revealFile(selected.destination)}
-                        className="flex-1 py-1.5 rounded border border-zinc-700 text-zinc-200 hover:border-cyan-400 cursor-pointer"
-                      >
-                        Reveal Folder
-                      </button>
+                      <dt>Mirrors</dt>
+                      <dd style={{ color: 'var(--acc)' }}>{selected.mirrors.length + 1} active sources</dd>
                     </>
                   )}
-                </div>
+                  {selected.matchedRuleId && (
+                    <>
+                      <dt>Rule</dt>
+                      <dd style={{ color: 'var(--acc)' }}>
+                        {selected.matchedRuleId}
+                        {selected.pipelineNote ? ` · ${selected.pipelineNote}` : ''}
+                      </dd>
+                    </>
+                  )}
+                  <dt>SHA-256</dt>
+                  <dd
+                    className={
+                      !selected.sha256
+                        ? 'text-zinc-500'
+                        : selected.expectedSha256 && selected.sha256 !== selected.expectedSha256
+                          ? 'text-rose-400'
+                          : 'text-emerald-400'
+                    }
+                  >
+                    {selected.sha256
+                      ? selected.expectedSha256 && selected.sha256 !== selected.expectedSha256
+                        ? `✗ mismatch · ${selected.sha256}`
+                        : selected.expectedSha256
+                          ? `✓ verified · ${selected.sha256}`
+                          : selected.sha256
+                      : selected.kind === 'http'
+                        ? 'pending…'
+                        : 'n/a'}
+                  </dd>
+                  {selected.expectedSha256 && !selected.sha256 && (
+                    <>
+                      <dt>Expected</dt>
+                      <dd className="text-zinc-500">{selected.expectedSha256.slice(0, 24)}…</dd>
+                    </>
+                  )}
+                  <dt>Resume</dt>
+                  <dd style={{ color: selected.resumable ? 'var(--acc)' : 'var(--warn)' }}>
+                    {selected.resumable ? 'segmented' : 'restart only'}
+                  </dd>
+                </dl>
+                {selected.error && (
+                  <div className="mt-2 text-[11px] font-mono" style={{ color: 'var(--bad)' }}>
+                    {selected.error}
+                  </div>
+                )}
+
+                {selected.status === 'completed' && (
+                  <div className="flex gap-2 mt-3">
+                    <button
+                      onClick={() => openDownloadedFile(selected.destination)}
+                      className="k-btn k-btn--accent flex-1 justify-center"
+                    >
+                      Open file
+                    </button>
+                    <button
+                      onClick={() => revealFile(selected.destination)}
+                      className="k-btn flex-1 justify-center"
+                    >
+                      Reveal folder
+                    </button>
+                  </div>
+                )}
 
                 {(selected.status === 'failed' || selected.status === 'paused') && (
-                  <div className="pt-2 border-t border-zinc-800 space-y-1.5">
-                    <div className="text-[11px] text-amber-400">
-                      EXPIRED LINK? PASTE FRESH URL TO RESUME
+                  <div className="mt-3 pt-3 space-y-2" style={{ borderTop: '1px solid var(--line)' }}>
+                    <div className="text-[10px] font-mono text-amber-400">
+                      EXPIRED LINK? PASTE A FRESH URL TO RESUME
                     </div>
                     <div className="flex gap-1.5">
                       <input
                         value={refreshUrlInput}
                         onChange={(e) => setRefreshUrlInput(e.target.value)}
                         placeholder="https://fresh-signed-url..."
-                        className="flex-1 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-[11px] focus:outline-none focus:border-amber-400"
+                        className="k-field flex-1"
                       />
                       <button
                         onClick={() => handleRefreshUrl(selected.id)}
-                        className="px-2.5 py-1 rounded bg-amber-400 text-zinc-950 font-semibold text-[11px] cursor-pointer"
+                        className="k-btn shrink-0"
+                        data-tone="warn"
                       >
                         Resume
                       </button>
@@ -1325,44 +1429,36 @@ export default function App() {
                   </div>
                 )}
               </div>
-            </div>
+            </>
           )}
         </aside>
       </div>
 
       {/* Add URL / Batch Modal */}
       {showAdd && (
-        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-lg w-full max-w-lg p-4 space-y-3">
-            <div className="flex justify-between items-center border-b border-zinc-800 pb-2">
-              <div className="flex gap-2 text-xs font-mono">
+        <div className="k-scrim"
+        style={{ alignItems: 'center' }}>
+          <div className="k-sheet" style={{ maxWidth: 560, padding: 16 }}>
+            <div className="flex justify-between items-center pb-3" style={{ borderBottom: '1px solid var(--line)' }}>
+              <div className="k-tabs">
                 <button
                   onClick={() => setAddMode('single')}
-                  className={`px-2.5 py-1 rounded cursor-pointer ${
-                    addMode === 'single'
-                      ? 'bg-cyan-400 text-zinc-950 font-bold'
-                      : 'text-zinc-400 hover:bg-zinc-800'
-                  }`}
+                  className="k-tab"
+                  data-on={addMode === 'single'}
                 >
                   SINGLE URL / MAGNET
                 </button>
                 <button
                   onClick={() => setAddMode('batch')}
-                  className={`px-2.5 py-1 rounded cursor-pointer ${
-                    addMode === 'batch'
-                      ? 'bg-cyan-400 text-zinc-950 font-bold'
-                      : 'text-zinc-400 hover:bg-zinc-800'
-                  }`}
+                  className="k-tab"
+                  data-on={addMode === 'batch'}
                 >
                   BATCH EXPANDER
                 </button>
                 <button
                   onClick={() => setAddMode('grabber')}
-                  className={`px-2.5 py-1 rounded cursor-pointer ${
-                    addMode === 'grabber'
-                      ? 'bg-cyan-400 text-zinc-950 font-bold'
-                      : 'text-zinc-400 hover:bg-zinc-800'
-                  }`}
+                  className="k-tab"
+                  data-on={addMode === 'grabber'}
                 >
                   SITE GRABBER
                 </button>
@@ -1575,13 +1671,13 @@ export default function App() {
             <div className="flex justify-end gap-2 pt-1">
               <button
                 onClick={() => setShowAdd(false)}
-                className="px-3 py-1.5 rounded border border-zinc-700 text-xs font-mono cursor-pointer"
+                className="k-btn"
               >
                 Cancel
               </button>
               <button
                 onClick={handleSubmitAdd}
-                className="px-3.5 py-1.5 rounded bg-cyan-400 text-zinc-950 text-xs font-semibold cursor-pointer"
+                className="k-btn k-btn--accent"
               >
                 {addMode === 'batch'
                   ? `Queue ${batchPreview.length} URLs`
@@ -1596,9 +1692,10 @@ export default function App() {
 
       {/* Rules & Queue Settings Modal */}
       {showSettings && (
-        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-lg w-full max-w-2xl p-4 space-y-4 max-h-[85vh] overflow-y-auto">
-            <div className="flex justify-between items-center border-b border-zinc-800 pb-2">
+        <div className="k-scrim"
+        style={{ alignItems: 'center' }}>
+          <div className="k-sheet" style={{ maxWidth: 760, padding: 16, maxHeight: '85vh' }}>
+            <div className="flex justify-between items-center pb-3" style={{ borderBottom: '1px solid var(--line)' }}>
               <span className="text-sm font-semibold">Auto-Routing Rules & Queue Scheduler</span>
               <button
                 onClick={() => setShowSettings(false)}
@@ -1905,13 +2002,13 @@ export default function App() {
             <div className="flex justify-end gap-2 pt-1">
               <button
                 onClick={() => setShowSettings(false)}
-                className="px-3 py-1.5 rounded border border-zinc-700 text-xs font-mono cursor-pointer"
+                className="k-btn"
               >
                 Cancel
               </button>
               <button
                 onClick={handleSaveSettings}
-                className="px-3.5 py-1.5 rounded bg-cyan-400 text-zinc-950 text-xs font-semibold cursor-pointer"
+                className="k-btn k-btn--accent"
               >
                 Save Changes
               </button>
@@ -1939,7 +2036,7 @@ export default function App() {
                 setShowAdd(true);
                 setClipboardToastUrl(null);
               }}
-              className="px-2.5 py-1 rounded bg-cyan-400 text-zinc-950 font-semibold cursor-pointer"
+              className="px-2.5 py-1 rounded k-btn k-btn--accent font-semibold cursor-pointer"
             >
               Download
             </button>
@@ -1987,11 +2084,11 @@ export default function App() {
       {showPalette && (
         <div
           onClick={() => setShowPalette(false)}
-          className="fixed inset-0 bg-black/70 flex items-start justify-center pt-20 p-4 z-50"
+          className="k-scrim"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-zinc-900 border border-zinc-700 rounded-lg w-full max-w-lg overflow-hidden shadow-2xl"
+            className="k-sheet" style={{ maxWidth: 584, alignSelf: 'flex-start' }}
           >
             <input
               autoFocus
