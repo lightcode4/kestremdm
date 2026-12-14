@@ -114,6 +114,39 @@ fn build_http_client() -> Result<Client, String> {
         .map_err(|e| format!("HTTP client init failed: {e}"))
 }
 
+/// The speed shown for a download: bytes that actually landed over the last two
+/// seconds. Summing the per-connection speeds is not the same thing. Each of
+/// those is a slow average kept for work-stealing, which only compares them
+/// with each other, so the sum carries the opening burst for many seconds:
+/// 4.7 MiB/s reported against a real 1.9 under a 2 MiB/s cap. Finished
+/// connections keep their last speed too, which the sum counted forever.
+#[derive(Default)]
+struct TransferRate {
+    samples: std::collections::VecDeque<(tokio::time::Instant, u64)>,
+}
+
+impl TransferRate {
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    fn sample(&mut self, now: tokio::time::Instant, downloaded: u64) -> u64 {
+        // A reset segment (failed hash, stolen tail) can move the total backwards;
+        // start over rather than report a negative or inflated rate.
+        if self.samples.back().is_some_and(|&(_, b)| downloaded < b) {
+            self.samples.clear();
+        }
+        self.samples.push_back((now, downloaded));
+        while self.samples.len() > 2 && now.duration_since(self.samples[0].0) > Self::WINDOW {
+            self.samples.pop_front();
+        }
+        let (t0, b0) = self.samples[0];
+        let secs = now.duration_since(t0).as_secs_f64();
+        if secs <= 0.0 {
+            return 0;
+        }
+        ((downloaded - b0) as f64 / secs) as u64
+    }
+}
+
 pub fn default_db_path() -> Option<PathBuf> {
     // Overridable so tests and throwaway runs never touch the user's real history.
     if let Some(custom) = std::env::var_os("KESTREMDM_DB") {
@@ -1209,13 +1242,14 @@ impl DownloadEngine {
 
         let sync_handle = tokio::spawn(async move {
             let mut ticker = interval(Duration::from_millis(300));
+            let mut rate = TransferRate::default();
             loop {
                 tokio::select! {
                     _ = sync_cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let segs = sync_segs.read().await.clone();
                         let downloaded: u64 = segs.iter().map(|s| s.downloaded_bytes).sum();
-                        let speed: u64 = segs.iter().map(|s| s.speed_bps).sum();
+                        let speed = rate.sample(tokio::time::Instant::now(), downloaded);
                         let mut guard = sync_tasks.write().await;
                         if let Some(t) = guard.get_mut(&task_id) {
                             t.segments = segs;
@@ -1719,6 +1753,31 @@ mod tests {
         let snap = engine.snapshot().await;
         assert!(snap.call_mode);
         assert_eq!(snap.speed_limit_bps, Some(CALL_MODE_CAP_BPS));
+    }
+
+    #[test]
+    fn transfer_rate_is_bytes_over_the_last_two_seconds() {
+        let t = tokio::time::Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut r = TransferRate::default();
+        assert_eq!(r.sample(t, 0), 0);
+        // A 4 MiB opening burst, then a steady 1 MiB/s
+        assert_eq!(r.sample(ms(300), 4 << 20), (4u64 << 20) * 10 / 3);
+        let mut got = 0;
+        for i in 1..=10u64 {
+            got = r.sample(ms(300 + i * 300), (4 << 20) + i * 300 * (1 << 20) / 1000);
+        }
+        // Three seconds on, the burst has left the window entirely.
+        let mib = 1u64 << 20;
+        assert!(got > mib * 95 / 100 && got < mib * 105 / 100, "{got}");
+        // Paused: no new bytes, the rate falls to zero within the window.
+        let total = (4 << 20) + 3000 * (1 << 20) / 1000;
+        for i in 1..=8u64 {
+            got = r.sample(ms(3300 + i * 300), total);
+        }
+        assert_eq!(got, 0);
+        // A segment reset moves the total backwards: no garbage, just a fresh start.
+        assert_eq!(r.sample(ms(6000), 1000), 0);
     }
 
     #[tokio::test]
