@@ -93,6 +93,7 @@ const EMPTY_SNAPSHOT: TelemetrySnapshot = {
   bridgePort: 9420,
   bridgeListening: false,
   bridgeError: null,
+  settingsError: null,
   bridgeToken: '',
   sidecars: { ytDlpAvailable: false, ffmpegAvailable: false, torrentBackend: null },
   queueConfig: {
@@ -435,6 +436,16 @@ export default function App() {
       durationMs ?? (tone === 'error' ? 7000 : 3500)
     );
   }
+
+  // Saved settings that failed to load mean the cap and schedule are back to
+  // defaults. Say so once, long enough to read, instead of letting it look normal.
+  const settingsErrorShown = useRef(false);
+  useEffect(() => {
+    if (snapshot.settingsError && !settingsErrorShown.current) {
+      settingsErrorShown.current = true;
+      notify('error', snapshot.settingsError, undefined, 15000);
+    }
+  }, [snapshot.settingsError]);
 
   function fail(action: string, e: unknown) {
     const msg = typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);

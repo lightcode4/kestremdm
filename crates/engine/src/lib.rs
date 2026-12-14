@@ -12,6 +12,7 @@ pub mod native_host;
 pub mod rss;
 pub mod rules;
 pub mod segment;
+pub mod settings;
 pub mod store;
 pub mod stream;
 pub mod throttle;
@@ -67,6 +68,13 @@ pub struct DownloadEngine {
     /// and restores this one when it ends.
     user_speed_limit_bps: Arc<AtomicU64>,
     auto_call_mode: Arc<AtomicBool>,
+    /// Where preferences are saved. `None` for engines that must not touch the
+    /// user's saved settings: tests, and one-shot CLI downloads.
+    settings_path: Option<PathBuf>,
+    /// Serialises read-current-state-then-write, so two saves fired together
+    /// cannot leave the older state on disk.
+    settings_write: Arc<tokio::sync::Mutex<()>>,
+    settings_error: Option<String>,
     detected_call_app: Arc<RwLock<Option<String>>>,
     default_dir: PathBuf,
     bridge_port: u16,
@@ -104,6 +112,39 @@ fn build_http_client() -> Result<Client, String> {
     builder
         .build()
         .map_err(|e| format!("HTTP client init failed: {e}"))
+}
+
+/// The speed shown for a download: bytes that actually landed over the last two
+/// seconds. Summing the per-connection speeds is not the same thing. Each of
+/// those is a slow average kept for work-stealing, which only compares them
+/// with each other, so the sum carries the opening burst for many seconds:
+/// 4.7 MiB/s reported against a real 1.9 under a 2 MiB/s cap. Finished
+/// connections keep their last speed too, which the sum counted forever.
+#[derive(Default)]
+struct TransferRate {
+    samples: std::collections::VecDeque<(tokio::time::Instant, u64)>,
+}
+
+impl TransferRate {
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    fn sample(&mut self, now: tokio::time::Instant, downloaded: u64) -> u64 {
+        // A reset segment (failed hash, stolen tail) can move the total backwards;
+        // start over rather than report a negative or inflated rate.
+        if self.samples.back().is_some_and(|&(_, b)| downloaded < b) {
+            self.samples.clear();
+        }
+        self.samples.push_back((now, downloaded));
+        while self.samples.len() > 2 && now.duration_since(self.samples[0].0) > Self::WINDOW {
+            self.samples.pop_front();
+        }
+        let (t0, b0) = self.samples[0];
+        let secs = now.duration_since(t0).as_secs_f64();
+        if secs <= 0.0 {
+            return 0;
+        }
+        ((downloaded - b0) as f64 / secs) as u64
+    }
 }
 
 pub fn default_db_path() -> Option<PathBuf> {
@@ -230,7 +271,24 @@ fn resume_from(mut prev: DownloadTask, fresh: &DownloadTask) -> Option<DownloadT
 }
 
 impl DownloadEngine {
+    /// An engine that ignores saved preferences: tests, and one-shot CLI
+    /// downloads, which must not inherit the app's cap or active hours (a
+    /// download started at the shell outside those hours would just sit there).
     pub fn new(db_path: Option<PathBuf>, default_dir: Option<PathBuf>) -> Result<Self, String> {
+        Self::build(db_path, default_dir, false)
+    }
+
+    /// The engine the app and the daemon run: saved preferences are applied
+    /// before anything is dispatched, and every change is written back.
+    pub fn with_saved_settings(db_path: PathBuf, default_dir: Option<PathBuf>) -> Result<Self, String> {
+        Self::build(Some(db_path), default_dir, true)
+    }
+
+    fn build(
+        db_path: Option<PathBuf>,
+        default_dir: Option<PathBuf>,
+        use_saved_settings: bool,
+    ) -> Result<Self, String> {
         let store = match db_path.as_ref() {
             Some(p) => DownloadStore::open(p).map_err(|e| format!("DB open failed: {e}"))?,
             None => DownloadStore::open_in_memory().map_err(|e| format!("DB open failed: {e}"))?,
@@ -267,6 +325,19 @@ impl DownloadEngine {
 
         let client = build_http_client()?;
 
+        let settings_path = if use_saved_settings {
+            db_path.as_deref().map(settings::settings_path_for)
+        } else {
+            None
+        };
+        let (saved, settings_error) = match &settings_path {
+            Some(p) => settings::load(p),
+            None => (settings::SavedSettings::default(), None),
+        };
+        if let Some(e) = &settings_error {
+            tracing::warn!("{e}");
+        }
+
         let (telemetry_tx, _) = broadcast::channel(64);
 
         let engine = Self {
@@ -278,11 +349,14 @@ impl DownloadEngine {
             rules_path,
             rss_feeds: Arc::new(RwLock::new(loaded_rss)),
             rss_path,
-            queue_config: Arc::new(RwLock::new(QueueConfig::default())),
-            limiter: BandwidthLimiter::new(None),
+            queue_config: Arc::new(RwLock::new(saved.queue.clone())),
+            limiter: BandwidthLimiter::new(saved.speed_limit_bps),
             call_mode: Arc::new(AtomicBool::new(false)),
-            user_speed_limit_bps: Arc::new(AtomicU64::new(0)),
-            auto_call_mode: Arc::new(AtomicBool::new(false)),
+            user_speed_limit_bps: Arc::new(AtomicU64::new(saved.speed_limit_bps.unwrap_or(0))),
+            auto_call_mode: Arc::new(AtomicBool::new(saved.auto_call_mode)),
+            settings_path,
+            settings_write: Arc::new(tokio::sync::Mutex::new(())),
+            settings_error,
             detected_call_app: Arc::new(RwLock::new(None)),
             default_dir,
             bridge_port: bridge::DEFAULT_BRIDGE_PORT,
@@ -319,13 +393,14 @@ impl DownloadEngine {
     }
 
     pub async fn save_rss_feeds(&self, feeds: Vec<RssFeed>) -> Result<(), String> {
-        if let Some(p) = &self.rss_path {
-            if let Ok(json) = serde_json::to_string_pretty(&feeds) {
-                let _ = std::fs::write(p, json);
-            }
-        }
+        let written = match &self.rss_path {
+            Some(p) => serde_json::to_string_pretty(&feeds)
+                .map_err(|e| e.to_string())
+                .and_then(|json| settings::write_atomically(p, &json)),
+            None => Ok(()),
+        };
         *self.rss_feeds.write().await = feeds;
-        Ok(())
+        written.map_err(|e| format!("Feeds applied, but they will reset on restart: {e}"))
     }
 
     pub async fn poll_rss_feeds(&self) -> usize {
@@ -372,7 +447,9 @@ impl DownloadEngine {
             }
         }
 
-        let _ = self.save_rss_feeds(updated_feeds).await;
+        if let Err(e) = self.save_rss_feeds(updated_feeds).await {
+            tracing::warn!("RSS poll: {e}");
+        }
         queued_count
     }
 
@@ -388,14 +465,12 @@ impl DownloadEngine {
         });
     }
 
-    pub fn set_auto_call_mode(&self, enabled: bool) {
+    pub async fn set_auto_call_mode(&self, enabled: bool) -> Result<(), String> {
         self.auto_call_mode.store(enabled, Ordering::Relaxed);
         if !enabled {
-            let eng = self.clone();
-            tokio::spawn(async move {
-                *eng.detected_call_app.write().await = None;
-            });
+            *self.detected_call_app.write().await = None;
         }
+        self.persist_settings().await
     }
 
     pub async fn check_duplicate(&self, url: &str) -> Option<DownloadTask> {
@@ -460,22 +535,40 @@ impl DownloadEngine {
     }
 
     pub async fn save_rules(&self, new_rules: Vec<RoutingRule>) -> Result<(), String> {
-        if let Some(p) = &self.rules_path {
-            if let Ok(json) = serde_json::to_string_pretty(&new_rules) {
-                let _ = std::fs::write(p, json);
-            }
-        }
+        let written = match &self.rules_path {
+            Some(p) => serde_json::to_string_pretty(&new_rules)
+                .map_err(|e| e.to_string())
+                .and_then(|json| settings::write_atomically(p, &json)),
+            None => Ok(()),
+        };
         *self.rules.write().await = new_rules;
-        Ok(())
+        written.map_err(|e| format!("Rules applied, but they will reset on restart: {e}"))
     }
 
     pub async fn get_queue_config(&self) -> QueueConfig {
         self.queue_config.read().await.clone()
     }
 
-    pub async fn set_queue_config(&self, cfg: QueueConfig) {
+    pub async fn set_queue_config(&self, cfg: QueueConfig) -> Result<(), String> {
         *self.queue_config.write().await = cfg;
         self.dispatch_queued().await;
+        self.persist_settings().await
+    }
+
+    /// Write the current preferences to disk. The change is already in effect;
+    /// an error here only means it will not survive a restart, and says so.
+    async fn persist_settings(&self) -> Result<(), String> {
+        let Some(path) = &self.settings_path else {
+            return Ok(());
+        };
+        let _guard = self.settings_write.lock().await;
+        let current = settings::SavedSettings {
+            speed_limit_bps: self.user_speed_limit(),
+            queue: self.queue_config.read().await.clone(),
+            auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
+        };
+        settings::save(path, &current)
+            .map_err(|e| format!("Applied, but it will reset when KestremDM restarts: {e}"))
     }
 
     pub fn expand_batch(&self, input: &str) -> Vec<String> {
@@ -551,6 +644,7 @@ impl DownloadEngine {
             active_downloads,
             active_sockets,
             speed_limit_bps: self.limiter.limit_bps(),
+            settings_error: self.settings_error.clone(),
             user_speed_limit_bps: self.user_speed_limit(),
             call_mode: self.call_mode.load(Ordering::Relaxed),
             auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
@@ -579,10 +673,11 @@ impl DownloadEngine {
 
     /// Set the user's own bandwidth cap (`None` or `Some(0)` = unlimited). Call Mode, when on,
     /// still wins if it is stricter; turning it off falls back to this cap, not to unlimited.
-    pub fn set_speed_limit_bps(&self, limit_bps: Option<u64>) {
+    pub async fn set_speed_limit_bps(&self, limit_bps: Option<u64>) -> Result<(), String> {
         self.user_speed_limit_bps
             .store(limit_bps.unwrap_or(0), Ordering::Relaxed);
         self.apply_effective_limit();
+        self.persist_settings().await
     }
 
     pub fn user_speed_limit(&self) -> Option<u64> {
@@ -1147,13 +1242,14 @@ impl DownloadEngine {
 
         let sync_handle = tokio::spawn(async move {
             let mut ticker = interval(Duration::from_millis(300));
+            let mut rate = TransferRate::default();
             loop {
                 tokio::select! {
                     _ = sync_cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let segs = sync_segs.read().await.clone();
                         let downloaded: u64 = segs.iter().map(|s| s.downloaded_bytes).sum();
-                        let speed: u64 = segs.iter().map(|s| s.speed_bps).sum();
+                        let speed = rate.sample(tokio::time::Instant::now(), downloaded);
                         let mut guard = sync_tasks.write().await;
                         if let Some(t) = guard.get_mut(&task_id) {
                             t.segments = segs;
@@ -1659,13 +1755,95 @@ mod tests {
         assert_eq!(snap.speed_limit_bps, Some(CALL_MODE_CAP_BPS));
     }
 
+    #[test]
+    fn transfer_rate_is_bytes_over_the_last_two_seconds() {
+        let t = tokio::time::Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut r = TransferRate::default();
+        assert_eq!(r.sample(t, 0), 0);
+        // A 4 MiB opening burst, then a steady 1 MiB/s
+        assert_eq!(r.sample(ms(300), 4 << 20), (4u64 << 20) * 10 / 3);
+        let mut got = 0;
+        for i in 1..=10u64 {
+            got = r.sample(ms(300 + i * 300), (4 << 20) + i * 300 * (1 << 20) / 1000);
+        }
+        // Three seconds on, the burst has left the window entirely.
+        let mib = 1u64 << 20;
+        assert!(got > mib * 95 / 100 && got < mib * 105 / 100, "{got}");
+        // Paused: no new bytes, the rate falls to zero within the window.
+        let total = (4 << 20) + 3000 * (1 << 20) / 1000;
+        for i in 1..=8u64 {
+            got = r.sample(ms(3300 + i * 300), total);
+        }
+        assert_eq!(got, 0);
+        // A segment reset moves the total backwards: no garbage, just a fresh start.
+        assert_eq!(r.sample(ms(6000), 1000), 0);
+    }
+
+    #[tokio::test]
+    async fn test_settings_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("kestrem-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("kestremdm.sqlite");
+        let mb = 1024 * 1024;
+        let queue = QueueConfig {
+            max_concurrent_downloads: 2,
+            max_per_host: 3,
+            schedule_start_hour: Some(1),
+            schedule_end_hour: Some(6),
+        };
+
+        {
+            let engine = DownloadEngine::with_saved_settings(db.clone(), Some(dir.clone())).unwrap();
+            engine.set_speed_limit_bps(Some(5 * mb)).await.unwrap();
+            engine.set_queue_config(queue.clone()).await.unwrap();
+            engine.set_auto_call_mode(true).await.unwrap();
+            // Forced Call Mode is a "right now" switch and is not carried over.
+            engine.set_call_mode(true);
+        }
+
+        let engine = DownloadEngine::with_saved_settings(db.clone(), Some(dir.clone())).unwrap();
+        let snap = engine.snapshot().await;
+        assert_eq!(snap.user_speed_limit_bps, Some(5 * mb));
+        assert_eq!(snap.speed_limit_bps, Some(5 * mb), "the cap is enforced, not just remembered");
+        assert_eq!(snap.queue_config, queue);
+        assert!(snap.auto_call_mode);
+        assert!(!snap.call_mode);
+        assert!(snap.settings_error.is_none());
+
+        // A one-shot engine on the same database must not inherit any of it:
+        // a shell download outside active hours would otherwise never start.
+        let oneshot = DownloadEngine::new(Some(db.clone()), Some(dir.clone())).unwrap();
+        let snap = oneshot.snapshot().await;
+        assert_eq!(snap.speed_limit_bps, None);
+        assert_eq!(snap.queue_config, QueueConfig::default());
+        assert!(!snap.auto_call_mode);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_failed_save_is_reported_but_still_applied() {
+        let dir = std::env::temp_dir().join(format!("kestrem-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("kestremdm.sqlite");
+        let engine = DownloadEngine::with_saved_settings(db, Some(dir.clone())).unwrap();
+        // A directory where the file should be makes every write fail, on any OS.
+        std::fs::create_dir_all(dir.join("settings.json")).unwrap();
+
+        let err = engine.set_speed_limit_bps(Some(1 << 20)).await.unwrap_err();
+        assert!(err.contains("reset when KestremDM restarts"), "{err}");
+        assert_eq!(engine.snapshot().await.speed_limit_bps, Some(1 << 20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn test_user_speed_limit_survives_call_mode() {
         let engine = DownloadEngine::new(None, None).expect("engine init");
         let mb = 1024 * 1024;
 
         // A user cap looser than Call Mode: Call Mode tightens it, then hands it back
-        engine.set_speed_limit_bps(Some(50 * mb));
+        engine.set_speed_limit_bps(Some(50 * mb)).await.unwrap();
         assert_eq!(engine.snapshot().await.speed_limit_bps, Some(50 * mb));
         engine.set_call_mode(true);
         let snap = engine.snapshot().await;
@@ -1675,13 +1853,13 @@ mod tests {
         assert_eq!(engine.snapshot().await.speed_limit_bps, Some(50 * mb));
 
         // A user cap stricter than Call Mode always wins
-        engine.set_speed_limit_bps(Some(2 * mb));
+        engine.set_speed_limit_bps(Some(2 * mb)).await.unwrap();
         engine.set_call_mode(true);
         assert_eq!(engine.snapshot().await.speed_limit_bps, Some(2 * mb));
         engine.set_call_mode(false);
 
         // Clearing the cap means unlimited
-        engine.set_speed_limit_bps(None);
+        engine.set_speed_limit_bps(None).await.unwrap();
         let snap = engine.snapshot().await;
         assert_eq!(snap.speed_limit_bps, None);
         assert_eq!(snap.user_speed_limit_bps, None);
