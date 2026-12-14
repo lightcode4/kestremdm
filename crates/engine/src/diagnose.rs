@@ -291,6 +291,7 @@ mod tests {
             net_ms: net,
             disk_ms: disk,
             throttle_ms: throttle,
+            slow_ms: 0,
         }
     }
 

@@ -1,0 +1,125 @@
+{
+  "generated": "2026-12-10 08:40 UTC",
+  "host": "Darwin arm64",
+  "kestrem_version": "kestrem 0.3.0",
+  "aria2_version": "aria2 version 1.37.0",
+  "scenarios": [
+    {
+      "scenario": "segment-cap",
+      "title": "Per-connection cap: who keeps more streams usefully busy",
+      "size_mb": 8.0,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 1,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 4.54,
+          "mbs": 1.76,
+          "cpu": 0.13,
+          "verified": true,
+          "note": "16 segments, work-stealing"
+        },
+        {
+          "tool": "aria2",
+          "seconds": 3.68,
+          "mbs": 2.18,
+          "cpu": 0.1,
+          "verified": true,
+          "note": "16 connections, fixed segments"
+        },
+        {
+          "tool": "curl",
+          "seconds": 15.82,
+          "mbs": 0.51,
+          "cpu": 0.05,
+          "verified": true,
+          "note": "single connection"
+        },
+        {
+          "tool": "curl x16",
+          "seconds": 0.96,
+          "mbs": 8.34,
+          "cpu": 0.41,
+          "verified": true,
+          "note": "16 unmanaged connections (server ceiling)"
+        }
+      ]
+    },
+    {
+      "scenario": "straggler",
+      "title": "One path in four is congested (work-stealing)",
+      "size_mb": 8.0,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": true,
+      "reps": 1,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "seconds": 8.54,
+          "mbs": 0.94,
+          "cpu": 0.12,
+          "verified": true,
+          "note": "16 segments, work-stealing"
+        },
+        {
+          "tool": "aria2",
+          "seconds": 14.18,
+          "mbs": 0.56,
+          "cpu": 0.1,
+          "verified": true,
+          "note": "16 connections, fixed segments"
+        },
+        {
+          "tool": "curl",
+          "seconds": 126.08,
+          "mbs": 0.06,
+          "cpu": 0.05,
+          "verified": true,
+          "note": "single connection"
+        },
+        {
+          "tool": "curl x16",
+          "seconds": 6.14,
+          "mbs": 1.3,
+          "cpu": 0.43,
+          "verified": true,
+          "note": "16 unmanaged connections (server ceiling)"
+        }
+      ]
+    },
+    {
+      "scenario": "resume",
+      "title": "Kill at 25%, restart, count re-fetched bytes",
+      "size_mb": 8.0,
+      "per_conn_mbs": 0.5,
+      "latency_ms": 30,
+      "straggler": false,
+      "reps": 1,
+      "rows": [
+        {
+          "tool": "kestrem",
+          "killed_at_bytes": 2752512,
+          "killed_at_pct": 32.8,
+          "refetched_bytes": 10354688,
+          "remaining_bytes": 5636096,
+          "wasted_pct": 56.2,
+          "resume_seconds": 4.55,
+          "verified": true
+        },
+        {
+          "tool": "curl",
+          "killed_at_bytes": 15204352,
+          "killed_at_pct": 25.0,
+          "refetched_bytes": 8519680,
+          "remaining_bytes": 6291456,
+          "wasted_pct": 26.6,
+          "resume_seconds": null,
+          "verified": false
+        }
+      ]
+    }
+  ]
+}

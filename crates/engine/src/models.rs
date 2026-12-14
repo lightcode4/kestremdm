@@ -51,6 +51,13 @@ pub struct SegmentState {
     pub disk_ms: u32,
     #[serde(default)]
     pub throttle_ms: u32,
+    /// Milliseconds this segment has spent at less than half the speed of the
+    /// fastest one. Work-stealing needs this to tell a congested connection from a
+    /// single noisy sample. Measured in milliseconds, not windows: a slow segment
+    /// only gets a handful of chunks, so a per-chunk counter would grow slowest
+    /// exactly where it matters most.
+    #[serde(default)]
+    pub slow_ms: u32,
 }
 
 impl SegmentState {

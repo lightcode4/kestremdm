@@ -19,7 +19,15 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const MIN_SEGMENT_SIZE: u64 = 512 * 1024; // 512 KiB minimum per segment
-const MIN_STEAL_REMAINING: u64 = 1024 * 1024; // 1 MiB minimum remaining before splitting
+/// Smallest tail worth handing to a second connection. This is deliberately
+/// smaller than `MIN_SEGMENT_SIZE`: a congested connection is often left holding
+/// a few hundred kilobytes at the end, and at that point a 1 MiB floor would force
+/// it to crawl the remaining bytes alone. Splitting has to stay available while it
+/// still buys something.
+const MIN_STEAL_CHUNK: u64 = 128 * 1024; // 128 KiB per side
+const MIN_STEAL_REMAINING: u64 = MIN_STEAL_CHUNK * 2; // 256 KiB before splitting
+/// How long a segment must stay behind before it counts as congested.
+const SLOW_MS_BEFORE_STEAL: u32 = 1000;
 const MAX_TOTAL_SEGMENTS: usize = 64;
 const MAX_RETRIES: u32 = 5;
 
@@ -67,17 +75,43 @@ pub fn plan_segments(total_bytes: u64, requested_segments: usize) -> Vec<Segment
     segments
 }
 
-/// Dynamic work-stealing: find the incomplete segment with the largest remaining byte range,
-/// bisect its remaining bytes in place, and append a new `stolen: true` segment for the idle worker.
+/// Dynamic work-stealing: bisect the remaining bytes of a segment that is
+/// demonstrably falling behind, and append a `stolen: true` segment for the idle
+/// worker.
+///
+/// Stealing is only worth it when the victim is actually slower than its peers.
+/// Splitting a healthy stream costs twice: the victim abandons the bytes already
+/// in flight, and the new connection has to re-establish itself against the same
+/// per-connection cap. Splitting every large segment — which is what "largest
+/// remaining range" does — turned a clean 16-way download into a stream of
+/// half-finished fragments, wasting ~7% of the transfer for no gain.
+///
+/// A victim now has to be under half the speed of the fastest active segment, or
+/// have a retry history. Before any segment reports a speed nothing is stolen:
+/// at startup every speed is zero, and that is not evidence of anything.
 pub fn try_steal_segment(segments: &mut Vec<SegmentState>) -> Option<usize> {
     if segments.len() >= MAX_TOTAL_SEGMENTS {
         return None;
     }
 
+    let fastest = segments.iter().map(|s| s.speed_bps).max().unwrap_or(0);
+
+
+
     let victim_idx = segments
         .iter()
         .enumerate()
-        .filter(|(_, s)| !s.completed && s.remaining_bytes() >= MIN_STEAL_REMAINING)
+        .filter(|(_, s)| {
+            if s.completed || s.remaining_bytes() < MIN_STEAL_REMAINING {
+                return false;
+            }
+            // Jitter alone must not trigger a split: a healthy link swings by 3x
+            // between windows, but it does not stay behind for a full second.
+            let behind = fastest > 0
+                && s.speed_bps.saturating_mul(2) < fastest
+                && s.slow_ms >= SLOW_MS_BEFORE_STEAL;
+            behind
+        })
         .max_by_key(|(_, s)| s.remaining_bytes())
         .map(|(idx, _)| idx)?;
 
@@ -233,18 +267,37 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
 
 /// Attempt to auto-discover an official SHA-256 checksum sidecar (`<url>.sha256`) with a fast timeout.
 pub async fn probe_auto_sha256(client: &Client, raw_url: &str) -> Option<String> {
+    // A ".sha256" sidecar is a few dozen bytes. Some servers answer every unknown
+    // path with 200 and the whole file, so this must never read the body to the
+    // end: without a cap, a lenient server turns a courtesy lookup into a stalled
+    // startup. Read at most a few hundred bytes and give up fast.
+    const MAX_SIDECAR_BYTES: usize = 1024;
+    const BUDGET: std::time::Duration = std::time::Duration::from_millis(1200);
+
     let sha_url = format!("{raw_url}.sha256");
-    let resp = client
-        .get(&sha_url)
-        .timeout(std::time::Duration::from_secs(2))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body = resp.text().await.ok()?;
-    parse_sha256_token(&body)
+    let fetch = async {
+        let resp = client.get(&sha_url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        // A real sidecar never announces a large body; refuse one outright.
+        if resp.content_length().is_some_and(|n| n as usize > MAX_SIDECAR_BYTES) {
+            return None;
+        }
+        let mut body = Vec::with_capacity(128);
+        let mut stream = resp.bytes_stream();
+        use futures_util::StreamExt;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            body.extend_from_slice(&chunk);
+            if body.len() >= MAX_SIDECAR_BYTES {
+                break;
+            }
+        }
+        parse_sha256_token(&String::from_utf8_lossy(&body))
+    };
+
+    tokio::time::timeout(BUDGET, fetch).await.ok().flatten()
 }
 
 pub fn parse_sha256_token(text: &str) -> Option<String> {
@@ -461,7 +514,26 @@ async fn download_segment(
                         guard[seg_index].downloaded_bytes = local_downloaded;
                         if elapsed >= 0.25 {
                             let seg = &mut guard[seg_index];
-                            seg.speed_bps = (window_bytes as f64 / elapsed) as u64;
+                            // Smoothed on purpose. A raw 250 ms sample swings by 3x
+                            // on a perfectly healthy link (bursts, scheduler jitter),
+                            // and work-stealing compares speeds across segments — one
+                            // noisy sample would make a fast connection look like a
+                            // straggler and get a healthy download chopped in half.
+                            let instant = (window_bytes as f64 / elapsed) as u64;
+                            seg.speed_bps = if seg.speed_bps == 0 {
+                                instant
+                            } else {
+                                (seg.speed_bps * 3 + instant) / 4
+                            };
+                            let fastest = guard.iter().map(|s| s.speed_bps).max().unwrap_or(0);
+                            let seg = &mut guard[seg_index];
+                            if fastest > 0 && seg.speed_bps.saturating_mul(2) < fastest {
+                                seg.slow_ms = seg
+                                    .slow_ms
+                                    .saturating_add((elapsed * 1000.0) as u32);
+                            } else {
+                                seg.slow_ms = 0;
+                            }
                             seg.net_ms = (win_net / 1000).min(u32::MAX as u128) as u32;
                             seg.disk_ms = (win_disk / 1000).min(u32::MAX as u128) as u32;
                             seg.throttle_ms = (win_throttle / 1000).min(u32::MAX as u128) as u32;
@@ -496,7 +568,10 @@ async fn download_segment(
 
         let mut guard = segments_state.write().await;
         guard[seg_index].downloaded_bytes = local_downloaded;
-        guard[seg_index].speed_bps = 0;
+        // Deliberately keep speed_bps: a finished segment is the only record of
+        // what a healthy connection achieved, and try_steal_segment needs that
+        // reference point to tell a slow connection from a normal one. The UI
+        // renders "done" instead of a number for completed segments.
         guard[seg_index].completed = true;
         return Ok(());
     }
@@ -512,4 +587,98 @@ async fn record_retry(
     guard[seg_index].speed_bps = 0;
     guard[seg_index].last_error = Some(reason);
     guard[seg_index].retries <= MAX_RETRIES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(start: u64, end: u64, downloaded: u64, speed: u64) -> SegmentState {
+        SegmentState {
+            start_byte: start,
+            end_byte: end,
+            downloaded_bytes: downloaded,
+            speed_bps: speed,
+            // Every segment here has already been observed lagging for a while;
+            // the freshness check itself is covered by its own test.
+            slow_ms: SLOW_MS_BEFORE_STEAL,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn does_not_steal_while_everything_is_still_starting() {
+        // All speeds are zero before the first 250 ms window closes. That is not
+        // evidence that any segment is slow, and stealing here just fragments the
+        // transfer.
+        let mut segs = vec![seg(0, 8 << 20, 0, 0), seg(8 << 20, 16 << 20, 0, 0)];
+        assert_eq!(try_steal_segment(&mut segs), None);
+    }
+
+    #[test]
+    fn does_not_steal_from_healthy_peers() {
+        // Equal speeds: nothing is falling behind, so splitting helps nobody.
+        let mut segs = vec![
+            seg(0, 8 << 20, 1 << 20, 4 << 20),
+            seg(8 << 20, 16 << 20, 1 << 20, 4 << 20),
+        ];
+        assert_eq!(try_steal_segment(&mut segs), None);
+    }
+
+    #[test]
+    fn steals_from_a_segment_that_is_far_behind() {
+        // One connection is crawling at 1/8 the speed of its peers: bisect it and
+        // hand the tail to a fresh connection.
+        let mut segs = vec![
+            seg(0, 4 << 20, 1 << 20, 8 << 20),
+            seg(4 << 20, 8 << 20, 0, 1 << 20),
+        ];
+        let idx = try_steal_segment(&mut segs).expect("a crawling segment should be stolen from");
+        assert_eq!(idx, 2);
+        assert!(segs[idx].stolen);
+        // The tail is appended at the victim's old end, and the victim is cut back
+        // to meet it exactly: no byte is covered twice, none is skipped.
+        assert_eq!(segs[idx].end_byte, 8 << 20);
+        assert_eq!(segs[1].end_byte + 1, segs[idx].start_byte);
+    }
+
+    #[test]
+    fn ignores_a_slow_segment_with_nothing_left_to_split() {
+        // Behind, but under the minimum split size: a steal would create a
+        // fragment too small to be worth a new connection.
+        let mut segs = vec![
+            seg(0, 8 << 20, 0, 8 << 20),
+            seg(8 << 20, (8 << 20) + 1024, 0, 1024),
+        ];
+        assert_eq!(try_steal_segment(&mut segs), None);
+    }
+
+    #[test]
+    fn ignores_a_single_noisy_sample() {
+        // Every healthy link swings by 3x between 250 ms windows. One bad window is
+        // not a congested connection, and splitting on it wastes bytes.
+        let mut segs = vec![
+            seg(0, 8 << 20, 0, 8 << 20),
+            seg(8 << 20, 16 << 20, 0, 1 << 20),
+        ];
+        segs[1].slow_ms = SLOW_MS_BEFORE_STEAL - 1;
+        assert_eq!(try_steal_segment(&mut segs), None);
+    }
+
+    #[test]
+    fn steals_the_remaining_tail_below_a_megabyte() {
+        // The tail of a congested connection is usually a few hundred KiB. A 1 MiB
+        // floor would leave it to crawl alone, which is the whole scenario stealing
+        // exists to fix, so the floor has to be lower than that.
+        let mut segs = vec![
+            seg(0, 8 << 20, 0, 8 << 20),
+            seg(8 << 20, (8 << 20) + (700 * 1024) - 1, 0, 60 * 1024),
+        ];
+        let idx = try_steal_segment(&mut segs).expect("a 700 KiB tail is still worth splitting");
+        assert_eq!(idx, 2);
+        let stolen = segs[idx].total_bytes();
+        assert!(stolen >= MIN_STEAL_CHUNK, "stolen piece below the chunk floor");
+        assert_eq!(segs[1].end_byte + 1, segs[idx].start_byte);
+        assert_eq!(segs[1].total_bytes() + stolen, 700 * 1024);
+    }
 }
