@@ -102,12 +102,18 @@ const PROBE_WINDOW: Duration = Duration::from_millis(700);
 /// loss.
 const PROBE_KEEP: f64 = 0.85;
 
-/// Below this many connections a probe costs more than it can save.
+/// Below this many connections a probe costs more than it can save. A host that
+/// has already given up a pool is allowed down to two: there the halving rule
+/// stops of its own accord, because half of two rounds back up to two.
 const PROBE_MIN_LIMIT: u32 = 6;
 
 /// Probes only pay off on transfers that last. This many seconds of work must
 /// remain, estimated from the expected size and the measured rate — a 16 MB file
 /// moving at 8 MiB/s never probes, the same file at 2 MiB/s does.
+///
+/// Halved once a probe has been kept: the second question is being asked of a
+/// host that already said yes, and the descent 16 -> 8 -> 4 has to fit inside a
+/// 16 MB transfer or the answer arrives after the file does.
 const PROBE_HORIZON: f64 = 4.0;
 
 /// How many times one host may be probed back before the answer is taken as
@@ -415,7 +421,15 @@ impl HostBudget {
                 if now < probe.until || probe.probes >= PROBE_MAX {
                     return;
                 }
-                if limit < PROBE_MIN_LIMIT || in_flight + 1 < limit {
+                // A ceiling an earlier probe set is an invitation, not a stop:
+                // the pool came down to `cap` and held the rate, so the next
+                // probe may take it down again. Without this a successful keep
+                // pinned the host at the first answer it gave — 16 went to 8,
+                // and the transfer stayed at the eight-connection rate (4.67 s)
+                // instead of walking down to the four-connection one (3.27 s).
+                let measured = ceiling < max;
+                let floor = if measured { 2 } else { PROBE_MIN_LIMIT };
+                if limit < floor || in_flight + 1 < limit {
                     return;
                 }
                 // A recent reset already answers the question the probe would ask,
@@ -428,16 +442,22 @@ impl HostBudget {
                         return;
                     }
                 }
-                // Same logic for a ceiling a previous probe established: it is a
-                // measurement, not a guess.
-                if ceiling < max && limit <= ceiling {
-                    return;
-                }
                 // Only probe when the transfer is long enough for a 0.7 s window
                 // to be a rounding error. Estimated from what is still expected.
                 let expected = self.expected.load(Ordering::Relaxed);
                 let remaining = expected.saturating_sub(bytes) as f64;
-                if remaining < PROBE_HORIZON * probe.bw {
+                // A host that already gave up a pool and held its rate has earned
+                // a shorter runway: the second question is cheaper to answer than
+                // the first. Four windows is for asking blind.
+                let horizon = if measured { PROBE_HORIZON / 2.0 } else { PROBE_HORIZON };
+                if remaining < horizon * probe.bw {
+                    trace(|| {
+                        format!(
+                            "probe: no runway ({:.1} MB left at {:.2} MB/s)",
+                            remaining / (1024.0 * 1024.0),
+                            probe.bw / (1024.0 * 1024.0)
+                        )
+                    });
                     return;
                 }
                 let cap = (limit / 2).max(2);
@@ -840,6 +860,64 @@ mod tests {
         assert_eq!(budget.yield_cap(), 0, "a losing probe stayed in force");
         assert_eq!(budget.limit(), 16, "the pool did not grow back");
         assert!(!budget.should_yield(16));
+    }
+
+    /// A pool that held its rate is probed again, and the descent continues
+    /// while each smaller pool keeps up: 16 -> 8 -> 4 -> 2, then it stops,
+    /// because two is the floor of the halving rule.
+    #[tokio::test]
+    async fn a_kept_pool_is_probed_again_until_it_stops_halving() {
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+
+        // A steady 8 MiB/s, fed one interval at a time.
+        let mut t = t0;
+        let feed = |t: &mut Instant| {
+            *t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(*t);
+        };
+
+        for _ in 0..5 {
+            feed(&mut t);
+        }
+        assert_eq!(budget.yield_cap(), 8, "the first probe never engaged");
+
+        // Close the window on the same rate: 8 is kept.
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+        assert_eq!(budget.limit(), 8, "the first keep did not stick");
+
+        // Baseline again, then a second probe has to fire on its own.
+        for _ in 0..5 {
+            feed(&mut t);
+        }
+        assert_eq!(budget.yield_cap(), 4, "a kept pool was never probed again");
+
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+        assert_eq!(budget.limit(), 4, "the second keep did not stick");
+
+        for _ in 0..5 {
+            feed(&mut t);
+        }
+        assert_eq!(budget.yield_cap(), 2, "the descent stopped at four");
+
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+        assert_eq!(budget.limit(), 2);
+
+        // Two is the floor: halving it again would be one connection, and the
+        // probe does not go there.
+        for _ in 0..8 {
+            feed(&mut t);
+        }
+        assert_eq!(budget.limit(), 2, "the probe went below two connections");
     }
 
     /// A reset outranks the probe: the host has spoken, stop guessing.
