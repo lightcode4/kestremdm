@@ -151,6 +151,15 @@ pub struct State {
     pub yield_cap: u32,
 }
 
+impl Probe {
+    fn note(&mut self, event: ProbeEvent) {
+        if self.history.len() == 4 {
+            self.history.pop_front();
+        }
+        self.history.push_back(event);
+    }
+}
+
 /// What the throughput probe is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -164,9 +173,43 @@ enum Phase {
     Trusted,
 }
 
+/// One decision the probe made, kept so the UI can say why the pool is the size
+/// it is. A probe is invisible otherwise: the download just gets faster or slower.
+#[derive(Debug, Clone)]
+pub struct ProbeEvent {
+    /// `engage`, `keep` or `revert`.
+    pub kind: &'static str,
+    /// Connections the pool had when the decision was taken.
+    pub from: u32,
+    /// Connections the pool has afterwards.
+    pub to: u32,
+    /// Throughput over the probe window, bytes/s. Zero for `engage`.
+    pub bw_bps: u64,
+}
+
+/// What the probe is doing on this host, for the inspector.
+#[derive(Debug, Clone)]
+pub struct ProbeReport {
+    /// `warm`, `baseline`, `probing` or `trusted`.
+    pub phase: &'static str,
+    /// Connections the probe is asking for right now; 0 when it is not running.
+    pub yield_cap: u32,
+    /// Probes taken on this host so far.
+    pub probes: u8,
+    /// Growth ceiling; equal to `max` when no probe has lowered it.
+    pub ceiling: u32,
+    pub max: u32,
+    /// Rate over the most recent sample, bytes/s.
+    pub bw_bps: u64,
+    /// Newest last, capped at four.
+    pub history: Vec<ProbeEvent>,
+}
+
 #[derive(Debug)]
 struct Probe {
     phase: Phase,
+    /// The last few decisions, newest last.
+    history: std::collections::VecDeque<ProbeEvent>,
     until: Instant,
     /// Throughput before the probe, in bytes/s.
     anchor_bw: f64,
@@ -236,6 +279,7 @@ impl HostBudget {
                 sampled_at: Instant::now(),
                 bw: 0.0,
                 probes: 0,
+                history: std::collections::VecDeque::with_capacity(4),
             }),
             probing: AtomicBool::new(false),
         }
@@ -251,6 +295,28 @@ impl HostBudget {
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
     }
+
+    /// The probe's state and its last few decisions.
+    pub fn probe_report(&self) -> ProbeReport {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        ProbeReport {
+            phase: match probe.phase {
+                Phase::Warm => "warm",
+                Phase::Baseline => "baseline",
+                Phase::Probing => "probing",
+                Phase::Trusted => "trusted",
+            },
+            yield_cap: state.yield_cap,
+            probes: probe.probes,
+            ceiling: state.ceiling,
+            max: self.max,
+            bw_bps: probe.bw as u64,
+            history: probe.history.iter().cloned().collect(),
+        }
+    }
+
+
 
     /// Wait for a connection slot.
     ///
@@ -468,6 +534,13 @@ impl HostBudget {
                 probe.anchor_limit = limit;
                 probe.phase = Phase::Probing;
                 probe.until = now + PROBE_WINDOW;
+                let anchor = probe.anchor_bw;
+                probe.note(ProbeEvent {
+                    kind: "engage",
+                    from: limit,
+                    to: cap,
+                    bw_bps: anchor as u64,
+                });
                 {
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.yield_cap = cap;
@@ -504,6 +577,13 @@ impl HostBudget {
                     state.ceiling = cap;
                     state.limit = state.limit.min(cap);
                     probe.probes += 1;
+                    let (was, now_bw) = (probe.anchor_limit, probe.bw);
+                    probe.note(ProbeEvent {
+                        kind: "keep",
+                        from: was,
+                        to: cap,
+                        bw_bps: now_bw as u64,
+                    });
                     probe.phase = Phase::Baseline;
                     probe.until = now + SAMPLE_EVERY * 4;
                     drop(state);
@@ -518,6 +598,13 @@ impl HostBudget {
                     state.limit = probe.anchor_limit.min(state.ceiling);
                     state.grew_at = None;
                     drop(state);
+                    let (was, now_bw) = (probe.anchor_limit, probe.bw);
+                    probe.note(ProbeEvent {
+                        kind: "revert",
+                        from: cap,
+                        to: was,
+                        bw_bps: now_bw as u64,
+                    });
                     probe.phase = Phase::Trusted;
                     probe.until = now + TRUSTED;
                     trace(|| {
@@ -918,6 +1005,65 @@ mod tests {
             feed(&mut t);
         }
         assert_eq!(budget.limit(), 2, "the probe went below two connections");
+    }
+
+    /// The inspector has to be able to say what the probe did, not just what the
+    /// pool ended up at: a keep and a revert both just look like "the download got
+    /// slower for a second".
+    #[tokio::test]
+    async fn a_report_names_the_last_few_decisions() {
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(t);
+        }
+        assert_eq!(budget.probe_report().phase, "probing");
+
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+
+        let report = budget.probe_report();
+        assert_eq!(report.phase, "baseline");
+        assert_eq!(report.probes, 1);
+        assert_eq!(report.yield_cap, 8);
+        assert_eq!(report.ceiling, 8);
+        assert_eq!(report.max, 64);
+        assert!(report.bw_bps > 0, "the report has no rate to show");
+        let kinds: Vec<&str> = report.history.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["engage", "keep"]);
+        let keep = report.history.last().unwrap();
+        assert_eq!((keep.from, keep.to), (16, 8));
+
+        // A revert is a different verdict on the same event and must look like it.
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(t);
+        }
+        t += PROBE_WINDOW;
+        budget.note_bytes(MIB / 2);
+        budget.probe_step(t);
+
+        let report = budget.probe_report();
+        assert_eq!(report.phase, "trusted");
+        let kinds: Vec<&str> = report.history.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["engage", "revert"]);
+        let revert = report.history.last().unwrap();
+        assert_eq!((revert.from, revert.to), (8, 16));
+        assert_eq!(report.yield_cap, 0);
+        assert_eq!(report.ceiling, 64, "a revert left a ceiling behind");
     }
 
     /// A reset outranks the probe: the host has spoken, stop guessing.

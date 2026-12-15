@@ -648,9 +648,30 @@ impl DownloadEngine {
         for (host, b) in self.host_budgets.read().await.iter() {
             host_budgets.insert(
                 host.clone(),
-                models::HostBudgetView {
-                    limit: b.limit(),
-                    in_flight: b.in_flight(),
+                {
+                    let r = b.probe_report();
+                    models::HostBudgetView {
+                        limit: b.limit(),
+                        in_flight: b.in_flight(),
+                        probe: Some(models::ProbeView {
+                            phase: r.phase.to_string(),
+                            yield_cap: r.yield_cap,
+                            probes: r.probes,
+                            ceiling: r.ceiling,
+                            max: r.max,
+                            bw_bps: r.bw_bps,
+                            history: r
+                                .history
+                                .iter()
+                                .map(|e| models::ProbeEventView {
+                                    kind: e.kind.to_string(),
+                                    from: e.from,
+                                    to: e.to,
+                                    bw_bps: e.bw_bps,
+                                })
+                                .collect(),
+                        }),
+                    }
                 },
             );
         }

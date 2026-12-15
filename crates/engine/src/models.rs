@@ -233,12 +233,40 @@ pub enum BridgeStatus {
     Failed(String),
 }
 
+/// One decision the throughput probe made on a host, newest last.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeEventView {
+    /// `engage`, `keep` or `revert`.
+    pub kind: String,
+    pub from: u32,
+    pub to: u32,
+    pub bw_bps: u64,
+}
+
+/// The throughput probe's state on one host: whether it is measuring, and what it
+/// concluded the last few times. The UI uses this to answer "why four sockets?".
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeView {
+    /// `warm`, `baseline`, `probing` or `trusted`.
+    pub phase: String,
+    pub yield_cap: u32,
+    pub probes: u8,
+    pub ceiling: u32,
+    pub max: u32,
+    pub bw_bps: u64,
+    pub history: Vec<ProbeEventView>,
+}
+
 /// A per-host connection budget as the UI sees it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostBudgetView {
     pub limit: u32,
     pub in_flight: u32,
+    /// Present once the probe has looked at this host at least once.
+    pub probe: Option<ProbeView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
