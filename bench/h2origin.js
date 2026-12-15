@@ -56,12 +56,29 @@ const CERT_DIR = path.join(__dirname, ".certs");
 const KEY = path.join(CERT_DIR, "key.pem");
 const CRT = path.join(CERT_DIR, "cert.pem");
 
+// A self-signed certificate that is made once and then forgotten is a trap: it
+// was issued for two days, and three days later every h2 scenario failed in
+// 30 ms with "Network probe failed (hash mismatch)" — the client refused the
+// handshake, so nothing was downloaded to hash. Check the expiry, not existence.
+function certIsFresh() {
+  if (!fs.existsSync(KEY) || !fs.existsSync(CRT)) return false;
+  try {
+    // Exits 0 only if the certificate is still good for another hour.
+    execFileSync("openssl", ["x509", "-in", CRT, "-noout", "-checkend", "3600"], {
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function ensureCert() {
-  if (fs.existsSync(KEY) && fs.existsSync(CRT)) return;
+  if (certIsFresh()) return;
   fs.mkdirSync(CERT_DIR, { recursive: true });
   execFileSync("openssl", [
     "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-    "-keyout", KEY, "-out", CRT, "-days", "2",
+    "-keyout", KEY, "-out", CRT, "-days", "30",
     "-subj", "/CN=localhost",
     "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
   ], { stdio: "ignore" });

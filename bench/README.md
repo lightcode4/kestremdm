@@ -92,6 +92,12 @@ capped at that socket's share; a client that opens one socket per stream matches
 the 16-connection control. The row is the only place h1 and h2 disagree, and the
 connection count reported next to it comes from the server, not the client.
 
+The h2 origin mints its own certificate and, the first time this was written, it
+minted one for two days and then trusted it forever. Three days later every h2
+scenario failed in 30 ms with "Network probe failed (hash mismatch)" — the
+handshake was refused, so there were no bytes to hash. It now checks expiry with
+`openssl x509 -checkend` on start and re-mints for thirty days.
+
 **h2cap** — the h2 origin with `--max-sessions 8`: eight sessions to this address,
 every later handshake closed without a response, which is how a CDN enforces a
 per-IP connection limit. Over h1 a ceiling and a segment count are the same number;
@@ -101,8 +107,8 @@ edge.
 | tool | done in (s) | completed |
 | --- | --- | --- |
 | kestrem | 4.26 | yes |
-| curl x8 (h2) | 4.26 | yes |
-| curl x16 (h2) | 2.16 | no — 8 ranges never arrive |
+| curl x8 (h2) | 4.24 | yes |
+| curl x16 (h2) | 2.18 | no — 8 ranges never arrive |
 
 The wall is 4 s: eight sockets at 0.5 MiB/s is 4 MiB/s, and the file is 16 MB. The
 first implementation of this scenario failed the download at 93.75% with 174 refused
@@ -130,10 +136,10 @@ a limit derived from how many connections the host just accepted.
 
 | ceiling | kestrem | aria2 |
 | --- | --- | --- |
-| none | 4.08 s, 4/4 | 4.00 s, 4/4 |
-| 32 | 8.06 s, 4/4 | 63.93 s, 2-4/4 |
-| 16 | 16.10 s, 4/4 | 63.92 s, 2-4/4 |
-| 8 | 32.25 s, 4/4 | 63.93 s, 1-4/4 |
+| none | 4.09 s, 4/4 | 4.00 s, 4/4 |
+| 32 | 8.77 s, 4/4 | 63.94 s, 2-4/4 |
+| 16 | 16.09 s, 4/4 | 63.94 s, 2-4/4 |
+| 8 | 32.24 s, 4/4 | 63.96 s, 2-4/4 |
 
 The walls are set by the ceiling, not by the client: at 16 the host gives at most
 8 MiB/s, so 128 MB cannot finish faster than 16 s, and 32.2 s at a ceiling of 8 is
@@ -167,17 +173,18 @@ extra parallelism buys. Nothing in the response says a word about it.
 
 | connections | kestrem | plain curl x n | floor |
 | --- | --- | --- | --- |
-| 1 | 2.15 s | 2.07 s | 2.00 s |
-| 4 | 3.27 s | 3.20 s | 2.00 s |
-| 8 | 4.67 s | 4.63 s | 2.00 s |
-| 16 | 5.10 s | 7.19 s | 2.00 s |
+| 1 | 2.14 s | 2.07 s | 2.00 s |
+| 4 | 3.26 s | 3.20 s | 2.00 s |
+| 8 | 4.66 s | 4.63 s | 2.00 s |
+| 16 | 4.75 s | 7.20 s | 2.00 s |
 
 `floor` is the file divided by the whole bucket, and it is the same on every row
 on purpose: no arrangement of sockets can beat it. `curl x n` is the honest
 control — it does exactly what it is told, so its column is what the handicap
-costs. kestrem tracks it to eight and then stops tracking it: at sixteen it
-measures 5.10 s, the rate it already had at eight, because it spent the run
-finding that out and then stayed there.
+costs. kestrem tracks it to eight, notices that eight was no slower than sixteen,
+and keeps going: at sixteen it measures 4.75 s, between the eight- and
+four-connection rows, because the pool came down twice while the file was still
+arriving.
 
 The engine change this drove is a throughput probe in the host budget. Every
 250 ms it samples bytes and keeps an EWMA of the rate. When the remaining file is
@@ -203,15 +210,30 @@ whole transfer being reset, so the probe's 700 ms half-pool window buys nothing
 and costs a second per download. The first version of this table was 9.75 / 17.87
 / 34.00 s against the 8.06 / 16.10 / 32.25 s above — the entire regression was the
 probe asking a question the host had already answered with a TCP reset. It now
-skips a host that refused anything in the last ten seconds, and skips a ceiling a
-previous probe established. The token bucket above never refuses, so it still
-gets probed; the connection ceiling below never stops refusing, so it never does.
+skips a host that refused anything in the last ten seconds. The token bucket above
+never refuses, so it still gets probed twice; the connection ceiling below never
+stops refusing, so it never is.
 
-Because the horizon check needs four windows of transfer to be worth a probe, a
-16 MB file at 5.4 MiB/s runs out of runway at four connections, which is why the
-table stops at 5.10 s instead of walking down to the 2.15 s single-connection
-number. That is a deliberate trade: hosts that do not throttle never see the probe
-at all.
+A kept pool is an invitation to ask again, and the first version did not read it
+that way: the ceiling a probe set also stopped the next probe, so sixteen
+connections came down to eight and then sat there at the eight-connection rate —
+5.10 s where four connections take 3.26 s. Each keep now lowers the floor the
+halving rule has to clear, from six connections to two, and halves the runway
+requirement, because the next question is being asked of a host that already said
+yes. Sixteen → eight → four now happens inside the transfer: 4.75 s at sixteen
+instead of 5.10 s.
+
+The last 1.5 s to the four-connection number is the price of asking at all. You
+cannot know a bucket is shared without holding still long enough to measure it,
+and the measurement needs a 700 ms window at a lower connection count; the ideal
+client would have known at t=0. Tuning the gaps produced the opposite result —
+shortening the baseline between probes from 1000 ms to 500 ms made the table *worse*
+(7.65 s at sixteen, worse than plain curl), because the EWMA had not settled and
+the second probe compared two transition states. Four samples between probes stays.
+
+The third step, four → two, never fires here: by the time the pool is at four,
+less than two windows of transfer remain. That is not a floor in the code — a
+larger file does take it to two — it is the 16 MB test file running out of work.
 
 **resume-h2** — the same kill and restart over TLS + HTTP/2. Resume is the one
 place where protocol and connection count are independent: the offsets live in

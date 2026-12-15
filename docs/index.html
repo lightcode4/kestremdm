@@ -138,9 +138,9 @@
             <tr><th>Client</th><th>Time</th><th>Throughput</th><th>Setup</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">2.20 s</td><td class="win">7.28 MiB/s</td><td>one socket per stream</td></tr>
-            <tr><td>curl x16</td><td class="ceil">2.25 s</td><td class="ceil">7.12 MiB/s</td><td>16 sockets, control</td></tr>
-            <tr><td>curl</td><td>33.38 s</td><td>0.48 MiB/s</td><td>1 socket, 1 stream</td></tr>
+            <tr><td>KestremDM</td><td class="win">2.24 s</td><td class="win">7.14 MiB/s</td><td>one socket per stream</td></tr>
+            <tr><td>curl x16</td><td class="ceil">2.24 s</td><td class="ceil">7.13 MiB/s</td><td>16 sockets, control</td></tr>
+            <tr><td>curl</td><td>33.35 s</td><td>0.48 MiB/s</td><td>1 socket, 1 stream</td></tr>
           </tbody>
         </table>
       </div>
@@ -160,8 +160,8 @@
           </thead>
           <tbody>
             <tr><td>KestremDM</td><td class="win">4.26 s</td><td class="win">verified</td></tr>
-            <tr><td>curl x8 (h2)</td><td class="ceil">4.26 s</td><td class="ceil">control</td></tr>
-            <tr><td>curl x16 (h2)</td><td>2.16 s</td><td>8 ranges never arrive</td></tr>
+            <tr><td>curl x8 (h2)</td><td class="ceil">4.24 s</td><td class="ceil">control</td></tr>
+            <tr><td>curl x16 (h2)</td><td>2.18 s</td><td>8 ranges never arrive</td></tr>
           </tbody>
         </table>
       </div>
@@ -182,16 +182,16 @@
             <tr><th>Client</th><th>Per-connection cap</th><th>One congested route in four</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">1.92 s</td><td class="win">8.22 s</td></tr>
-            <tr><td>aria2</td><td>1.93 s</td><td>14.16 s</td></tr>
-            <tr><td>curl x16 (control)</td><td class="ceil">1.95 s</td><td class="ceil">30.11 s</td></tr>
+            <tr><td>KestremDM</td><td class="win">1.94 s</td><td class="win">8.22 s</td></tr>
+            <tr><td>aria2</td><td>1.94 s</td><td>14.17 s</td></tr>
+            <tr><td>curl x16 (control)</td><td class="ceil">1.97 s</td><td class="ceil">30.11 s</td></tr>
           </tbody>
         </table>
       </div>
       <p class="note">
         Read both columns together, because they say different things. On a clean cap the control group is
-        the achievable ceiling and all three clients reach it — 1.92 s, 1.93 s, 1.95 s. When one route in
-        four is throttled that equivalence breaks: fixed segments inherit the slow path and take 14.16 s
+        the achievable ceiling and all three clients reach it — 1.94 s, 1.94 s, 1.97 s. When one route in
+        four is throttled that equivalence breaks: fixed segments inherit the slow path and take 14.17 s
         against a 30.12 s control, while work-stealing notices, moves the work and finishes in 8.22 s. The
         earlier version of this page showed us two-thirds of the way to the ceiling on the clean case; that
         gap was a fixed 600 ms retry backoff after a connection reset, not a throughput problem, and closing
@@ -206,7 +206,7 @@
           </thead>
           <tbody>
             <tr><td>KestremDM</td><td class="win">6.0 MB</td><td class="win">12.4 MB</td><td class="win">verified</td></tr>
-            <tr><td>aria2</td><td>discarded</td><td>18.0 MB</td><td>verified</td></tr>
+            <tr><td>aria2</td><td>discarded</td><td>18.1 MB</td><td>verified</td></tr>
           </tbody>
         </table>
       </div>
@@ -226,8 +226,8 @@
             <tr><th>Client</th><th>Time</th><th>Throughput</th><th>File</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">1.92 s</td><td class="win">8.31 MiB/s</td><td class="win">verified</td></tr>
-            <tr><td>aria2</td><td>1.93 s</td><td>8.30 MiB/s</td><td>verified</td></tr>
+            <tr><td>KestremDM</td><td class="win">1.92 s</td><td class="win">8.34 MiB/s</td><td class="win">verified</td></tr>
+            <tr><td>aria2</td><td>1.92 s</td><td>8.33 MiB/s</td><td>verified</td></tr>
             <tr><td>curl</td><td>—</td><td>—</td><td>cannot take a mirror</td></tr>
           </tbody>
         </table>
@@ -248,9 +248,9 @@
           </thead>
           <tbody>
             <tr><td>no ceiling</td><td class="win">4.08 s · 4 of 4</td><td>4.00 s · 4 of 4</td></tr>
-            <tr><td>32 connections</td><td class="win">8.06 s · 4 of 4</td><td>63.93 s · 2–4 of 4</td></tr>
-            <tr><td>16 connections</td><td class="win">16.10 s · 4 of 4</td><td>63.92 s · 2–4 of 4</td></tr>
-            <tr><td>8 connections</td><td class="win">32.25 s · 4 of 4</td><td>63.93 s · 1–4 of 4</td></tr>
+            <tr><td>32 connections</td><td class="win">8.77 s · 4 of 4</td><td>63.94 s · 2–4 of 4</td></tr>
+            <tr><td>16 connections</td><td class="win">16.09 s · 4 of 4</td><td>63.94 s · 2–4 of 4</td></tr>
+            <tr><td>8 connections</td><td class="win">32.24 s · 4 of 4</td><td>63.96 s · 2–4 of 4</td></tr>
           </tbody>
         </table>
       </div>
@@ -273,10 +273,10 @@
             <tr><th>Connections</th><th>KestremDM</th><th>plain curl x n</th><th>Floor</th></tr>
           </thead>
           <tbody>
-            <tr><td>1</td><td class="win">2.15 s</td><td>2.07 s</td><td class="ceil">2.00 s</td></tr>
-            <tr><td>4</td><td class="win">3.27 s</td><td>3.20 s</td><td class="ceil">2.00 s</td></tr>
-            <tr><td>8</td><td class="win">4.67 s</td><td>4.63 s</td><td class="ceil">2.00 s</td></tr>
-            <tr><td>16</td><td class="win">5.10 s</td><td>7.19 s</td><td class="ceil">2.00 s</td></tr>
+            <tr><td>1</td><td class="win">2.14 s</td><td>2.07 s</td><td class="ceil">2.00 s</td></tr>
+            <tr><td>4</td><td class="win">3.26 s</td><td>3.20 s</td><td class="ceil">2.00 s</td></tr>
+            <tr><td>8</td><td class="win">4.66 s</td><td>4.63 s</td><td class="ceil">2.00 s</td></tr>
+            <tr><td>16</td><td class="win">4.75 s</td><td>7.20 s</td><td class="ceil">2.00 s</td></tr>
           </tbody>
         </table>
       </div>
@@ -284,10 +284,11 @@
         This is the shape a token bucket makes: the address gets 8 MiB/s in total and pays a handicap for
         every connection past the first, so more sockets buy nothing and eventually cost. The floor is the
         file divided by the whole bucket — 16 MB cannot arrive in under 2 s however many sockets are open.
-        Plain curl does what it is told and pays: 7.19 s at sixteen. KestremDM measures the rate at
-        sixteen, halves the pool, and keeps the smaller pool only if the rate holds — so its line stops
-        falling off a cliff as connections are added. It also declines to probe a host that is refusing
-        connections: a reset already answered the question, and probing there cost a second per download.
+        Plain curl does what it is told and pays: 7.20 s at sixteen. KestremDM measures the rate at
+        sixteen, halves the pool, and keeps the smaller pool only if the rate holds — then halves again,
+        so sixteen comes down to four inside the transfer and its line flattens where curl's keeps
+        climbing. It also declines to probe a host that is refusing connections: a reset already answered
+        the question, and probing there cost a second per download.
       </p>
 
       <div class="table-wrap" style="margin-top: 22px;">
