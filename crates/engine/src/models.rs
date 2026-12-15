@@ -309,3 +309,42 @@ pub struct TelemetrySnapshot {
     #[serde(default)]
     pub host_budgets: HashMap<String, HostBudgetView>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The React side is typed against these exact names (`types.ts`,
+    /// `ProbeView`). A silent rename here would compile on both sides and show
+    /// nothing in the inspector.
+    #[test]
+    fn a_probe_view_serialises_to_the_names_the_ui_reads() {
+        let view = HostBudgetView {
+            limit: 4,
+            in_flight: 3,
+            probe: Some(ProbeView {
+                phase: "baseline".into(),
+                yield_cap: 4,
+                probes: 2,
+                ceiling: 4,
+                max: 64,
+                bw_bps: 5_000_000,
+                history: vec![ProbeEventView {
+                    kind: "keep".into(),
+                    from: 8,
+                    to: 4,
+                    bw_bps: 5_000_000,
+                }],
+            }),
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["limit"], 4);
+        assert_eq!(json["inFlight"], 3);
+        let probe = &json["probe"];
+        assert_eq!(probe["yieldCap"], 4);
+        assert_eq!(probe["bwBps"], 5_000_000);
+        assert_eq!(probe["history"][0]["kind"], "keep");
+        assert_eq!(probe["history"][0]["from"], 8);
+        assert_eq!(probe["history"][0]["to"], 4);
+    }
+}
