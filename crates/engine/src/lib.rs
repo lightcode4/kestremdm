@@ -26,7 +26,7 @@ use models::{
     SegmentState,
     SidecarStatus, StreamProbeResult, TelemetrySnapshot, UrlProbeResult,
 };
-use reqwest::Client;
+use reqwest::{Client, Url};
 use rss::{fetch_feed_entries, RssFeed};
 use rules::{default_rules, match_rule, run_post_pipeline, RoutingRule};
 use updater::{check_for_update, UpdateCheckResult};
@@ -35,7 +35,7 @@ use segment::{
     build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker,
     sanitize_filename,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -97,6 +97,13 @@ pub struct DownloadEngine {
     /// The profile last written to the database, so a steady state does not rewrite
     /// a row on every telemetry tick.
     host_profiles_saved: Arc<RwLock<HashMap<String, (ProfileKind, u32)>>>,
+    /// Budget keys whose bytes did not come from their own host. A task whose
+    /// primary URL is dead serves the whole file from a mirror, and the probe
+    /// then measures the mirror's bucket while the budget is filed under the
+    /// primary's name: the verdict would be true for one host and stored
+    /// against another. Those keys are held out of persistence until a transfer
+    /// on that host actually serves bytes itself.
+    unattributable: Arc<RwLock<HashSet<String>>>,
 }
 
 /// Where the desktop app and the daemon keep their database. A one-shot CLI
@@ -401,6 +408,7 @@ impl DownloadEngine {
             telemetry_tx,
             host_budgets: Arc::new(RwLock::new(HashMap::new())),
             host_profiles_saved: Arc::new(RwLock::new(HashMap::new())),
+            unattributable: Arc::new(RwLock::new(HashSet::new())),
             host_profiles: Arc::new(RwLock::new(host_profiles)),
         };
 
@@ -697,6 +705,11 @@ impl DownloadEngine {
             .filter_map(|(host, b)| b.profile().map(|p| (host.clone(), p)))
             .collect();
         if !learned.is_empty() {
+            let held_out = self.unattributable.read().await.clone();
+            let learned: Vec<(String, (ProfileKind, u32))> = learned
+                .into_iter()
+                .filter(|(host, _)| !held_out.contains(host))
+                .collect();
             let mut saved = self.host_profiles_saved.write().await;
             let mut known = self.host_profiles.write().await;
             for (host, profile) in learned {
@@ -1415,6 +1428,14 @@ impl DownloadEngine {
             None
         };
 
+        let distinct_hosts = {
+            let mut seen = HashSet::new();
+            url_pool.iter().filter_map(|u| Url::parse(u).ok())
+                .filter_map(|u| u.host_str().map(|h| h.to_string()))
+                .filter(|h| seen.insert(h.clone()))
+                .count()
+        };
+
         // One health record per distinct URL, shared by every worker, so a host
         // that just reset a connection is skipped by the other fifteen too.
         let mirror_health = Arc::new(mirrors::MirrorHealth::new(url_pool.len()));
@@ -1480,6 +1501,22 @@ impl DownloadEngine {
         // host's probe budget.
         if task_bytes > 0 {
             budget.note_task(-(task_bytes as i64));
+        }
+
+        // Which host did these bytes actually come from? Only ask when the task
+        // had more than one host to choose from; otherwise the answer is trivial
+        // and the budget key is already right.
+        if distinct_hosts > 1 {
+            let served = mirror_health.served_counts();
+            let primary_served = served.first().copied().unwrap_or(0);
+            let mut held = self.unattributable.write().await;
+            if primary_served == 0 && served.iter().any(|&n| n > 0) {
+                // Everything came from elsewhere: the probe measured a mirror's
+                // bucket inside the primary's budget.
+                held.insert(task.host.clone());
+            } else if primary_served > 0 {
+                held.remove(&task.host);
+            }
         }
 
         let final_segs = shared_segs.read().await.clone();
