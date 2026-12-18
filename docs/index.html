@@ -380,6 +380,13 @@
         a slow download; one that does not is an error and a file the next run continues, instead of a
         partial file deleted or a process still waiting.
       </p>
+      <p class="note">
+        The probe that runs before a transfer had the same hole and no retry, which is how a 19%-complete
+        file once became a fresh download. It now asks three times — six seconds for the HEAD, twelve for
+        the ranged GET — and against a socket that accepts and never writes, it reports
+        <code class="mono">no answer in 12s</code> after 57.7 s instead of holding the process forever. A
+        healthy origin still starts in under a second.
+      </p>
 
     </section>
 

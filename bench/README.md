@@ -322,12 +322,32 @@ continue, which is the difference between an outage costing a retry and costing
 the download. aria2 ends at its socket timeout with the partial file gone, and
 curl has no deadline at all: it was still waiting when the harness killed it.
 
+The probe before a transfer had the same hole, and it cost a file. `probe_url`
+asks the host for its size and range support before any segment exists; with no
+deadline, a host that accepted the connection and answered nothing held it
+forever, and with no retry a host inside a punishment window failed the whole
+start — which is how a 19%-complete OVH file became a fresh download. It now
+gets three attempts, six seconds for the HEAD and twelve for the ranged GET, with
+one and two seconds between them. Measured against a socket that accepts and then
+never writes a byte:
+
+| | before | after |
+| --- | --- | --- |
+| time to an answer | never | 57.7 s |
+| what the user is told | nothing | `Network probe failed: no answer in 12s` |
+
+A healthy origin is unaffected: probe plus 16 MB still starts in under a second.
+The trade is deliberate — the probe gets less patience than the transfer, because
+a first byte that never arrives is better spent starting late than waited for
+forever.
+
 Two things this deliberately does not do. Silence is not written to
 `host_profiles` — a quiet host is evidence about this transfer, not a standing
 verdict about its connection policy, and storing it would poison the next run
-the way the OVH `per_conn / 64` verdict did. And the URL probe that runs before a
-transfer still has no silence handling, so a host that goes quiet between
-downloads fails there, before the backoff can help.
+the way the OVH `per_conn / 64` verdict did. And a probe that fails teaches the
+budget nothing either: the transfer aborts before a budget exists, so the next
+attempt starts at sixteen again. Making "this host would not answer" a stored
+fact is the same poisoning question as above, and it is not settled here.
 
 The read deadlines cost something: sixteen connections against the token bucket
 went from 4.68 s to 4.94 s when every body read became interruptible. That is

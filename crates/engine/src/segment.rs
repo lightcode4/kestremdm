@@ -125,6 +125,25 @@ const IDLE_READ: std::time::Duration = std::time::Duration::from_secs(8);
 /// a server that has not answered at all by now is not about to.
 const HEADER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// The probe before a transfer is one request, so its deadline is shorter than a
+/// segment's: a HEAD that has not answered in twelve seconds is not about to.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// A HEAD is cheaper to write off than a range request that carries the answer:
+/// six seconds of nothing is already a dead handshake, not latency.
+const PROBE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Attempts at that probe, with a doubling wait between them.
+///
+/// A host inside a punishment window answers nothing for minutes, and the probe
+/// runs before any segment exists — so without retries the transfer died at
+/// "Network probe failed" on exactly the host shape the segment loop now handles,
+/// which is how a 19%-complete file became a fresh download. Three attempts is
+/// deliberately less patience than the transfer gets: a first byte that never
+/// arrives is better spent starting late than waited for forever. Eleven seconds
+/// of waiting in total, plus at most eighteen seconds of asking.
+const PROBE_ATTEMPTS: u32 = 3;
+
 /// Backoff per retry attempt, in milliseconds.
 ///
 /// A connection that is reset while the request is still being written has not
@@ -267,6 +286,54 @@ pub fn build_header_map(headers: &HashMap<String, String>) -> HeaderMap {
 }
 
 /// Probe a URL using HEAD (falling back to a 0-0 Range GET) to discover size, filename, and resumability.
+/// Ask the host what it is holding, without letting it hold the process.
+///
+/// Every failure here is a *start* failure: there is no segment and no offset to
+/// fall back on, so the only lever is whether to ask again. A quiet host is asked
+/// four times, one, two and four seconds apart, and then the download is reported
+/// as unreachable instead of waiting on a socket that may never speak.
+async fn probe_with_retries(
+    client: &Client,
+    raw_url: &str,
+    hmap: &HeaderMap,
+) -> Result<reqwest::Response, String> {
+    let mut last = String::from("no attempt was made");
+    for attempt in 0..PROBE_ATTEMPTS {
+        if attempt > 0 {
+            let wait = std::time::Duration::from_secs(1 << (attempt - 1));
+            tokio::time::sleep(wait).await;
+        }
+        let head = tokio::time::timeout(
+            PROBE_HEAD_TIMEOUT,
+            client.head(raw_url).headers(hmap.clone()).send(),
+        )
+        .await;
+        // Whatever HEAD says, the ranged GET below gets the last word: it is the
+        // request that carries the size and the range support, and an origin that
+        // refuses HEAD is not an origin that refuses the file.
+        if let Ok(Ok(r)) = head {
+            if r.status().is_success() {
+                return Ok(r);
+            }
+        }
+        let ranged = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            client
+                .get(raw_url)
+                .headers(hmap.clone())
+                .header(RANGE, "bytes=0-0")
+                .send(),
+        )
+        .await;
+        match ranged {
+            Ok(Ok(r)) => return Ok(r),
+            Ok(Err(e)) => last = format!("Network probe failed: {e}"),
+            Err(_) => last = format!("Network probe failed: no answer in {}s", PROBE_TIMEOUT.as_secs()),
+        }
+    }
+    Err(last)
+}
+
 pub async fn probe_url(
     client: &Client,
     raw_url: &str,
@@ -279,16 +346,7 @@ pub async fn probe_url(
     // Ask for the raw bytes so Content-Length is the on-disk size, not a compressed size.
     hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
-    let resp = match client.head(raw_url).headers(hmap.clone()).send().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => client
-            .get(raw_url)
-            .headers(hmap)
-            .header(RANGE, "bytes=0-0")
-            .send()
-            .await
-            .map_err(|e| format!("Network probe failed: {e}"))?,
-    };
+    let resp = probe_with_retries(client, raw_url, &hmap).await?;
 
     let headers = resp.headers();
     let total_bytes = headers
