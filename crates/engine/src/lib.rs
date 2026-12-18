@@ -1503,19 +1503,20 @@ impl DownloadEngine {
             budget.note_task(-(task_bytes as i64));
         }
 
-        // Which host did these bytes actually come from? Only ask when the task
-        // had more than one host to choose from; otherwise the answer is trivial
-        // and the budget key is already right.
-        if distinct_hosts > 1 {
+        // Is what this budget just learned worth storing? Two ways it is not:
+        // the transfer failed — a host that blocked us mid-flight is evidence
+        // about its patience, not about its connection policy — and the bytes
+        // came from another host, which would file a mirror's verdict under the
+        // dead primary's name.
+        {
             let served = mirror_health.served_counts();
-            let primary_served = served.first().copied().unwrap_or(0);
+            let own_bytes = distinct_hosts <= 1 || served.first().copied().unwrap_or(0) > 0;
+            let clean = first_err.is_none();
             let mut held = self.unattributable.write().await;
-            if primary_served == 0 && served.iter().any(|&n| n > 0) {
-                // Everything came from elsewhere: the probe measured a mirror's
-                // bucket inside the primary's budget.
-                held.insert(task.host.clone());
-            } else if primary_served > 0 {
+            if clean && own_bytes {
                 held.remove(&task.host);
+            } else {
+                held.insert(task.host.clone());
             }
         }
 

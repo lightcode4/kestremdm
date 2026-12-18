@@ -266,6 +266,8 @@ remembered is the edge's connection policy for our address, and that is a proper
 of the host. The cost of the choice is that two servers on one machine share a
 verdict; the seven-day expiry and the provisional seed bound how wrong that can be.
 
+- A transfer that failed stores nothing. A host that blocks us mid-flight has
+  answered a different question than the one the profile asks.
 - A seed is *provisional* for 120 seconds. If this run's own probe has not fired by
   then, the ceiling is released back to the maximum, so a stale profile can slow
   one transfer's opening but cannot pin a host below what it can do forever. A
@@ -352,17 +354,43 @@ Two checks against the public internet, both with 16 segments and both hash-veri
 | origin | kestrem | aria2c -x16 -s16 | file |
 | --- | --- | --- | --- |
 | cdn.kernel.org, 140 MB tarball | 27.03 s / 26.68 s | 26.32 s / 33.54 s | identical SHA-256 from both |
+| cdn.kernel.org, 133.6 MB tarball, cold then seeded | 27.46 s | — | verified |
+| cdn.kernel.org, same host, three seeded repeats | 29.49 / 43.43 / 25.66 s | — | verified |
 
 Against a real edge there is nothing to win: both clients are network-bound at
 about 5 MiB/s and the two files are byte-identical. The value of the check is
 negative — the engine does not lose to aria2 once the origin is real, and the TLS
 path (custom root, h2, 16 sockets) works outside the harness.
 
+The second and third rows are the negative control for the host profile: the
+same 133.6 MB tarball, once cold and then three times from a stored
+`per_conn / 64` verdict. Four runs, 25.66 s to 43.43 s, all verified, and the
+spread is the CDN's own — a seeded run is not distinguishable from a cold one,
+which is what a verdict of "this host is not the limit" should look like. A
+stored profile is only interesting where the host *is* the limit, and that has
+not yet been reproducible outside the local origin (below).
+
 One warning came out of the same exercise. `proof.ovh.net` rate-limits per address:
 a 100 MB transfer with 16 connections took 140 s there, aria2c -x16 did not finish
 inside 300 s, and afterwards a single-stream `curl` was refused outright for a
 while. Sixteen connections to an edge that meters per IP can be far slower than
 one, and nothing in the response says so — the requests simply get slower.
+
+Re-measured while testing the host profile, that host is worse than "slower". A
+100 MB transfer at sixteen sockets moved 12.2 MiB/s for eight seconds, then every
+connection was refused: the transfer died at 18.75%, `curl` was refused for about
+five minutes afterwards, and the next attempt at four sockets timed out at 300 s
+without a byte. The penalty is for the burst, not for each socket, and it arrives
+*after* the bytes — no 700 ms probe window can see it coming. Two consequences:
+
+- The engine learned `per_conn / 64` from those eight good seconds, because the
+  rate was genuinely great while it lasted. That verdict was wrong and would have
+  been waiting on disk for the next download. A transfer that fails now teaches
+  the engine nothing: its bytes are evidence about the host's patience, not about
+  its connection policy.
+- Nothing in the current engine backs off from a host that stops answering
+  entirely, as opposed to one that resets connections above a ceiling. That is a
+  real gap, and it is the next thing this file should be able to report on.
 
 That shape is now the `ipthrottle` scenario, and the engine answers it with a
 throughput probe instead of more retries: measure the rate at the current pool,
