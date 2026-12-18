@@ -367,7 +367,7 @@ one, and nothing in the response says so — the requests simply get slower.
 That shape is now the `ipthrottle` scenario, and the engine answers it with a
 throughput probe instead of more retries: measure the rate at the current pool,
 try half of it, keep the smaller pool when the rate holds. Against a local origin
-shaped like OVH it turns 7.20 s into 4.76 s at sixteen connections. The caveat is
+shaped like OVH it turns 7.23 s into 4.70 s at sixteen connections. The caveat is
 that a probe costs a window of transfer, so it is only spent when the remaining
 bytes are worth several — a host that throttles for the last kilobyte of a large
 file is still not measured.
