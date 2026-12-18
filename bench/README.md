@@ -106,9 +106,9 @@ edge.
 
 | tool | done in (s) | completed |
 | --- | --- | --- |
-| kestrem | 4.35 | yes |
-| curl x8 (h2) | 4.25 | yes |
-| curl x16 (h2) | 2.17 | no — 8 ranges never arrive |
+| kestrem | 5.36 | yes |
+| curl x8 (h2) | 4.42 | yes |
+| curl x16 (h2) | 2.23 | no — 8 ranges never arrive |
 
 The wall is 4 s: eight sockets at 0.5 MiB/s is 4 MiB/s, and the file is 16 MB. The
 first implementation of this scenario failed the download at 93.75% with 174 refused
@@ -136,10 +136,10 @@ a limit derived from how many connections the host just accepted.
 
 | ceiling | kestrem | aria2 |
 | --- | --- | --- |
-| none | 4.06 s, 4/4 | 4.02 s, 4/4 |
-| 32 | 8.04 s, 4/4 | 63.94 s, 4/4 |
-| 16 | 16.11 s, 4/4 | 63.94 s, 4/4 |
-| 8 | 32.27 s, 4/4 | 63.93 s, 2/4 |
+| none | 4.06 s, 4/4 | 4.05 s, 4/4 |
+| 32 | 8.06 s, 4/4 | 63.94 s, 4/4 |
+| 16 | 16.09 s, 4/4 | 63.93 s, 3/4 |
+| 8 | 32.25 s, 4/4 | 64.02 s, 4/4 |
 
 The walls are set by the ceiling, not by the client: at 16 the host gives at most
 8 MiB/s, so 128 MB cannot finish faster than 16 s, and 32.2 s at a ceiling of 8 is
@@ -173,16 +173,16 @@ extra parallelism buys. Nothing in the response says a word about it.
 
 | connections | kestrem | plain curl x n | floor |
 | --- | --- | --- | --- |
-| 1 | 2.15 s | 2.08 s | 2.00 s |
-| 4 | 3.26 s | 3.19 s | 2.00 s |
-| 8 | 4.66 s | 4.63 s | 2.00 s |
-| 16 | 4.70 s | 7.23 s | 2.00 s |
+| 1 | 2.15 s | 2.07 s | 2.00 s |
+| 4 | 3.28 s | 3.23 s | 2.00 s |
+| 8 | 4.68 s | 4.64 s | 2.00 s |
+| 16 | 4.94 s | 7.21 s | 2.00 s |
 
 `floor` is the file divided by the whole bucket, and it is the same on every row
 on purpose: no arrangement of sockets can beat it. `curl x n` is the honest
 control — it does exactly what it is told, so its column is what the handicap
 costs. kestrem tracks it to eight, notices that eight was no slower than sixteen,
-and keeps going: at sixteen it measures 4.70 s, between the eight- and
+and keeps going: at sixteen it measures 4.94 s, between the eight- and
 four-connection rows, because the pool came down twice while the file was still
 arriving.
 
@@ -217,10 +217,10 @@ stops refusing, so it never is.
 A kept pool is an invitation to ask again, and the first version did not read it
 that way: the ceiling a probe set also stopped the next probe, so sixteen
 connections came down to eight and then sat there at the eight-connection rate —
-5.10 s where four connections take 3.26 s. Each keep now lowers the floor the
+5.10 s where four connections take 3.28 s. Each keep now lowers the floor the
 halving rule has to clear, from six connections to two, and halves the runway
 requirement, because the next question is being asked of a host that already said
-yes. Sixteen → eight → four now happens inside the transfer: 4.70 s at sixteen
+yes. Sixteen → eight → four now happens inside the transfer: 4.94 s at sixteen
 instead of 5.10 s.
 
 The last 1.5 s to the four-connection number is the price of asking at all. You
@@ -241,9 +241,9 @@ database:
 
 | download | kestrem | verified |
 | --- | --- | --- |
-| first download, host unknown | 5.29 s | yes |
-| second download, profile on disk | 2.87 s | yes |
-| third download, profile on disk | 2.86 s | yes |
+| first download, host unknown | 4.95 s | yes |
+| second download, profile on disk | 2.78 s | yes |
+| third download, profile on disk | 2.80 s | yes |
 
 `floor` is 2.00 s. The first download is the `ipthrottle` sixteen-connection row:
 it has to measure, and measuring costs the 700 ms windows it holds still for. The
@@ -273,12 +273,73 @@ verdict; the seven-day expiry and the provisional seed bound how wrong that can 
   one transfer's opening but cannot pin a host below what it can do forever. A
   measurement this run made always outranks anything on disk.
 
+**silent** — the host serves at the per-connection cap and then answers nothing
+at all: no reset, no status, no bytes, and later it resumes. This is the shape
+`proof.ovh.net` showed after a burst, and it is the one failure a connection
+budget cannot learn from, because there is nothing to learn — no refusal, no
+header, no rate. The origin reproduces it exactly: `cutoff_bytes` plus a window,
+and a `gate()` in front of every write that only sleeps.
+
+The first half of the fix was a deadline, not a policy. `req.send()` and the body
+stream had no timeout anywhere, so a socket that stopped speaking was waited on
+for as long as the process lived — which is why a stalled download in every other
+manager sits at "active" until the user notices. Headers now have 20 s, a body
+read 8 s, and on expiry the segment is written off with the bytes and hash it
+already has, so the retry continues from its own offset instead of the start.
+
+The policy: silence is not a rejection. A reset means "too many connections" and
+the ceiling goes back to the maximum, because a probe of ours probably caused it.
+Silence means the pool itself is the problem, so the ceiling is halved, growth is
+paused for 6 s, and 16 s of quiet is enough for a sustained window to be felt.
+Sixteen workers notice the same dead socket within a couple of seconds of each
+other, so an event is only counted once per round: a per-worker allowance
+multiplied the patience by the pool size, and the transfer sat "waiting" for over
+seven minutes on a host that was never coming back.
+
+| tool | finished in (s) | hash verified |
+| --- | --- | --- |
+| kestrem | 13.97 | yes — one silence event, pool 16 → 8 |
+| aria2c -x16 -s16 | 12.68 | yes |
+| curl x16 | 12.61 | yes |
+
+Everyone survives a twelve-second window, and that is worth saying plainly: the
+window costs what it costs, and kestrem pays about 1.3 s more than the other two
+for noticing it and shrinking. The win is not speed, it is what happens at the
+edges. Same origin, but the silence never lifts:
+
+| tool | gave up after (s) | left behind |
+| --- | --- | --- |
+| kestrem | 379.1 | file and segment offsets kept — resumes |
+| aria2c -x16 -s16 | 300.9 | partial file deleted |
+| curl x16 | 420.2 | partial bytes kept, no offsets |
+
+`kestrem`'s patience is twelve rounds, doubling from 600 ms to a 45 s cap, which
+comes to about six minutes including detection — sized against the roughly five
+minutes `proof.ovh.net` ignored the address, not against a feeling. A host that
+comes back inside that window is a slow download; one that does not produces
+`host stopped answering and did not recover` and a file the next run can
+continue, which is the difference between an outage costing a retry and costing
+the download. aria2 ends at its socket timeout with the partial file gone, and
+curl has no deadline at all: it was still waiting when the harness killed it.
+
+Two things this deliberately does not do. Silence is not written to
+`host_profiles` — a quiet host is evidence about this transfer, not a standing
+verdict about its connection policy, and storing it would poison the next run
+the way the OVH `per_conn / 64` verdict did. And the URL probe that runs before a
+transfer still has no silence handling, so a host that goes quiet between
+downloads fails there, before the backoff can help.
+
+The read deadlines cost something: sixteen connections against the token bucket
+went from 4.68 s to 4.94 s when every body read became interruptible. That is
+the price of not hanging forever, paid on every transfer, and it is visible here
+rather than hidden in a footnote.
+
 **resume-h2** — the same kill and restart over TLS + HTTP/2. Resume is the one
 place where protocol and connection count are independent: the offsets live in
 SQLite and no socket survives the kill, so the restart has to rebuild a pool around
-segments that are already a quarter done. Measured: killed at 14% with 2.2 MB on
+segments that are already a quarter done. Measured: killed at 28.3% with 4.5 MB on
 disk, restarted, 0.0 MB re-fetched, hash verified. The same holds behind the
-eight-session ceiling (killed at 21.4%, 0.0 MB re-fetched), which is the combination
+eight-session ceiling (killed at 28.3%, 0.0 MB re-fetched), which is the combination
 that would break if the pool's new parking state were not rebuilt per run.
 
 **resume** — download, `SIGKILL` at 25% of *bytes served*, restart with the same
@@ -388,14 +449,15 @@ without a byte. The penalty is for the burst, not for each socket, and it arrive
   been waiting on disk for the next download. A transfer that fails now teaches
   the engine nothing: its bytes are evidence about the host's patience, not about
   its connection policy.
-- Nothing in the current engine backs off from a host that stops answering
-  entirely, as opposed to one that resets connections above a ceiling. That is a
-  real gap, and it is the next thing this file should be able to report on.
+- A host that stops answering entirely, as opposed to one that resets above a
+  ceiling, was a separate gap and had no detection at all: a stalled socket had
+  no deadline, so the transfer reported "active" forever. It now has both a
+  deadline and a backoff, and the `silent` scenario below measures it.
 
 That shape is now the `ipthrottle` scenario, and the engine answers it with a
 throughput probe instead of more retries: measure the rate at the current pool,
 try half of it, keep the smaller pool when the rate holds. Against a local origin
-shaped like OVH it turns 7.23 s into 4.70 s at sixteen connections. The caveat is
+shaped like OVH it turns 7.21 s into 4.94 s at sixteen connections. The caveat is
 that a probe costs a window of transfer, so it is only spent when the remaining
 bytes are worth several — a host that throttles for the last kilobyte of a large
 file is still not measured.

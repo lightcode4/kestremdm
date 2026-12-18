@@ -33,6 +33,7 @@ use updater::{check_for_update, UpdateCheckResult};
 use hostbudget::{HostBudget, ProfileKind};
 use segment::{
     build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker,
+    SilenceWatch,
     sanitize_filename,
 };
 use std::collections::{HashMap, HashSet};
@@ -1458,6 +1459,9 @@ impl DownloadEngine {
         let retry_budget = if url_pool.len() > 1 { 1 } else { segment::MAX_RETRIES };
 
         let mut handles = Vec::new();
+        // Shared by every worker: sixteen sockets go quiet together, and the
+        // patience for that is a property of the transfer, not of a segment.
+        let silence = std::sync::Arc::new(SilenceWatch::default());
         for i in 0..task.segments.len() {
             let client = self.client.clone();
             let urls = url_pool.clone();
@@ -1469,10 +1473,11 @@ impl DownloadEngine {
             let tok = cancel.clone();
             let pool = pool.clone();
             let health = mirror_health.clone();
+            let silence = silence.clone();
             handles.push(tokio::spawn(async move {
                 run_segment_worker(
                     client, pool, urls, health, budget, &dest, i, segs, hdrs, limiter, tok,
-                    use_range, retry_budget,
+                    silence, use_range, retry_budget,
                 )
                     .await
             }));

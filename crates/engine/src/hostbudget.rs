@@ -133,6 +133,21 @@ const REFUSAL_QUIET: Duration = Duration::from_secs(10);
 /// than kept for the life of the process.
 const SEED_HOLD: Duration = Duration::from_secs(120);
 
+/// A host that stops answering is a different signal from one that refuses.
+/// Measured on `proof.ovh.net`: sixteen sockets moved 12.2 MiB/s for eight
+/// seconds and then the address was simply ignored — no reset, no error, no
+/// bytes. The pool has to come down on that evidence too, but a silence is not
+/// a per-connection refusal, so it shrinks the ceiling rather than resetting it.
+///
+/// Two workers hitting the same silent socket must not halve the pool twice, so
+/// the first one in cooldown is the only one that counts.
+const SILENCE_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Growth after a silence waits this long. Long enough that the retry does not
+/// re-open the pool that just went quiet, short enough that a host which only
+/// hiccuped gets its bandwidth back inside the same transfer.
+const SILENCE_QUIET: Duration = Duration::from_secs(6);
+
 /// The budget for one host, shared by every task downloading from it.
 #[derive(Debug)]
 pub struct State {
@@ -155,6 +170,11 @@ pub struct State {
     /// Concurrency the probe wants right now; 0 when no probe is active. A worker
     /// whose rank is above this returns its segment and rejoins the queue.
     pub yield_cap: u32,
+    /// When the host last stopped answering altogether, as opposed to refusing.
+    pub silent_at: Option<Instant>,
+    /// Growth is held off until here after a silence, so the pool does not climb
+    /// straight back into the pool size that provoked it.
+    pub quiet_until: Option<Instant>,
 }
 
 impl Probe {
@@ -300,6 +320,8 @@ impl HostBudget {
                 burst_started: None,
                 ceiling: max.max(1),
                 yield_cap: 0,
+                silent_at: None,
+                quiet_until: None,
             }),
             notify: Notify::new(),
             max: max.max(1),
@@ -434,7 +456,13 @@ impl HostBudget {
                     .rejected_at
                     .map(|t| now.duration_since(t) >= FORGET)
                     .unwrap_or(true);
-                if untouched && state.limit < self.max && state.limit < state.ceiling {
+                let quiet = state
+                    .quiet_until
+                    .map(|t| now < t)
+                    .unwrap_or(false);
+                if quiet {
+                    // Nothing to do but wait out the cooldown.
+                } else if untouched && state.limit < self.max && state.limit < state.ceiling {
                     state.limit += 1;
                     state.grew_at = Some(now);
                     state.in_flight += 1;
@@ -456,7 +484,8 @@ impl HostBudget {
                     .grew_at
                     .map(|t| now.duration_since(t) >= GROW_INTERVAL)
                     .unwrap_or(true);
-                if settled && paced && state.limit < self.max && state.limit < state.ceiling {
+                let quiet = state.quiet_until.map(|t| now < t).unwrap_or(false);
+                if !quiet && settled && paced && state.limit < self.max && state.limit < state.ceiling {
                     state.limit += 1;
                     state.grew_at = Some(now);
                     state.in_flight += 1;
@@ -733,6 +762,34 @@ impl HostBudget {
     }
 
     /// The host reset a connection we opened. Back off.
+    /// The host stopped answering: not refused, not slow, silent. The bytes that
+    /// did arrive were at a rate this pool size apparently cannot sustain, so the
+    /// ceiling comes down to half of it and growth pauses for a few seconds.
+    ///
+    /// Unlike `on_rejection`, the ceiling is *not* reset to the maximum. A refusal
+    /// during a probe is our own doing and the probe should be free to try again;
+    /// a silence is the host saying something about the pool itself.
+    pub fn on_silence(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(t) = state.silent_at {
+            if now.duration_since(t) < SILENCE_COOLDOWN {
+                return;
+            }
+        }
+        state.silent_at = Some(now);
+        let before = state.limit;
+        let ceiling = (state.limit / 2).max(2).min(self.max);
+        state.ceiling = ceiling;
+        state.limit = state.limit.min(ceiling);
+        state.yield_cap = 0;
+        state.quiet_until = Some(now + SILENCE_QUIET);
+        let after = state.limit;
+        drop(state);
+        trace(|| format!("silence: shrink {before} -> {after} (host stopped answering)"));
+        self.notify.notify_waiters();
+    }
+
     pub fn on_rejection(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -1116,6 +1173,51 @@ mod tests {
     /// A host that metered per address last run starts this run at the pool size
     /// that worked, so the second download does not pay for the first one's
     /// experiment.
+    #[tokio::test]
+    async fn a_silent_host_takes_the_ceiling_down_and_holds_it_there() {
+        let (budget, _held) = saturated(16).await;
+        assert_eq!(budget.limit(), 16);
+        budget.on_silence();
+        assert_eq!(budget.limit(), 8, "a silence must halve the pool");
+        assert_eq!(budget.probe_report().ceiling, 8, "and the ceiling with it");
+
+        // Sixteen workers see the same dead socket at once. Only the first one
+        // may count, or the pool lands on one connection for a host that merely
+        // hiccuped.
+        for _ in 0..8 {
+            budget.on_silence();
+        }
+        assert_eq!(budget.limit(), 8);
+    }
+
+    #[tokio::test]
+    async fn a_shrunk_pool_still_admits_work_afterwards() {
+        let (budget, held) = saturated(16).await;
+        budget.on_silence();
+        assert_eq!(budget.limit(), 8);
+        // The permits open when the silence landed are left alone on purpose:
+        // clamping them down would un-count sockets that are still open, which is
+        // how an earlier version kept hammering a host that was refusing it. Once
+        // those drains finish, the smaller pool has to admit work again rather
+        // than deadlock behind a counter it can never satisfy.
+        drop(held);
+        let mut permits = Vec::new();
+        for _ in 0..8 {
+            permits.push(
+                tokio::time::timeout(Duration::from_millis(500), budget.acquire())
+                    .await
+                    .expect("every slot of the shrunk pool must be usable"),
+            );
+        }
+        assert_eq!(budget.in_flight(), 8);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), budget.acquire())
+                .await
+                .is_err(),
+            "the ninth worker must wait for the shrunk pool"
+        );
+    }
+
     #[tokio::test]
     async fn a_seeded_shared_host_starts_at_the_learned_pool() {
         let budget = Arc::new(HostBudget::with_limits(16, 64));
