@@ -30,7 +30,7 @@ use reqwest::Client;
 use rss::{fetch_feed_entries, RssFeed};
 use rules::{default_rules, match_rule, run_post_pipeline, RoutingRule};
 use updater::{check_for_update, UpdateCheckResult};
-use hostbudget::HostBudget;
+use hostbudget::{HostBudget, ProfileKind};
 use segment::{
     build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker,
     sanitize_filename,
@@ -90,6 +90,13 @@ pub struct DownloadEngine {
     /// Four tasks that each open sixteen sockets get one host's worth of trouble
     /// otherwise, and a per-IP ceiling turns that into failed downloads.
     host_budgets: Arc<RwLock<HashMap<String, Arc<HostBudget>>>>,
+    /// What previous runs learned about each host's connection behaviour, loaded
+    /// once at startup. A host that metered per address last week starts this run
+    /// at the pool size that worked, instead of measuring it again.
+    host_profiles: Arc<RwLock<HashMap<String, (ProfileKind, u32)>>>,
+    /// The profile last written to the database, so a steady state does not rewrite
+    /// a row on every telemetry tick.
+    host_profiles_saved: Arc<RwLock<HashMap<String, (ProfileKind, u32)>>>,
 }
 
 /// Where the desktop app and the daemon keep their database. A one-shot CLI
@@ -316,6 +323,29 @@ impl DownloadEngine {
             .and_then(|s| serde_json::from_str::<Vec<RssFeed>>(&s).ok())
             .unwrap_or_default();
 
+        // Profiles are cheap to read and are only a starting point, so a failure
+        // here degrades to measuring the host again rather than to an error.
+        let mut host_profiles = HashMap::new();
+        match store.load_host_profiles() {
+            Ok(rows) => {
+                for row in rows.values() {
+                    let Some(kind) = ProfileKind::parse(&row.kind) else {
+                        continue;
+                    };
+                    let Ok(updated) = chrono::DateTime::parse_from_rfc3339(&row.updated_at) else {
+                        continue;
+                    };
+                    // Stale knowledge is worse than none: a CDN changes its metering.
+                    let age = chrono::Utc::now().signed_duration_since(updated);
+                    if age > chrono::Duration::days(7) {
+                        continue;
+                    }
+                    host_profiles.insert(row.host.clone(), (kind, row.limit));
+                }
+            }
+            Err(e) => tracing::warn!("host profiles unreadable: {e}"),
+        }
+
         let existing = store.load_all().unwrap_or_default();
         let mut map = HashMap::new();
         for mut task in existing {
@@ -370,6 +400,8 @@ impl DownloadEngine {
             schedule_notify: Arc::new(Notify::new()),
             telemetry_tx,
             host_budgets: Arc::new(RwLock::new(HashMap::new())),
+            host_profiles_saved: Arc::new(RwLock::new(HashMap::new())),
+            host_profiles: Arc::new(RwLock::new(host_profiles)),
         };
 
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -518,13 +550,23 @@ impl DownloadEngine {
             }
         }
         let mut guard = self.host_budgets.write().await;
+        let mut created = false;
         let budget = guard
             .entry(key.to_string())
-            .or_insert_with(|| Arc::new(HostBudget::new()))
+            .or_insert_with(|| {
+                created = true;
+                Arc::new(HostBudget::new())
+            })
             .clone();
         // Sampling starts with the first transfer on this host and stops when the
         // last handle is dropped.
         budget.start_probe();
+        if created {
+            let known = self.host_profiles.read().await.get(key).copied();
+            if let Some((kind, limit)) = known {
+                budget.seed(kind, limit);
+            }
+        }
         budget
     }
 
@@ -643,6 +685,34 @@ impl DownloadEngine {
             .iter()
             .filter_map(|d| diagnose::diagnose(d, &ctx).map(|v| (d.id.clone(), v)))
             .collect();
+
+        // Write back what this run learned, but only when the verdict changed: a
+        // probe that keeps deciding "shared, four sockets" must not rewrite a row
+        // four times a second for the life of the download.
+        let learned: Vec<(String, (ProfileKind, u32))> = self
+            .host_budgets
+            .read()
+            .await
+            .iter()
+            .filter_map(|(host, b)| b.profile().map(|p| (host.clone(), p)))
+            .collect();
+        if !learned.is_empty() {
+            let mut saved = self.host_profiles_saved.write().await;
+            let mut known = self.host_profiles.write().await;
+            for (host, profile) in learned {
+                if saved.get(&host) == Some(&profile) {
+                    continue;
+                }
+                let stamp = chrono::Utc::now().to_rfc3339();
+                match self.store.save_host_profile(host.as_str(), profile.0.as_str(), profile.1, &stamp) {
+                    Ok(()) => {
+                        saved.insert(host.clone(), profile);
+                        known.insert(host, profile);
+                    }
+                    Err(e) => tracing::warn!("host profile not saved for {host}: {e}"),
+                }
+            }
+        }
 
         let mut host_budgets = HashMap::new();
         for (host, b) in self.host_budgets.read().await.iter() {

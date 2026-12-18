@@ -127,6 +127,12 @@ const TRUSTED: Duration = Duration::from_secs(120);
 /// loud that it is limiting us; the probe exists for the hosts that only imply it.
 const REFUSAL_QUIET: Duration = Duration::from_secs(10);
 
+/// How long a stored host profile is trusted before the live measurements get
+/// to overrule it. Knowledge about a CDN's metering decays: a limit learned last
+/// week is a good starting point and a bad ceiling, so it is released rather
+/// than kept for the life of the process.
+const SEED_HOLD: Duration = Duration::from_secs(120);
+
 /// The budget for one host, shared by every task downloading from it.
 #[derive(Debug)]
 pub struct State {
@@ -157,6 +163,33 @@ impl Probe {
             self.history.pop_front();
         }
         self.history.push_back(event);
+    }
+}
+
+/// What a host was last seen doing with concurrency, remembered across runs so
+/// the second download does not repeat the first one's two-second experiment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileKind {
+    /// One bandwidth bucket for the whole address: more sockets buy nothing.
+    Shared,
+    /// Each connection metered on its own: the pool is worth its size.
+    PerConnection,
+}
+
+impl ProfileKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProfileKind::Shared => "shared",
+            ProfileKind::PerConnection => "per_conn",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "shared" => Some(ProfileKind::Shared),
+            "per_conn" => Some(ProfileKind::PerConnection),
+            _ => None,
+        }
     }
 }
 
@@ -208,6 +241,8 @@ pub struct ProbeReport {
 #[derive(Debug)]
 struct Probe {
     phase: Phase,
+    /// When a seeded ceiling stops being trusted. Set only by `seed`.
+    seed_release: Option<Instant>,
     /// The last few decisions, newest last.
     history: std::collections::VecDeque<ProbeEvent>,
     until: Instant,
@@ -279,6 +314,7 @@ impl HostBudget {
                 sampled_at: Instant::now(),
                 bw: 0.0,
                 probes: 0,
+                seed_release: None,
                 history: std::collections::VecDeque::with_capacity(4),
             }),
             probing: AtomicBool::new(false),
@@ -294,6 +330,54 @@ impl HostBudget {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
+    }
+
+    /// Start this budget from what a previous run learned about the host.
+    ///
+    /// A `shared` host starts at the pool size the last run settled on and skips
+    /// the descent, so the second download from a bucket-metered CDN is fast from
+    /// its first second. A `per_conn` host starts out trusted, because the probe
+    /// already proved on this host that halving the pool costs bandwidth: asking
+    /// again costs 700 ms and answers the same thing.
+    pub fn seed(&self, kind: ProfileKind, limit: u32) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        match kind {
+            ProfileKind::Shared => {
+                let cap = limit.clamp(1, self.max);
+                state.ceiling = cap;
+                state.limit = cap;
+                state.yield_cap = 0;
+                probe.phase = Phase::Baseline;
+                probe.until = now;
+                probe.seed_release = Some(now + SEED_HOLD);
+                drop(probe);
+                drop(state);
+                trace(|| format!("seed: shared bucket, start at {cap} connections"));
+            }
+            ProfileKind::PerConnection => {
+                probe.phase = Phase::Trusted;
+                probe.until = now + TRUSTED;
+                probe.seed_release = None;
+                drop(probe);
+                drop(state);
+                trace(|| "seed: per-connection meter, no probe this run".to_string());
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// What this run learned, for the caller to store. `None` until the probe has
+    /// reached a verdict on this host.
+    pub fn profile(&self) -> Option<(ProfileKind, u32)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        match probe.history.iter().rev().find(|e| e.kind != "engage") {
+            Some(e) if e.kind == "keep" => Some((ProfileKind::Shared, state.ceiling)),
+            Some(_) => Some((ProfileKind::PerConnection, self.max)),
+            None => None,
+        }
     }
 
     /// The probe's state and its last few decisions.
@@ -451,6 +535,28 @@ impl HostBudget {
     fn probe_step(&self, now: Instant) {
         let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = self.bytes.load(Ordering::Relaxed);
+
+        // A ceiling that came from a stored profile is a head start, not a fact.
+        // Once it has had time to pay for itself, give growth its room back: a CDN
+        // that metered per address last week may not this week, and pinning it to
+        // four sockets would cost four times the download.
+        if let Some(at) = probe.seed_release {
+            if now >= at {
+                probe.seed_release = None;
+                // Only a *settled* budget with no measurement of its own is a seed's
+                // to release. A probe that is mid-window owns the ceiling until it
+                // rules, and a probe already kept this run is fresher evidence than
+                // anything on disk.
+                if probe.probes == 0 && probe.phase == Phase::Baseline {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.ceiling < self.max {
+                        state.ceiling = self.max;
+                        drop(state);
+                        trace(|| "seed: released, growth unblocked".to_string());
+                    }
+                }
+            }
+        }
 
         // Rate over the interval since the previous look, smoothed so one burst
         // does not decide the outcome.
@@ -1005,6 +1111,109 @@ mod tests {
             feed(&mut t);
         }
         assert_eq!(budget.limit(), 2, "the probe went below two connections");
+    }
+
+    /// A host that metered per address last run starts this run at the pool size
+    /// that worked, so the second download does not pay for the first one's
+    /// experiment.
+    #[tokio::test]
+    async fn a_seeded_shared_host_starts_at_the_learned_pool() {
+        let budget = Arc::new(HostBudget::with_limits(16, 64));
+        budget.seed(ProfileKind::Shared, 4);
+
+        assert_eq!(budget.limit(), 4, "the seed did not take effect");
+        let report = budget.probe_report();
+        assert_eq!(report.ceiling, 4);
+        assert_eq!(report.phase, "baseline");
+        assert_eq!(report.probes, 0);
+    }
+
+    /// The seed is a head start, not a permanent ceiling: after `SEED_HOLD` growth
+    /// gets its room back, because a CDN that metered per address last week may
+    /// not this week.
+    #[tokio::test]
+    async fn a_seeded_pool_is_released_when_it_stops_being_useful() {
+        let budget = Arc::new(HostBudget::with_limits(16, 64));
+        budget.seed(ProfileKind::Shared, 4);
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+
+        // Just inside the hold: still capped.
+        budget.probe_step(t0 + SEED_HOLD - Duration::from_secs(1));
+        assert_eq!(budget.probe_report().ceiling, 4);
+
+        budget.probe_step(t0 + SEED_HOLD + Duration::from_secs(1));
+        assert_eq!(
+            budget.probe_report().ceiling,
+            64,
+            "a stale seed kept the pool pinned"
+        );
+    }
+
+    /// A host proven to meter per connection must not spend the run asking again.
+    #[tokio::test]
+    async fn a_seeded_per_connection_host_is_not_probed() {
+        let (budget, _held) = saturated(16).await;
+        budget.seed(ProfileKind::PerConnection, 64);
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+
+        let mut t = t0;
+        for _ in 0..12 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(t);
+        }
+        assert_eq!(budget.yield_cap(), 0, "a known per-connection host was probed");
+        assert_eq!(budget.limit(), 16);
+        assert_eq!(budget.probe_report().phase, "trusted");
+    }
+
+    /// The verdict is what gets stored, so it has to be the current one.
+    #[tokio::test]
+    async fn the_stored_verdict_follows_the_last_decision() {
+        let (budget, _held) = saturated(16).await;
+        assert!(budget.profile().is_none(), "a fresh host has no verdict");
+
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(t);
+        }
+        // Still only an engage: no verdict yet.
+        assert!(budget.profile().is_none());
+
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+        assert_eq!(budget.profile(), Some((ProfileKind::Shared, 8)));
+
+        // The host turns around and starts starving the small pool.
+        let t = budget.probe_report().probes;
+        assert_eq!(t, 1);
+        let (budget2, _held2) = saturated(16).await;
+        let t0 = Instant::now();
+        budget2.probe_step(t0);
+        budget2.note_task(4096 * MIB as i64);
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget2.note_bytes(2 * MIB);
+            budget2.probe_step(t);
+        }
+        t += PROBE_WINDOW;
+        budget2.note_bytes(MIB / 2);
+        budget2.probe_step(t);
+        assert_eq!(
+            budget2.profile(),
+            Some((ProfileKind::PerConnection, 64)),
+            "a revert was not recorded as a per-connection verdict"
+        );
     }
 
     /// The inspector has to be able to say what the probe did, not just what the

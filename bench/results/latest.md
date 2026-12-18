@@ -1,6 +1,6 @@
 # KestremDM benchmark
 
-Generated 2026-12-15 07:26 UTC on Darwin arm64
+Generated 2026-12-18 09:07 UTC on Darwin arm64
 
 Local origin, throttled per connection, SHA-256 verified. Numbers are comparable between runs because the server never changes.
 
@@ -10,10 +10,10 @@ Local origin, throttled per connection, SHA-256 verified. Numbers are comparable
 
 | tool | time (s) | MiB/s | CPU (s) | verified | setup |
 | --- | --- | --- | --- | --- | --- |
-| kestrem | 1.94 | 8.25 | 0.23 | yes | 16 segments, work-stealing |
-| aria2 | 1.94 | 8.26 | 0.10 | yes | 16 connections, fixed segments |
-| curl | 31.83 | 0.50 | 0.08 | yes | single connection |
-| curl x16 | 1.97 | 8.14 | 0.45 | yes | 16 unmanaged connections |
+| kestrem | 1.92 | 8.33 | 0.22 | yes | 16 segments, work-stealing |
+| aria2 | 1.93 | 8.30 | 0.10 | yes | 16 connections, fixed segments |
+| curl | 31.84 | 0.50 | 0.07 | yes | single connection |
+| curl x16 | 1.96 | 8.18 | 0.46 | yes | 16 unmanaged connections |
 
 ## One path in four is congested (work-stealing)
 
@@ -21,9 +21,9 @@ Local origin, throttled per connection, SHA-256 verified. Numbers are comparable
 
 | tool | time (s) | MiB/s | CPU (s) | verified | setup |
 | --- | --- | --- | --- | --- | --- |
-| kestrem | 8.22 | 3.89 | 0.49 | yes | 16 segments, work-stealing |
+| kestrem | 6.24 | 5.13 | 0.54 | yes | 16 segments, work-stealing |
 | aria2 | 14.17 | 2.26 | 0.16 | yes | 16 connections, fixed segments |
-| curl x16 | 30.11 | 1.06 | 0.49 | yes | 16 unmanaged connections |
+| curl x16 | 30.11 | 1.06 | 0.53 | yes | 16 unmanaged connections |
 
 ## HTTP/2: one connection carries every stream unless the client notices
 
@@ -31,9 +31,9 @@ Local origin, throttled per connection, SHA-256 verified. Numbers are comparable
 
 | tool | time (s) | MiB/s | CPU (s) | verified | setup |
 | --- | --- | --- | --- | --- | --- |
-| kestrem | 2.24 | 7.14 | 0.43 | yes | one socket per stream, ~17 connections per run |
-| curl | 33.35 | 0.48 | 0.59 | yes | 1 connection, 1 stream |
-| curl x16 (h2) | 2.24 | 7.13 | 0.80 | yes | 16 connections, 1 stream each (ceiling) |
+| kestrem | 2.27 | 7.05 | 0.75 | yes | one socket per stream, ~17 connections per run |
+| curl | 34.58 | 0.46 | 1.32 | yes | 1 connection, 1 stream |
+| curl x16 (h2) | 2.25 | 7.11 | 1.01 | yes | 16 connections, 1 stream each (ceiling) |
 
 ## Corrupt one byte, then resume
 
@@ -56,8 +56,8 @@ the rest.
 
 | tool | time (s) | MiB/s | CPU (s) | verified | setup |
 | --- | --- | --- | --- | --- | --- |
-| kestrem | 1.92 | 8.34 | 0.16 | yes | primary dead, mirror used |
-| aria2 | 1.92 | 8.33 | 0.09 | yes | both URIs listed |
+| kestrem | 1.92 | 8.32 | 0.23 | yes | primary dead, mirror used |
+| aria2 | 1.93 | 8.29 | 0.10 | yes | both URIs listed |
 
 ## HTTP/2 behind a per-IP ceiling of 8 sessions
 
@@ -65,9 +65,9 @@ the rest.
 
 | tool | done in (s) | completed | verified | note |
 | --- | --- | --- | --- | --- |
-| kestrem | 4.26 | yes | yes | adaptive connections |
-| curl x8 (h2) | 4.24 | yes | yes | 8 connections, 1 stream each (ceiling) |
-| curl x16 (h2) | 2.18 | no | no | control group incomplete |
+| kestrem | 4.35 | yes | yes | adaptive connections |
+| curl x8 (h2) | 4.25 | yes | yes | 8 connections, 1 stream each (ceiling) |
+| curl x16 (h2) | 2.17 | no | no | control group incomplete |
 
 The origin allows 8 sessions to this address and closes every
 later handshake. Eight sockets at 0.5 MiB/s is 4 MiB/s, so 16 MB cannot
@@ -82,14 +82,14 @@ closed, and the eight closed ranges never arrive.
 
 | ceiling | tool | all four done in (s) | completed | refused | verified |
 | --- | --- | --- | --- | --- | --- |
-| none | kestrem | 4.09 | 4/4 | 0 | yes |
-| none | aria2 | 4.00 | 4/4 | 0 | yes |
-| 32 | kestrem | 8.77 | 4/4 | 39 | yes |
-| 32 | aria2 | 63.94 | 4/4 | 39 | yes |
-| 16 | kestrem | 16.09 | 4/4 | 84 | yes |
+| none | kestrem | 4.06 | 4/4 | 0 | yes |
+| none | aria2 | 4.02 | 4/4 | 0 | yes |
+| 32 | kestrem | 8.04 | 4/4 | 56 | yes |
+| 32 | aria2 | 63.94 | 4/4 | 56 | yes |
+| 16 | kestrem | 16.11 | 4/4 | 84 | yes |
 | 16 | aria2 | 63.94 | 4/4 | 84 | yes |
-| 8 | kestrem | 32.24 | 4/4 | 106 | yes |
-| 8 | aria2 | 63.96 | 4/4 | 106 | yes |
+| 8 | kestrem | 32.27 | 4/4 | 107 | yes |
+| 8 | aria2 | 63.93 | 2/4 | 107 | no |
 
 `refused` counts connections the origin reset because the ceiling was
 already reached. A fixed sixteen is right on one row of this table and
@@ -101,10 +101,10 @@ wrong on the others; a fixed sixty-four is right on a different row.
 
 | connections | kestrem | plain curl x n | floor |
 | --- | --- | --- | --- |
-| 1 | 2.14 | 2.07 | 2.00 |
-| 4 | 3.26 | 3.20 | 2.00 |
-| 8 | 4.66 | 4.64 | 2.00 |
-| 16 | 4.75 | 7.20 | 2.00 |
+| 1 | 2.15 | 2.08 | 2.00 |
+| 4 | 3.26 | 3.19 | 2.00 |
+| 8 | 4.66 | 4.63 | 2.00 |
+| 16 | 4.70 | 7.23 | 2.00 |
 
 The address gets 8 MiB/s in total, less 0.2 of it for every connection past the first.
 `floor` is the file divided by the whole bucket: 16 MB can never
@@ -115,13 +115,28 @@ kestrem measures the rate at sixteen, halves the pool, keeps the smaller
 pool when the rate holds, and reports the change — so the number stops
 falling off a cliff as connections are added.
 
+## A host that metered us last time is not a stranger the second time
+
+16 MB file · 8 MiB/s per connection · 30 ms TTFB · one shared 8 MiB/s bucket · median of 3
+
+| download | kestrem | verified |
+| --- | --- | --- |
+| first download, host unknown | 5.29 | yes |
+| second download, profile on disk | 2.87 | yes |
+| third download, profile on disk | 2.86 | yes |
+
+Same 8 MiB/s token bucket as above, floor 2.00 s.
+The first download has no history and measures the host. The next two read
+the verdict it wrote and open the pool the host already proved it allows,
+so they never climb to sixteen and halve back down.
+
 ## Kill at 25% over HTTP/2, restart, count re-fetched bytes
 
 16 MB file · 0.5 MiB/s per connection · 30 ms TTFB · median of 1
 
 | tool | killed at | kept on disk | re-downloaded | ideal remaining | waste | verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| kestrem (h2) | 13.8% | 2.2 MB | 0.0 MB | 13.8 MB | 0.0% | yes |
+| kestrem (h2) | 27.8% | 4.4 MB | 0.0 MB | 11.6 MB | 0.0% | yes |
 
 `re-downloaded` counts bytes requested below what was already on disk
 (for curl, which has no record of its own progress, bytes served after restart).

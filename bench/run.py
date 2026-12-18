@@ -294,8 +294,24 @@ def re_downloaded(ranges, spans) -> int:
                 total += hi - lo + 1
     return total
 
-def run_kestrem_n(url, workdir: Path, timeout: float, segments: int = 16) -> Result:
+def drop_stale_db(workdir: Path) -> None:
+    """Delete a database an earlier repetition left beside the work directory.
+
+    The file is a sibling of the work directory, so removing the directory does
+    not remove it, and a leftover host profile would make a later repetition
+    fast for the wrong reason. The `seed` scenario keeps its database on purpose
+    and does not come through here.
+    """
+    db = workdir.parent / f"{workdir.name}.sqlite"
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(db) + suffix).unlink(missing_ok=True)
+
+
+def run_kestrem_n(url, workdir: Path, timeout: float, segments: int = 16,
+                  cold: bool = True) -> Result:
     workdir.mkdir(parents=True, exist_ok=True)
+    if cold:
+        drop_stale_db(workdir)
     cpu0 = child_cpu()
     started = time.perf_counter()
     proc = subprocess.run(
@@ -322,7 +338,9 @@ def run_kestrem_n(url, workdir: Path, timeout: float, segments: int = 16) -> Res
 
 
 def run_kestrem(url, workdir: Path, timeout: float) -> Result:
-    return run_kestrem_n(url, workdir, timeout, 16)
+    # Not cold: this is the restart half of a kill/resume pair, and its whole
+    # point is the state the killed process left behind.
+    return run_kestrem_n(url, workdir, timeout, 16, cold=False)
 
 
 def run_aria2(url, workdir: Path, timeout: float) -> Result:
@@ -1219,6 +1237,80 @@ def run_connections_scenario(size_mb, per_conn, latency, timeout, reps=1):
     }
 
 
+def run_kestrem_db(url, workdir: Path, timeout: float, segments: int, db: Path) -> Result:
+    """Same as `run_kestrem_n` but shares one database across downloads."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    env = kestrem_env(workdir)
+    env["KESTREMDM_DB"] = str(db)
+    proc = subprocess.run(
+        [str(KESTREM), url, str(segments), str(workdir), "--json"],
+        capture_output=True, text=True, timeout=timeout, env=env,
+    )
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    events = [json.loads(l) for l in proc.stdout.splitlines() if l.strip().startswith("{")]
+    done = next((e for e in events if e.get("event") == "completed"), None)
+    failed = next((e for e in events if e.get("event") == "failed"), None)
+    if not done:
+        return Result("kestrem", seconds, cpu, 0, False, (failed or {}).get("error", "no completion event"))
+    path = Path(done["path"])
+    ok = path.exists() and done.get("sha256") == sha256_of(path)
+    return Result("kestrem", seconds, cpu, path.stat().st_size, ok, f"{segments} segments")
+
+
+def run_seed_scenario(size_mb, latency, timeout, reps=1):
+    """The second download to a metered host should not pay the first one's tuition.
+
+    The origin is the same token bucket as `ipthrottle`. The first download has no
+    history and must measure; the next two reuse the verdict that was written to
+    the database, so they open the pool the host was already proven to allow
+    instead of climbing to sixteen and halving back down.
+    """
+    phases = [
+        ("cold", "first download, host unknown", "seed-first"),
+        ("warm", "second download, profile on disk", "seed-second"),
+        ("third", "third download, profile on disk", "seed-third"),
+    ]
+    runs = {key: [] for key, _, _ in phases}
+    for rep in range(reps):
+        with Origin(size_mb, 8.0, latency, False, shared_rate=8.0, penalty=0.2) as origin:
+            db = TMP_ROOT / f"seed-{rep}.sqlite"
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(db) + suffix).unlink(missing_ok=True)
+            for key, _, name in phases:
+                workdir = TMP_ROOT / f"{name}-{rep}"
+                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    runs[key].append(run_kestrem_db(origin.info["url"], workdir, timeout, 16, db))
+                except subprocess.TimeoutExpired:
+                    runs[key].append(Result("kestrem", None, 0, 0, False, "timed out"))
+                origin.reset()
+
+    rows = []
+    for key, label, _ in phases:
+        usable = [r.seconds for r in runs[key] if r.seconds is not None]
+        rows.append({
+            "phase": key,
+            "label": label,
+            "seconds": None if not usable else round(sorted(usable)[len(usable) // 2], 2),
+            "verified": all(r.ok for r in runs[key]),
+        })
+
+    return {
+        "scenario": "seed",
+        "title": "A host that metered us last time is not a stranger the second time",
+        "size_mb": size_mb,
+        "per_conn_mbs": 8.0,
+        "shared_rate": 8.0,
+        "penalty": 0.2,
+        "latency_ms": latency,
+        "reps": reps,
+        "rows": rows,
+    }
+
+
 def run_ipthrottle_scenario(size_mb, latency, timeout, reps=1):
     """One address, one token bucket: more connections can make it slower.
 
@@ -1301,7 +1393,8 @@ def render_markdown(report) -> str:
         lines.append(
             f"{sc['size_mb']:g} MB file · {sc['per_conn_mbs']:g} MiB/s per connection · "
             f"{sc['latency_ms']} ms TTFB"
-            + (" · every 4th connection throttled to 1/8" if sc["straggler"] else "")
+            + (" · every 4th connection throttled to 1/8" if sc.get("straggler") else "")
+            + (" · one shared 8 MiB/s bucket" if sc["scenario"] == "seed" else "")
             + f" · median of {sc['reps']}"
         )
         lines.append("")
@@ -1353,6 +1446,21 @@ def render_markdown(report) -> str:
                          "kestrem measures the rate at sixteen, halves the pool, keeps the smaller\n"
                          "pool when the rate holds, and reports the change — so the number stops\n"
                          "falling off a cliff as connections are added.")
+        elif sc["scenario"] == "seed":
+            lines.append("| download | kestrem | verified |")
+            lines.append("| --- | --- | --- |")
+            for r in sc["rows"]:
+                seconds = f"{r['seconds']:.2f}" if r["seconds"] is not None else "—"
+                lines.append(f"| {r['label']} | {seconds} "
+                             f"| {'yes' if r['verified'] else 'no'} |")
+            lines.append("")
+            floor = sc["size_mb"] / sc["shared_rate"]
+            lines.append(
+                f"Same {sc['shared_rate']:g} MiB/s token bucket as above, floor {floor:.2f} s.\n"
+                "The first download has no history and measures the host. The next two read\n"
+                "the verdict it wrote and open the pool the host already proved it allows,\n"
+                "so they never climb to sixteen and halve back down."
+            )
         elif sc["scenario"] == "h2cap":
             lines.append("| tool | done in (s) | completed | verified | note |")
             lines.append("| --- | --- | --- | --- | --- |")
@@ -1409,7 +1517,7 @@ def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
     ap.add_argument("--scenario", default="all",
                     choices=["all", "segment-cap", "straggler", "resume", "resume-h2", "h2", "h2cap",
-                             "mirror", "tamper", "connections", "ipthrottle"])
+                             "mirror", "tamper", "connections", "ipthrottle", "seed"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -1458,6 +1566,9 @@ def main():
             max(args.size_mb, 32), args.per_conn, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "ipthrottle"):
         scenarios.append(run_ipthrottle_scenario(
+            args.size_mb, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "seed"):
+        scenarios.append(run_seed_scenario(
             args.size_mb, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "resume-h2") and shutil.which("node"):
         scenarios.append(run_resume_scenario(

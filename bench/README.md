@@ -106,9 +106,9 @@ edge.
 
 | tool | done in (s) | completed |
 | --- | --- | --- |
-| kestrem | 4.26 | yes |
-| curl x8 (h2) | 4.24 | yes |
-| curl x16 (h2) | 2.18 | no — 8 ranges never arrive |
+| kestrem | 4.35 | yes |
+| curl x8 (h2) | 4.25 | yes |
+| curl x16 (h2) | 2.17 | no — 8 ranges never arrive |
 
 The wall is 4 s: eight sockets at 0.5 MiB/s is 4 MiB/s, and the file is 16 MB. The
 first implementation of this scenario failed the download at 93.75% with 174 refused
@@ -136,10 +136,10 @@ a limit derived from how many connections the host just accepted.
 
 | ceiling | kestrem | aria2 |
 | --- | --- | --- |
-| none | 4.09 s, 4/4 | 4.00 s, 4/4 |
-| 32 | 8.77 s, 4/4 | 63.94 s, 2-4/4 |
-| 16 | 16.09 s, 4/4 | 63.94 s, 2-4/4 |
-| 8 | 32.24 s, 4/4 | 63.96 s, 2-4/4 |
+| none | 4.06 s, 4/4 | 4.02 s, 4/4 |
+| 32 | 8.04 s, 4/4 | 63.94 s, 4/4 |
+| 16 | 16.11 s, 4/4 | 63.94 s, 4/4 |
+| 8 | 32.27 s, 4/4 | 63.93 s, 2/4 |
 
 The walls are set by the ceiling, not by the client: at 16 the host gives at most
 8 MiB/s, so 128 MB cannot finish faster than 16 s, and 32.2 s at a ceiling of 8 is
@@ -173,16 +173,16 @@ extra parallelism buys. Nothing in the response says a word about it.
 
 | connections | kestrem | plain curl x n | floor |
 | --- | --- | --- | --- |
-| 1 | 2.14 s | 2.07 s | 2.00 s |
-| 4 | 3.26 s | 3.20 s | 2.00 s |
+| 1 | 2.15 s | 2.08 s | 2.00 s |
+| 4 | 3.26 s | 3.19 s | 2.00 s |
 | 8 | 4.66 s | 4.63 s | 2.00 s |
-| 16 | 4.75 s | 7.20 s | 2.00 s |
+| 16 | 4.70 s | 7.23 s | 2.00 s |
 
 `floor` is the file divided by the whole bucket, and it is the same on every row
 on purpose: no arrangement of sockets can beat it. `curl x n` is the honest
 control — it does exactly what it is told, so its column is what the handicap
 costs. kestrem tracks it to eight, notices that eight was no slower than sixteen,
-and keeps going: at sixteen it measures 4.75 s, between the eight- and
+and keeps going: at sixteen it measures 4.70 s, between the eight- and
 four-connection rows, because the pool came down twice while the file was still
 arriving.
 
@@ -220,7 +220,7 @@ connections came down to eight and then sat there at the eight-connection rate �
 5.10 s where four connections take 3.26 s. Each keep now lowers the floor the
 halving rule has to clear, from six connections to two, and halves the runway
 requirement, because the next question is being asked of a host that already said
-yes. Sixteen → eight → four now happens inside the transfer: 4.75 s at sixteen
+yes. Sixteen → eight → four now happens inside the transfer: 4.70 s at sixteen
 instead of 5.10 s.
 
 The last 1.5 s to the four-connection number is the price of asking at all. You
@@ -234,6 +234,42 @@ the second probe compared two transition states. Four samples between probes sta
 The third step, four → two, never fires here: by the time the pool is at four,
 less than two windows of transfer remain. That is not a floor in the code — a
 larger file does take it to two — it is the 16 MB test file running out of work.
+
+**seed** — the second download to a metered host should not pay the first one's
+tuition. Same origin as `ipthrottle`, but three downloads in a row share one
+database:
+
+| download | kestrem | verified |
+| --- | --- | --- |
+| first download, host unknown | 5.29 s | yes |
+| second download, profile on disk | 2.87 s | yes |
+| third download, profile on disk | 2.86 s | yes |
+
+`floor` is 2.00 s. The first download is the `ipthrottle` sixteen-connection row:
+it has to measure, and measuring costs the 700 ms windows it holds still for. The
+next two open at four connections — the pool the host already proved it allows —
+and never climb to sixteen, so they land next to the four-connection number
+instead of the sixteen-connection one.
+
+The verdict is not kept in memory, because memory is exactly what a download
+manager loses between downloads: a kept pool writes `(host, shared|per-connection,
+limit)` into `host_profiles`, and the next budget for that host is born at that
+limit with the ceiling already clamped. Per-connection hosts start trusted and are
+never probed at all — the token bucket was already paid for once.
+
+Two guards keep the shortcut honest:
+
+- A stored verdict expires after 7 days. A CDN that metered last week may not be
+  metering now, and the cost of being wrong is one probe.
+The profile is keyed by hostname, not by host and port, because what is being
+remembered is the edge's connection policy for our address, and that is a property
+of the host. The cost of the choice is that two servers on one machine share a
+verdict; the seven-day expiry and the provisional seed bound how wrong that can be.
+
+- A seed is *provisional* for 120 seconds. If this run's own probe has not fired by
+  then, the ceiling is released back to the maximum, so a stale profile can slow
+  one transfer's opening but cannot pin a host below what it can do forever. A
+  measurement this run made always outranks anything on disk.
 
 **resume-h2** — the same kill and restart over TLS + HTTP/2. Resume is the one
 place where protocol and connection count are independent: the offsets live in
