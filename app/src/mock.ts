@@ -153,6 +153,40 @@ const tasks: DownloadTask[] = [
   },
 ];
 
+// A library that spans a few days and file types, so the rail, the day headings and the
+// queue positions have something to show. Dates are relative, so "Today" stays true.
+const ago = (hours: number) => new Date(Date.now() - hours * 3600_000).toISOString();
+const library: [string, number, number, DownloadTask['status']][] = [
+  ['quarterly-report-q4.pdf', 3.2, 2, 'completed'],
+  ['Kestrel field recordings.flac', 412, 5, 'completed'],
+  ['node-v22.12.0.pkg', 76, 26, 'completed'],
+  ['wallpapers-4k.zip', 1310, 29, 'completed'],
+  ['Interstellar.Trailer.2160p.mp4', 880, 52, 'completed'],
+  ['IMG_2041.heic', 4.1, 75, 'completed'],
+  ['debian-12.8.0-amd64-netinst.iso', 631, 0.3, 'queued'],
+  ['blender-4.3-macos-arm64.dmg', 402, 0.2, 'queued'],
+  ['lecture-07-distributed-systems.mp4', 1240, 0.1, 'queued'],
+];
+for (const [i, [filename, mib, hours, status]] of library.entries()) {
+  tasks.push({
+    ...tasks[3],
+    id: `lib${i}`,
+    filename,
+    url: `https://files.example.net/${encodeURIComponent(filename)}`,
+    host: 'files.example.net',
+    destination: `/Users/Apple/Downloads/${filename}`,
+    fileExists: status === 'completed',
+    totalBytes: Math.round(mib * MiB),
+    downloadedBytes: status === 'completed' ? Math.round(mib * MiB) : 0,
+    status,
+    segments: [],
+    sha256: null,
+    expectedSha256: null,
+    createdAt: ago(hours),
+    updatedAt: ago(Math.max(0, hours - 0.2)),
+  });
+}
+
 const diagnosis: Diagnosis = {
   bottleneck: 'perConnectionCap',
   headline: 'The server allows 12 sockets, so sixteen segments queue behind them.',
@@ -164,6 +198,8 @@ const diagnosis: Diagnosis = {
   diskPct: 4,
   throttlePct: 8,
 };
+
+let mockQueueHeld = false;
 
 function snapshot(wander = 1): TelemetrySnapshot {
   const live = tasks.filter((t) => t.status === 'active');
@@ -184,16 +220,18 @@ function snapshot(wander = 1): TelemetrySnapshot {
       ? 'Saved settings were unreadable (expected value at line 1 column 3); using defaults. The old file was kept as ~/Library/Application Support/kestremdm/settings.json.corrupt.'
       : null,
     bridgeToken: 'ks_mock_token_for_preview_only',
+    queueHeld: mockQueueHeld,
     sidecars: { ytDlpAvailable: true, ffmpegAvailable: true, torrentBackend: 'libtorrent 2.0' },
     queueConfig: {
       maxConcurrentDownloads: 4,
       maxPerHost: 4,
-      scheduleStartHour: null,
-      scheduleEndHour: null,
+      // `?mock=1&hours=1` previews the queue outside its active hours (opens in two hours)
+      scheduleStartHour: new URLSearchParams(window.location.search).has('hours') ? (new Date().getHours() + 2) % 24 : null,
+      scheduleEndHour: new URLSearchParams(window.location.search).has('hours') ? (new Date().getHours() + 8) % 24 : null,
     },
     rules: [],
     rssFeeds: [],
-    downloads: tasks,
+    downloads: [...tasks],
     diagnoses: { t1: diagnosis, t2: diagnosis, t3: diagnosis, t4: diagnosis },
     hostBudgets: {
       'cdn.example.org': { limit: 12, inFlight: 12 },
@@ -257,6 +295,53 @@ export function installMockBridge() {
           isStream: false,
         };
       if (cmd === 'expand_batch') return [String(args?.input ?? '')];
+      const byId = (id: unknown) => tasks.find((t) => t.id === id);
+      if (cmd === 'pause_download') {
+        const t = byId(args?.id);
+        if (t && t.status === 'active') t.status = 'paused';
+        return null;
+      }
+      if (cmd === 'resume_download') {
+        const t = byId(args?.id);
+        if (t && (t.status === 'paused' || t.status === 'failed')) t.status = 'active';
+        return null;
+      }
+      if (cmd === 'set_queue_held') {
+        mockQueueHeld = Boolean(args?.held);
+        return null;
+      }
+      if (cmd === 'pause_all') {
+        tasks.forEach((t) => {
+          if (t.status === 'active') t.status = 'paused';
+        });
+        return null;
+      }
+      if (cmd === 'remove_download') {
+        const i = tasks.findIndex((t) => t.id === args?.id);
+        if (i >= 0) tasks.splice(i, 1);
+        return null;
+      }
+      if (cmd === 'add_download') {
+        const req = (args?.req ?? {}) as { url?: string };
+        const url = String(req.url ?? '');
+        const name = decodeURIComponent(url.split(/[?#]/)[0].split('/').pop() || 'download.bin');
+        const task: DownloadTask = {
+          ...tasks[tasks.length - 1],
+          id: `mock_${Date.now()}`,
+          url,
+          filename: name,
+          host: (() => { try { return new URL(url).hostname; } catch { return 'unknown'; } })(),
+          status: 'queued',
+          downloadedBytes: 0,
+          speedBps: 0,
+          sha256: null,
+          expectedSha256: null,
+          segments: [],
+          createdAt: new Date().toISOString(),
+        };
+        tasks.unshift(task);
+        return task;
+      }
       return null;
     },
   };

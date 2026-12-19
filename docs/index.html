@@ -138,9 +138,9 @@
             <tr><th>Client</th><th>Time</th><th>Throughput</th><th>Setup</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">2.20 s</td><td class="win">7.28 MiB/s</td><td>one socket per stream</td></tr>
-            <tr><td>curl x16</td><td class="ceil">2.25 s</td><td class="ceil">7.12 MiB/s</td><td>16 sockets, control</td></tr>
-            <tr><td>curl</td><td>33.38 s</td><td>0.48 MiB/s</td><td>1 socket, 1 stream</td></tr>
+            <tr><td>KestremDM</td><td class="win">2.24 s</td><td class="win">7.13 MiB/s</td><td>one socket per stream</td></tr>
+            <tr><td>curl x16</td><td class="ceil">2.33 s</td><td class="ceil">6.87 MiB/s</td><td>16 sockets, control</td></tr>
+            <tr><td>curl</td><td>34.66 s</td><td>0.46 MiB/s</td><td>1 socket, 1 stream</td></tr>
           </tbody>
         </table>
       </div>
@@ -159,9 +159,9 @@
             <tr><th>Client</th><th>Time</th><th>File</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">4.26 s</td><td class="win">verified</td></tr>
-            <tr><td>curl x8 (h2)</td><td class="ceil">4.26 s</td><td class="ceil">control</td></tr>
-            <tr><td>curl x16 (h2)</td><td>2.16 s</td><td>8 ranges never arrive</td></tr>
+            <tr><td>KestremDM</td><td class="win">5.36 s</td><td class="win">verified</td></tr>
+            <tr><td>curl x8 (h2)</td><td class="ceil">4.42 s</td><td class="ceil">control</td></tr>
+            <tr><td>curl x16 (h2)</td><td>2.23 s</td><td>8 ranges never arrive</td></tr>
           </tbody>
         </table>
       </div>
@@ -182,17 +182,17 @@
             <tr><th>Client</th><th>Per-connection cap</th><th>One congested route in four</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">1.92 s</td><td class="win">8.22 s</td></tr>
+            <tr><td>KestremDM</td><td class="win">1.93 s</td><td class="win">6.24 s</td></tr>
             <tr><td>aria2</td><td>1.93 s</td><td>14.16 s</td></tr>
-            <tr><td>curl x16 (control)</td><td class="ceil">1.95 s</td><td class="ceil">30.11 s</td></tr>
+            <tr><td>curl x16 (control)</td><td class="ceil">1.97 s</td><td class="ceil">30.10 s</td></tr>
           </tbody>
         </table>
       </div>
       <p class="note">
         Read both columns together, because they say different things. On a clean cap the control group is
-        the achievable ceiling and all three clients reach it — 1.92 s, 1.93 s, 1.95 s. When one route in
+        the achievable ceiling and all three clients reach it — 1.93 s, 1.93 s, 1.97 s. When one route in
         four is throttled that equivalence breaks: fixed segments inherit the slow path and take 14.16 s
-        against a 30.12 s control, while work-stealing notices, moves the work and finishes in 8.22 s. The
+        against a 30.10 s control, while work-stealing notices, moves the work and finishes in 6.24 s. The
         earlier version of this page showed us two-thirds of the way to the ceiling on the clean case; that
         gap was a fixed 600 ms retry backoff after a connection reset, not a throughput problem, and closing
         it is why the number moved.
@@ -206,7 +206,7 @@
           </thead>
           <tbody>
             <tr><td>KestremDM</td><td class="win">6.0 MB</td><td class="win">12.4 MB</td><td class="win">verified</td></tr>
-            <tr><td>aria2</td><td>discarded</td><td>18.0 MB</td><td>verified</td></tr>
+            <tr><td>aria2</td><td>discarded</td><td>18.1 MB</td><td>verified</td></tr>
           </tbody>
         </table>
       </div>
@@ -226,8 +226,8 @@
             <tr><th>Client</th><th>Time</th><th>Throughput</th><th>File</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">1.92 s</td><td class="win">8.31 MiB/s</td><td class="win">verified</td></tr>
-            <tr><td>aria2</td><td>1.93 s</td><td>8.30 MiB/s</td><td>verified</td></tr>
+            <tr><td>KestremDM</td><td class="win">1.93 s</td><td class="win">8.27 MiB/s</td><td class="win">verified</td></tr>
+            <tr><td>aria2</td><td>1.95 s</td><td>8.22 MiB/s</td><td>verified</td></tr>
             <tr><td>curl</td><td>—</td><td>—</td><td>cannot take a mirror</td></tr>
           </tbody>
         </table>
@@ -247,10 +247,10 @@
             <tr><th>Host allows</th><th>KestremDM</th><th>aria2</th></tr>
           </thead>
           <tbody>
-            <tr><td>no ceiling</td><td class="win">4.08 s · 4 of 4</td><td>4.00 s · 4 of 4</td></tr>
-            <tr><td>32 connections</td><td class="win">8.06 s · 4 of 4</td><td>63.93 s · 2–4 of 4</td></tr>
-            <tr><td>16 connections</td><td class="win">16.10 s · 4 of 4</td><td>63.92 s · 2–4 of 4</td></tr>
-            <tr><td>8 connections</td><td class="win">32.25 s · 4 of 4</td><td>63.93 s · 1–4 of 4</td></tr>
+            <tr><td>no ceiling</td><td class="win">4.06 s · 4 of 4</td><td>4.05 s · 4 of 4</td></tr>
+            <tr><td>32 connections</td><td class="win">8.06 s · 4 of 4</td><td>63.94 s · 4 of 4</td></tr>
+            <tr><td>16 connections</td><td class="win">16.09 s · 4 of 4</td><td>63.93 s · 3 of 4</td></tr>
+            <tr><td>8 connections</td><td class="win">32.25 s · 4 of 4</td><td>64.02 s · 4 of 4</td></tr>
           </tbody>
         </table>
       </div>
@@ -274,9 +274,9 @@
           </thead>
           <tbody>
             <tr><td>1</td><td class="win">2.15 s</td><td>2.07 s</td><td class="ceil">2.00 s</td></tr>
-            <tr><td>4</td><td class="win">3.27 s</td><td>3.20 s</td><td class="ceil">2.00 s</td></tr>
-            <tr><td>8</td><td class="win">4.67 s</td><td>4.63 s</td><td class="ceil">2.00 s</td></tr>
-            <tr><td>16</td><td class="win">5.10 s</td><td>7.19 s</td><td class="ceil">2.00 s</td></tr>
+            <tr><td>4</td><td class="win">3.28 s</td><td>3.23 s</td><td class="ceil">2.00 s</td></tr>
+            <tr><td>8</td><td class="win">4.68 s</td><td>4.64 s</td><td class="ceil">2.00 s</td></tr>
+            <tr><td>16</td><td class="win">4.94 s</td><td>7.21 s</td><td class="ceil">2.00 s</td></tr>
           </tbody>
         </table>
       </div>
@@ -284,10 +284,34 @@
         This is the shape a token bucket makes: the address gets 8 MiB/s in total and pays a handicap for
         every connection past the first, so more sockets buy nothing and eventually cost. The floor is the
         file divided by the whole bucket — 16 MB cannot arrive in under 2 s however many sockets are open.
-        Plain curl does what it is told and pays: 7.19 s at sixteen. KestremDM measures the rate at
-        sixteen, halves the pool, and keeps the smaller pool only if the rate holds — so its line stops
-        falling off a cliff as connections are added. It also declines to probe a host that is refusing
-        connections: a reset already answered the question, and probing there cost a second per download.
+        Plain curl does what it is told and pays: 7.21 s at sixteen. KestremDM measures the rate at
+        sixteen, halves the pool, and keeps the smaller pool only if the rate holds — then halves again,
+        so sixteen comes down to four inside the transfer and its line flattens where curl's keeps
+        climbing. It also declines to probe a host that is refusing connections: a reset already answered
+        the question, and probing there cost a second per download.
+      </p>
+
+      <div class="table-wrap" style="margin-top: 22px;">
+        <table>
+          <caption class="mono">The same bucket, downloaded three times · what persistence is worth</caption>
+          <thead>
+            <tr><th>Download</th><th>KestremDM</th><th>Floor</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>First — host unknown</td><td>4.95 s</td><td class="ceil">2.00 s</td></tr>
+            <tr><td>Second — profile on disk</td><td class="win">2.78 s</td><td class="ceil">2.00 s</td></tr>
+            <tr><td>Third — profile on disk</td><td class="win">2.80 s</td><td class="ceil">2.00 s</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        Every download manager that learns anything about a server forgets it the moment the process exits,
+        so the second download to a metered host pays the same tuition as the first. KestremDM writes the
+        verdict — host, shared or per-connection, and the connection count it proved — into SQLite, and the
+        next download opens at that count instead of climbing to sixteen and halving back down. Same 16 MB
+        file, same bucket, three downloads in a row: 4.95 s, then 2.78 s. A stored verdict expires after
+        seven days, and a seeded ceiling is released after two minutes if this run never confirms it, so a
+        host that changed shape costs one transfer's opening and nothing more.
       </p>
 
       <div class="table-wrap" style="margin-top: 22px;">
@@ -298,7 +322,7 @@
           </thead>
           <tbody>
             <tr><td>KestremDM</td><td>4.0 MB</td><td class="win">0.0 MB</td><td class="win">0.0%</td></tr>
-            <tr><td>KestremDM · HTTP/2 after the kill</td><td>2.2 MB</td><td class="win">0.0 MB</td><td class="win">0.0%</td></tr>
+            <tr><td>KestremDM · HTTP/2 after the kill</td><td>4.5 MB</td><td class="win">0.0 MB</td><td class="win">0.0%</td></tr>
             <tr><td>curl</td><td>4.0 MB</td><td>16.1 MB</td><td>25.8%</td></tr>
           </tbody>
         </table>
@@ -310,6 +334,85 @@
         rebuilds its connection pool around segments that are already a quarter on disk.
         <a href="https://github.com/lightcode4/kestremdm/blob/main/bench/README.md" style="color: var(--cyan);">Method and limitations →</a>
       </p>
+
+      <div class="table-wrap" style="margin-top: 22px;">
+        <table>
+          <caption class="mono">The host serves at full speed, then answers nothing for 12 s · 16 MB</caption>
+          <thead>
+            <tr><th>Client</th><th>Finished in</th><th>Hash verified</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>KestremDM</td><td class="win">13.97 s</td><td>yes — one silence event, pool 16 → 8</td></tr>
+            <tr><td>aria2c -x16 -s16</td><td>12.68 s</td><td>yes</td></tr>
+            <tr><td>curl x16</td><td>12.61 s</td><td>yes</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        This is the shape <code class="mono">proof.ovh.net</code> showed after a burst of connections: no
+        reset, no error status, no bytes, and the punishment arrives after the speed does. Everyone survives a
+        twelve-second window — a socket that eventually speaks again does not care whether a timeout was
+        running — so KestremDM is 1.3 s slower here, the price of noticing and shrinking. The difference is
+        what happens when the window never ends.
+      </p>
+
+      <div class="table-wrap" style="margin-top: 22px;">
+        <table>
+          <caption class="mono">Same origin, the silence never lifts</caption>
+          <thead>
+            <tr><th>Client</th><th>Gave up after</th><th>Left behind</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>KestremDM</td><td class="win">363.6 s</td><td class="win">file and segment offsets kept — resumes</td></tr>
+            <tr><td>aria2c -x16 -s16</td><td>300.9 s</td><td>partial file deleted</td></tr>
+            <tr><td>curl x16</td><td>420.2 s</td><td>partial bytes, no offsets</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        A stalled socket used to have no deadline at all anywhere in the engine, which is why a download in
+        every other manager sits at "active" and a bar that never moves. Reads are now interruptible — 20 s
+        for headers, 8 s of silence for a body — and the pool treats silence as the opposite of a refusal:
+        a reset means "too few connections", so the ceiling goes back up, while silence means the pool
+        itself is the problem, so the ceiling is halved and growth waits. Sixteen sockets noticing the same
+        dead host count as one event, and the wait doubles from 600 ms to a 45 s cap: about six minutes of
+        patience, sized against the five-minute ban measured on that host. A host that returns inside it is
+        a slow download; one that does not is an error and a file the next run continues, instead of a
+        partial file deleted or a process still waiting.
+      </p>
+      <div class="table-wrap" style="margin-top: 22px;">
+        <table>
+          <caption class="mono">The host comes back · 32 MB, silence after a quarter of the file</caption>
+          <thead>
+            <tr><th>Outage</th><th>Finished in</th><th>Before</th><th>Ideal</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>10 s of silence</td><td class="win">14.07 s</td><td>15.43 s</td><td class="ceil">14.0 s</td></tr>
+            <tr><td>20 s of silence</td><td class="win">24.06 s</td><td>30.12 s</td><td class="ceil">24.0 s</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        Surviving an outage and recovering from one are different problems. Two things were wrong. A silence
+        longer than a retry cycle was counted again — 16 sockets to 8 at the first read deadline, 8 to 4 at
+        the next — so a long outage left the tail of the file to be paid for at a quarter of the pool. And
+        the ceiling stayed where the silence left it, because nothing asks for more sockets while the
+        shrunken pool is already carrying what is left. Now one outage halves once, and the ceiling comes
+        back on evidence rather than on a timer: a timer never fired, since after a silence the pool sits
+        below its own limit. The first bytes to arrive after a two-second cooldown restore it, and it doubles
+        every four seconds while bytes keep coming. Ideal is the window plus the remaining 24 MB at sixteen
+        sockets.
+      </p>
+      <p class="note">
+        The probe that runs before a transfer had the same hole and no retry, which is how a 19%-complete
+        file once became a fresh download. It now asks three times — six seconds for the HEAD, twelve for
+        the ranged GET — and against a socket that accepts and never writes, it reports
+        <code class="mono">no answer in 12s</code> after 57.7 s instead of holding the process forever. The
+        retries are for silence only: a refused or unresolvable connection is an answer, and asking it three
+        times cost a dead primary URL three seconds before the working mirror was touched. A healthy origin
+        still starts in under a second.
+      </p>
+
     </section>
 
     <section id="cli">

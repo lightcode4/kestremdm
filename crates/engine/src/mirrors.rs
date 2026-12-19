@@ -33,6 +33,7 @@ const PARK_DURATION: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 struct MirrorStat {
     failures: u32,
+    served: u64,
     parked_until: Option<Instant>,
 }
 
@@ -40,6 +41,7 @@ impl Default for MirrorStat {
     fn default() -> Self {
         Self {
             failures: 0,
+            served: 0,
             parked_until: None,
         }
     }
@@ -98,10 +100,24 @@ impl MirrorHealth {
 
     /// The URL worked. Clears the failure streak so a one-off reset does not
     /// accumulate into a parking.
+    /// How many segments each URL actually served, in pool order. Used to ask
+    /// which host the bytes really came from, which is not always the URL the
+    /// task was created with: a dead primary hands the whole file to a mirror,
+    /// and nothing about the bytes says so.
+    pub fn served_counts(&self) -> Vec<u64> {
+        self.stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| s.served)
+            .collect()
+    }
+
     pub fn record_success(&self, idx: usize) {
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = stats.get_mut(idx) {
             s.failures = 0;
+            s.served += 1;
             s.parked_until = None;
         }
     }
@@ -131,6 +147,17 @@ impl MirrorHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_which_url_actually_served_the_bytes() {
+        let h = MirrorHealth::new(2);
+        h.record_failure(0);
+        h.record_failure(0);
+        for _ in 0..3 {
+            h.record_success(1);
+        }
+        assert_eq!(h.served_counts(), vec![0, 3]);
+    }
 
     #[test]
     fn keeps_the_preferred_url_when_it_is_healthy() {

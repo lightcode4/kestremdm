@@ -3,11 +3,11 @@ use crate::models::{SegmentState, UrlProbeResult};
 use crate::stream::is_stream_url;
 use crate::throttle::BandwidthLimiter;
 use futures_util::StreamExt;
-use reqwest::Client;
 use reqwest::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap,
-    HeaderName, HeaderValue, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION,
+    CONTENT_LENGTH, CONTENT_TYPE, RANGE,
 };
+use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
@@ -39,6 +39,16 @@ pub const MAX_RETRIES: u32 = 5;
 /// allowance and a short wait instead of the exponential backoff.
 const CONGESTION_RETRIES: u32 = 12;
 
+/// How many silence rounds one transfer may spend before giving up.
+///
+/// Sized against a measurement, not a feeling: `proof.ovh.net` ignored the address
+/// for about five minutes after a burst, so patience has to be longer than that or
+/// a recoverable host is abandoned. Twelve rounds of a 90 s cap come to roughly
+/// five and a half minutes including detection — long enough to outlast that
+/// penalty, short enough that a dead host produces an error instead of a bar that
+/// never moves.
+const SILENCE_RETRIES: u32 = 12;
+
 /// Marks an attempt that was turned away by the host's ceiling. It travels as an
 /// error because that is how the attempt unwinds, but the worker treats it as
 /// "not finished, not a failure": the connection slot is released and the segment
@@ -51,6 +61,110 @@ const CONGESTION_MARK: &str = "\u{1}congestion";
 /// segment stays incomplete and the worker rejoins the queue: the point of the
 /// probe is fewer sockets, not fewer bytes, so the work has to survive it.
 const YIELD_MARK: &str = "\u{1}yield";
+
+/// The host accepted the request and then sent nothing. Distinct from a reset:
+/// a reset is the host saying "too many", silence is it saying nothing at all.
+/// Measured on `proof.ovh.net`, where sixteen sockets ran at 12.2 MiB/s and were
+/// then ignored — without this the worker waits on a socket forever and the
+/// download reports "active" until the user gives up.
+const SILENCE_MARK: &str = "\u{1}silence";
+
+/// How many silences one transfer counts as separate events. Sixteen sockets go
+/// quiet at the same instant, so a per-worker allowance multiplies the patience
+/// by the pool size — measured at over seven minutes of "still downloading" on a
+/// host that had already gone.
+///
+/// How long round `n` holds the transfer before the next silence counts as a new
+/// event. Doubling from 600 ms, capped at 45 s: twelve rounds come to about six
+/// minutes of patience, which is the penalty measured on `proof.ovh.net`.
+fn wait_for(round: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(600u64.saturating_mul(1 << (round - 1).min(6)).min(45_000))
+}
+
+/// One transfer's view of "the host has stopped answering".
+///
+/// `Instant` rather than a clock, because the question is how long this process
+/// has been waiting, not what time it is.
+#[derive(Default)]
+pub struct SilenceWatch {
+    rounds: std::sync::atomic::AtomicU32,
+    next_at: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl SilenceWatch {
+    /// Count a silence, at most once per round.
+    ///
+    /// The sixteen workers that notice the same outage must count as one event,
+    /// otherwise the pool would burn its whole allowance in the first second and
+    /// give up while the host was still inside a routine punishment window.
+    fn note(&self) -> u32 {
+        let now = std::time::Instant::now();
+        let mut next = self.next_at.lock().unwrap();
+        if let Some(t) = *next {
+            // A round is not over until its wait is. Sixteen workers notice the
+            // same outage within a few seconds of each other; counting each of
+            // them as a new round burned the whole allowance in 160 s, which is
+            // shorter than the penalty it is meant to outlast.
+            if now < t {
+                return self
+                    .rounds
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .max(1);
+            }
+        }
+        let round = self
+            .rounds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        *next = Some(now + wait_for(round));
+        round
+    }
+
+    /// A byte arrived, so the outage is over: forget the rounds.
+    ///
+    /// Without this the backoff keeps growing past the outage it was waiting out.
+    /// Measured on a host that went quiet at 8 MB of a 32 MB file and came back
+    /// after ten seconds: the round counter had reached the four-second sleeps by
+    /// then, so the pool sat idle for another four seconds after service had
+    /// resumed and the transfer finished 4.2 s behind aria2 (15.4 s against
+    /// 11.2 s). Bytes arriving is proof the punishment is over; waiting out a
+    /// sleep that was sized for a dying host is not patience, it is idleness.
+    pub fn answered(&self) {
+        if self.rounds.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            self.rounds.store(0, std::sync::atomic::Ordering::Relaxed);
+            *self.next_at.lock().unwrap() = None;
+        }
+    }
+}
+
+/// How long a body may deliver nothing before the connection is written off.
+/// Generous on purpose: a slow-but-alive route sends a chunk every few hundred
+/// milliseconds even at 64 KiB/s, so eight seconds of nothing is a stall, not
+/// latency.
+const IDLE_READ: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// How long the response headers may take. Shorter than the body window because
+/// a server that has not answered at all by now is not about to.
+const HEADER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The probe before a transfer is one request, so its deadline is shorter than a
+/// segment's: a HEAD that has not answered in twelve seconds is not about to.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// A HEAD is cheaper to write off than a range request that carries the answer:
+/// six seconds of nothing is already a dead handshake, not latency.
+const PROBE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Attempts at that probe, with a doubling wait between them.
+///
+/// A host inside a punishment window answers nothing for minutes, and the probe
+/// runs before any segment exists — so without retries the transfer died at
+/// "Network probe failed" on exactly the host shape the segment loop now handles,
+/// which is how a 19%-complete file became a fresh download. Three attempts is
+/// deliberately less patience than the transfer gets: a first byte that never
+/// arrives is better spent starting late than waited for forever. Eleven seconds
+/// of waiting in total, plus at most eighteen seconds of asking.
+const PROBE_ATTEMPTS: u32 = 3;
 
 /// Backoff per retry attempt, in milliseconds.
 ///
@@ -194,6 +308,68 @@ pub fn build_header_map(headers: &HashMap<String, String>) -> HeaderMap {
 }
 
 /// Probe a URL using HEAD (falling back to a 0-0 Range GET) to discover size, filename, and resumability.
+/// Ask the host what it is holding, without letting it hold the process.
+///
+/// Every failure here is a *start* failure: there is no segment and no offset to
+/// fall back on, so the only lever is whether to ask again. A quiet host is asked
+/// four times, one, two and four seconds apart, and then the download is reported
+/// as unreachable instead of waiting on a socket that may never speak.
+async fn probe_with_retries(
+    client: &Client,
+    raw_url: &str,
+    hmap: &HeaderMap,
+) -> Result<reqwest::Response, String> {
+    let mut last = String::from("no attempt was made");
+    for attempt in 0..PROBE_ATTEMPTS {
+        if attempt > 0 {
+            let wait = std::time::Duration::from_secs(1 << (attempt - 1));
+            tokio::time::sleep(wait).await;
+        }
+        let head = tokio::time::timeout(
+            PROBE_HEAD_TIMEOUT,
+            client.head(raw_url).headers(hmap.clone()).send(),
+        )
+        .await;
+        // Whatever HEAD says, the ranged GET below gets the last word: it is the
+        // request that carries the size and the range support, and an origin that
+        // refuses HEAD is not an origin that refuses the file.
+        if let Ok(Ok(r)) = head {
+            if r.status().is_success() {
+                return Ok(r);
+            }
+        }
+        let ranged = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            client
+                .get(raw_url)
+                .headers(hmap.clone())
+                .header(RANGE, "bytes=0-0")
+                .send(),
+        )
+        .await;
+        match ranged {
+            Ok(Ok(r)) => return Ok(r),
+            // A connection that is refused, reset, or cannot be resolved is an
+            // answer, and a fast one. Retrying it buys nothing and costs a
+            // download: a dead primary URL behind a working mirror spent three
+            // seconds on sleeps between attempts it was never going to pass, and
+            // the mirror row went from 1.93 s to 4.96 s because of it. Only
+            // silence is worth asking about twice.
+            Ok(Err(e)) if e.is_connect() => {
+                return Err(format!("Network probe failed: {e}"));
+            }
+            Ok(Err(e)) => last = format!("Network probe failed: {e}"),
+            Err(_) => {
+                last = format!(
+                    "Network probe failed: no answer in {}s",
+                    PROBE_TIMEOUT.as_secs()
+                )
+            }
+        }
+    }
+    Err(last)
+}
+
 pub async fn probe_url(
     client: &Client,
     raw_url: &str,
@@ -206,16 +382,7 @@ pub async fn probe_url(
     // Ask for the raw bytes so Content-Length is the on-disk size, not a compressed size.
     hmap.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
-    let resp = match client.head(raw_url).headers(hmap.clone()).send().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => client
-            .get(raw_url)
-            .headers(hmap)
-            .header(RANGE, "bytes=0-0")
-            .send()
-            .await
-            .map_err(|e| format!("Network probe failed: {e}"))?,
-    };
+    let resp = probe_with_retries(client, raw_url, &hmap).await?;
 
     let headers = resp.headers();
     let total_bytes = headers
@@ -375,6 +542,7 @@ pub async fn run_segment_worker(
     extra_headers: HeaderMap,
     limiter: BandwidthLimiter,
     cancel: CancellationToken,
+    silence: Arc<SilenceWatch>,
     use_range: bool,
     retry_budget: u32,
 ) -> Result<(), String> {
@@ -430,6 +598,7 @@ pub async fn run_segment_worker(
             budget.clone(),
             pool.as_ref().zip(socket).map(|(p, i)| (p.clone(), i)),
             rank,
+            silence.clone(),
         )
         .await;
         drop(permit);
@@ -461,6 +630,34 @@ pub async fn run_segment_worker(
                     // The bytes written so far are recorded, so the segment
                     // continues from where it stopped instead of restarting.
                     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    continue;
+                }
+                if e.starts_with(SILENCE_MARK) {
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    // The host went quiet on this socket. The budget has already
+                    // shrunk the ceiling; wait out one cooldown and try again, so
+                    // the retry does not immediately re-open the pool that caused
+                    // it. Its own allowance, because a host that never comes back
+                    // must end the download rather than loop.
+                    let round = silence.note();
+                    if round > SILENCE_RETRIES {
+                        return Err(format!(
+                            "Segment {seg_index}: host stopped answering and did not recover"
+                        ));
+                    }
+                    if let (Some(p), Some(idx)) = (pool.as_ref(), socket) {
+                        p.park(idx);
+                    }
+                    // Back off exponentially. A silence is a window, not a
+                    // packet-loss event: `proof.ovh.net` ignored the address for
+                    // about five minutes. Eight attempts with a doubling wait and
+                    // an eight-second detection each is roughly three minutes of
+                    // patience, which is the difference between a transfer that
+                    // resumes and one that has to be started again by hand. The
+                    // cap is 90 s so the last rounds still sit inside that window.
+                    tokio::time::sleep(wait_for(round)).await;
                     continue;
                 }
                 if e.starts_with(CONGESTION_MARK) {
@@ -539,6 +736,7 @@ async fn download_segment(
     budget: Arc<crate::hostbudget::HostBudget>,
     socket: Option<(Arc<crate::connpool::ConnPool>, usize)>,
     rank: u32,
+    silence: Arc<SilenceWatch>,
 ) -> Result<(), String> {
     loop {
         if cancel.is_cancelled() {
@@ -578,7 +776,16 @@ async fn download_segment(
         let sent_at = Instant::now();
         let resp_res = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            r = req.send() => r,
+            r = tokio::time::timeout(HEADER_WAIT, req.send()) => match r {
+                Ok(inner) => inner,
+                Err(_) => {
+                    // No answer at all. The pool size is the only thing we can
+                    // change, so treat it as a silence and let the caller retry
+                    // under a smaller ceiling.
+                    budget.on_silence();
+                    return Err(format!("{SILENCE_MARK}{seg_index}"));
+                }
+            },
         };
         let ttfb_ms = sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
@@ -730,7 +937,22 @@ async fn download_segment(
                     guard[seg_index].speed_bps = 0;
                     return Ok(());
                 }
-                next = stream.next() => next,
+                next = tokio::time::timeout(IDLE_READ, stream.next()) => match next {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        // The socket is open and has gone quiet. Everything
+                        // written so far is on disk and hashed, so the segment
+                        // resumes from here rather than restarting.
+                        let _ = file.flush().await;
+                        {
+                            let mut guard = segments_state.write().await;
+                            guard[seg_index].downloaded_bytes = local_downloaded;
+                            guard[seg_index].speed_bps = 0;
+                        }
+                        budget.on_silence();
+                        return Err(format!("{SILENCE_MARK}{seg_index}"));
+                    }
+                },
             };
 
             match chunk_opt {
@@ -766,6 +988,11 @@ async fn download_segment(
                     hasher.update(write_slice);
 
                     let n = write_slice.len() as u64;
+                    if local_downloaded == 0 {
+                        // First bytes of this attempt: whatever silence was being
+                        // waited out is over.
+                        silence.answered();
+                    }
                     local_downloaded += n;
                     window_bytes += n;
                     budget.note_bytes(n);
@@ -913,6 +1140,19 @@ async fn record_retry(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sixteen_sockets_going_quiet_are_one_round() {
+        // The failure this guards against: a per-worker allowance multiplied the
+        // patience by the pool size and the transfer sat "active" for minutes
+        // after the host had stopped answering.
+        let watch = SilenceWatch::default();
+        let rounds: Vec<u32> = (0..16).map(|_| watch.note()).collect();
+        assert!(
+            rounds.iter().all(|&r| r == 1),
+            "a simultaneous outage must count once, got {rounds:?}"
+        );
+    }
+
     use super::*;
 
     fn seg(start: u64, end: u64, downloaded: u64, speed: u64) -> SegmentState {

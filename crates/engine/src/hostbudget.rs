@@ -102,12 +102,18 @@ const PROBE_WINDOW: Duration = Duration::from_millis(700);
 /// loss.
 const PROBE_KEEP: f64 = 0.85;
 
-/// Below this many connections a probe costs more than it can save.
+/// Below this many connections a probe costs more than it can save. A host that
+/// has already given up a pool is allowed down to two: there the halving rule
+/// stops of its own accord, because half of two rounds back up to two.
 const PROBE_MIN_LIMIT: u32 = 6;
 
 /// Probes only pay off on transfers that last. This many seconds of work must
 /// remain, estimated from the expected size and the measured rate — a 16 MB file
 /// moving at 8 MiB/s never probes, the same file at 2 MiB/s does.
+///
+/// Halved once a probe has been kept: the second question is being asked of a
+/// host that already said yes, and the descent 16 -> 8 -> 4 has to fit inside a
+/// 16 MB transfer or the answer arrives after the file does.
 const PROBE_HORIZON: f64 = 4.0;
 
 /// How many times one host may be probed back before the answer is taken as
@@ -120,6 +126,36 @@ const TRUSTED: Duration = Duration::from_secs(120);
 /// How long after a reset the probe stays quiet. A refusal is the host saying out
 /// loud that it is limiting us; the probe exists for the hosts that only imply it.
 const REFUSAL_QUIET: Duration = Duration::from_secs(10);
+
+/// How long a stored host profile is trusted before the live measurements get
+/// to overrule it. Knowledge about a CDN's metering decays: a limit learned last
+/// week is a good starting point and a bad ceiling, so it is released rather
+/// than kept for the life of the process.
+const SEED_HOLD: Duration = Duration::from_secs(120);
+
+/// A host that stops answering is a different signal from one that refuses.
+/// Measured on `proof.ovh.net`: sixteen sockets moved 12.2 MiB/s for eight
+/// seconds and then the address was simply ignored — no reset, no error, no
+/// bytes. The pool has to come down on that evidence too, but a silence is not
+/// a per-connection refusal, so it shrinks the ceiling rather than resetting it.
+///
+/// Two workers hitting the same silent socket must not halve the pool twice, so
+/// the first one in cooldown is the only one that counts.
+const SILENCE_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Growth after a silence waits this long. Long enough that the retry does not
+/// re-open the pool that just went quiet, short enough that a host which only
+/// hiccuped gets its bandwidth back inside the same transfer.
+const SILENCE_QUIET: Duration = Duration::from_secs(6);
+
+/// How long a ceiling lowered by silence holds before it is allowed to double.
+///
+/// Four seconds is long enough that the doubling cannot walk the pool back into
+/// the size that provoked the silence before the host has shown it can carry it,
+/// and short enough that a host which recovered is not punished for the rest of
+/// the download. A second silence halves it again, so the cost of being wrong is
+/// one more window, not a lost transfer.
+const SILENCE_RECOVER: Duration = Duration::from_secs(4);
 
 /// The budget for one host, shared by every task downloading from it.
 #[derive(Debug)]
@@ -143,6 +179,55 @@ pub struct State {
     /// Concurrency the probe wants right now; 0 when no probe is active. A worker
     /// whose rank is above this returns its segment and rejoins the queue.
     pub yield_cap: u32,
+    /// When the host last stopped answering altogether, as opposed to refusing.
+    pub silent_at: Option<Instant>,
+    /// Growth is held off until here after a silence, so the pool does not climb
+    /// straight back into the pool size that provoked it.
+    pub quiet_until: Option<Instant>,
+    /// When a ceiling that silence lowered may rise again.
+    ///
+    /// A silence says "this pool was too big a moment ago", not "this host can
+    /// never take sixteen again". Leaving the halved ceiling in place for the rest
+    /// of the transfer cost 4.1 s on a 32 MB file whose host came back after ten
+    /// seconds — the transfer spent the remaining 24 MB at eight connections while
+    /// the host was serving sixteen.
+    pub recover_at: Option<Instant>,
+}
+
+impl Probe {
+    fn note(&mut self, event: ProbeEvent) {
+        if self.history.len() == 4 {
+            self.history.pop_front();
+        }
+        self.history.push_back(event);
+    }
+}
+
+/// What a host was last seen doing with concurrency, remembered across runs so
+/// the second download does not repeat the first one's two-second experiment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileKind {
+    /// One bandwidth bucket for the whole address: more sockets buy nothing.
+    Shared,
+    /// Each connection metered on its own: the pool is worth its size.
+    PerConnection,
+}
+
+impl ProfileKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProfileKind::Shared => "shared",
+            ProfileKind::PerConnection => "per_conn",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "shared" => Some(ProfileKind::Shared),
+            "per_conn" => Some(ProfileKind::PerConnection),
+            _ => None,
+        }
+    }
 }
 
 /// What the throughput probe is doing.
@@ -158,9 +243,45 @@ enum Phase {
     Trusted,
 }
 
+/// One decision the probe made, kept so the UI can say why the pool is the size
+/// it is. A probe is invisible otherwise: the download just gets faster or slower.
+#[derive(Debug, Clone)]
+pub struct ProbeEvent {
+    /// `engage`, `keep` or `revert`.
+    pub kind: &'static str,
+    /// Connections the pool had when the decision was taken.
+    pub from: u32,
+    /// Connections the pool has afterwards.
+    pub to: u32,
+    /// Throughput over the probe window, bytes/s. Zero for `engage`.
+    pub bw_bps: u64,
+}
+
+/// What the probe is doing on this host, for the inspector.
+#[derive(Debug, Clone)]
+pub struct ProbeReport {
+    /// `warm`, `baseline`, `probing` or `trusted`.
+    pub phase: &'static str,
+    /// Connections the probe is asking for right now; 0 when it is not running.
+    pub yield_cap: u32,
+    /// Probes taken on this host so far.
+    pub probes: u8,
+    /// Growth ceiling; equal to `max` when no probe has lowered it.
+    pub ceiling: u32,
+    pub max: u32,
+    /// Rate over the most recent sample, bytes/s.
+    pub bw_bps: u64,
+    /// Newest last, capped at four.
+    pub history: Vec<ProbeEvent>,
+}
+
 #[derive(Debug)]
 struct Probe {
     phase: Phase,
+    /// When a seeded ceiling stops being trusted. Set only by `seed`.
+    seed_release: Option<Instant>,
+    /// The last few decisions, newest last.
+    history: std::collections::VecDeque<ProbeEvent>,
     until: Instant,
     /// Throughput before the probe, in bytes/s.
     anchor_bw: f64,
@@ -188,6 +309,11 @@ pub struct HostBudget {
     probe: Mutex<Probe>,
     /// The sampler is a task per host, started on first use.
     probing: AtomicBool,
+    /// True when bytes have arrived since the last silence, so the next one is a
+    /// new outage. Starts true: a transfer's first silence always counts.
+    answered: AtomicBool,
+    /// True while the ceiling a silence lowered is climbing back.
+    climbing: AtomicBool,
 }
 
 /// Logs the state changes that decide how fast a host gets hammered. Off unless
@@ -216,6 +342,9 @@ impl HostBudget {
                 burst_started: None,
                 ceiling: max.max(1),
                 yield_cap: 0,
+                silent_at: None,
+                quiet_until: None,
+                recover_at: None,
             }),
             notify: Notify::new(),
             max: max.max(1),
@@ -230,8 +359,12 @@ impl HostBudget {
                 sampled_at: Instant::now(),
                 bw: 0.0,
                 probes: 0,
+                seed_release: None,
+                history: std::collections::VecDeque::with_capacity(4),
             }),
             probing: AtomicBool::new(false),
+            answered: AtomicBool::new(true),
+            climbing: AtomicBool::new(false),
         }
     }
 
@@ -244,6 +377,74 @@ impl HostBudget {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
+    }
+
+    /// Start this budget from what a previous run learned about the host.
+    ///
+    /// A `shared` host starts at the pool size the last run settled on and skips
+    /// the descent, so the second download from a bucket-metered CDN is fast from
+    /// its first second. A `per_conn` host starts out trusted, because the probe
+    /// already proved on this host that halving the pool costs bandwidth: asking
+    /// again costs 700 ms and answers the same thing.
+    pub fn seed(&self, kind: ProfileKind, limit: u32) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        match kind {
+            ProfileKind::Shared => {
+                let cap = limit.clamp(1, self.max);
+                state.ceiling = cap;
+                state.limit = cap;
+                state.yield_cap = 0;
+                probe.phase = Phase::Baseline;
+                probe.until = now;
+                probe.seed_release = Some(now + SEED_HOLD);
+                drop(probe);
+                drop(state);
+                trace(|| format!("seed: shared bucket, start at {cap} connections"));
+            }
+            ProfileKind::PerConnection => {
+                probe.phase = Phase::Trusted;
+                probe.until = now + TRUSTED;
+                probe.seed_release = None;
+                drop(probe);
+                drop(state);
+                trace(|| "seed: per-connection meter, no probe this run".to_string());
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// What this run learned, for the caller to store. `None` until the probe has
+    /// reached a verdict on this host.
+    pub fn profile(&self) -> Option<(ProfileKind, u32)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        match probe.history.iter().rev().find(|e| e.kind != "engage") {
+            Some(e) if e.kind == "keep" => Some((ProfileKind::Shared, state.ceiling)),
+            Some(_) => Some((ProfileKind::PerConnection, self.max)),
+            None => None,
+        }
+    }
+
+    /// The probe's state and its last few decisions.
+    pub fn probe_report(&self) -> ProbeReport {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        ProbeReport {
+            phase: match probe.phase {
+                Phase::Warm => "warm",
+                Phase::Baseline => "baseline",
+                Phase::Probing => "probing",
+                Phase::Trusted => "trusted",
+            },
+            yield_cap: state.yield_cap,
+            probes: probe.probes,
+            ceiling: state.ceiling,
+            max: self.max,
+            bw_bps: probe.bw as u64,
+            history: probe.history.iter().cloned().collect(),
+        }
     }
 
     /// Wait for a connection slot.
@@ -278,7 +479,10 @@ impl HostBudget {
                     .rejected_at
                     .map(|t| now.duration_since(t) >= FORGET)
                     .unwrap_or(true);
-                if untouched && state.limit < self.max && state.limit < state.ceiling {
+                let quiet = state.quiet_until.map(|t| now < t).unwrap_or(false);
+                if quiet {
+                    // Nothing to do but wait out the cooldown.
+                } else if untouched && state.limit < self.max && state.limit < state.ceiling {
                     state.limit += 1;
                     state.grew_at = Some(now);
                     state.in_flight += 1;
@@ -300,7 +504,13 @@ impl HostBudget {
                     .grew_at
                     .map(|t| now.duration_since(t) >= GROW_INTERVAL)
                     .unwrap_or(true);
-                if settled && paced && state.limit < self.max && state.limit < state.ceiling {
+                let quiet = state.quiet_until.map(|t| now < t).unwrap_or(false);
+                if !quiet
+                    && settled
+                    && paced
+                    && state.limit < self.max
+                    && state.limit < state.ceiling
+                {
                     state.limit += 1;
                     state.grew_at = Some(now);
                     state.in_flight += 1;
@@ -344,8 +554,51 @@ impl HostBudget {
     }
 
     /// A worker moved bytes. Cheap enough to call per chunk: one relaxed add.
+    ///
+    /// Bytes arriving is also the only honest proof that a host which went quiet
+    /// is answering again, so this is where the ceiling that `on_silence` halved
+    /// earns its way back. A timer alone cannot do it: after the silence the pool
+    /// sits below its shrunken limit, nothing asks for more sockets, and the
+    /// halved ceiling would outlive the outage that caused it.
     pub fn note_bytes(&self, n: u64) {
         self.bytes.fetch_add(n, Ordering::Relaxed);
+        // Bytes arrive: whatever silence was in progress is over, and the next
+        // one is a new outage that may halve the pool again.
+        self.answered.store(true, Ordering::Relaxed);
+        if self.climbing.load(Ordering::Relaxed) {
+            self.climb_back();
+        }
+    }
+
+    fn climb_back(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let due = state.recover_at.map(|t| now >= t).unwrap_or(true);
+        if !due {
+            return;
+        }
+        if state.ceiling >= self.max {
+            self.climbing.store(false, Ordering::Relaxed);
+            state.recover_at = None;
+            return;
+        }
+        state.ceiling = (state.ceiling * 2).min(self.max);
+        state.recover_at = Some(now + SILENCE_RECOVER);
+        let ceiling = state.ceiling;
+        // Give back the sockets silence took, in one step: they were proven
+        // working seconds ago and are being proven again right now, byte by byte.
+        // Ramping one per grow interval would spend the rest of the transfer
+        // re-climbing a hill that was never really about this host.
+        state.limit = ceiling;
+        // The host is talking, so the cooldown has no more to hold back.
+        state.quiet_until = None;
+        let done = ceiling >= self.max;
+        drop(state);
+        if done {
+            self.climbing.store(false, Ordering::Relaxed);
+        }
+        trace(|| format!("silence: ceiling back up to {ceiling}"));
+        self.notify.notify_waiters();
     }
 
     /// A transfer of this many bytes started (`+`) or ended (`-`) on this host.
@@ -379,6 +632,28 @@ impl HostBudget {
     fn probe_step(&self, now: Instant) {
         let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = self.bytes.load(Ordering::Relaxed);
+
+        // A ceiling that came from a stored profile is a head start, not a fact.
+        // Once it has had time to pay for itself, give growth its room back: a CDN
+        // that metered per address last week may not this week, and pinning it to
+        // four sockets would cost four times the download.
+        if let Some(at) = probe.seed_release {
+            if now >= at {
+                probe.seed_release = None;
+                // Only a *settled* budget with no measurement of its own is a seed's
+                // to release. A probe that is mid-window owns the ceiling until it
+                // rules, and a probe already kept this run is fresher evidence than
+                // anything on disk.
+                if probe.probes == 0 && probe.phase == Phase::Baseline {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.ceiling < self.max {
+                        state.ceiling = self.max;
+                        drop(state);
+                        trace(|| "seed: released, growth unblocked".to_string());
+                    }
+                }
+            }
+        }
 
         // Rate over the interval since the previous look, smoothed so one burst
         // does not decide the outcome.
@@ -415,7 +690,15 @@ impl HostBudget {
                 if now < probe.until || probe.probes >= PROBE_MAX {
                     return;
                 }
-                if limit < PROBE_MIN_LIMIT || in_flight + 1 < limit {
+                // A ceiling an earlier probe set is an invitation, not a stop:
+                // the pool came down to `cap` and held the rate, so the next
+                // probe may take it down again. Without this a successful keep
+                // pinned the host at the first answer it gave — 16 went to 8,
+                // and the transfer stayed at the eight-connection rate (4.67 s)
+                // instead of walking down to the four-connection one (3.27 s).
+                let measured = ceiling < max;
+                let floor = if measured { 2 } else { PROBE_MIN_LIMIT };
+                if limit < floor || in_flight + 1 < limit {
                     return;
                 }
                 // A recent reset already answers the question the probe would ask,
@@ -428,16 +711,26 @@ impl HostBudget {
                         return;
                     }
                 }
-                // Same logic for a ceiling a previous probe established: it is a
-                // measurement, not a guess.
-                if ceiling < max && limit <= ceiling {
-                    return;
-                }
                 // Only probe when the transfer is long enough for a 0.7 s window
                 // to be a rounding error. Estimated from what is still expected.
                 let expected = self.expected.load(Ordering::Relaxed);
                 let remaining = expected.saturating_sub(bytes) as f64;
-                if remaining < PROBE_HORIZON * probe.bw {
+                // A host that already gave up a pool and held its rate has earned
+                // a shorter runway: the second question is cheaper to answer than
+                // the first. Four windows is for asking blind.
+                let horizon = if measured {
+                    PROBE_HORIZON / 2.0
+                } else {
+                    PROBE_HORIZON
+                };
+                if remaining < horizon * probe.bw {
+                    trace(|| {
+                        format!(
+                            "probe: no runway ({:.1} MB left at {:.2} MB/s)",
+                            remaining / (1024.0 * 1024.0),
+                            probe.bw / (1024.0 * 1024.0)
+                        )
+                    });
                     return;
                 }
                 let cap = (limit / 2).max(2);
@@ -448,6 +741,13 @@ impl HostBudget {
                 probe.anchor_limit = limit;
                 probe.phase = Phase::Probing;
                 probe.until = now + PROBE_WINDOW;
+                let anchor = probe.anchor_bw;
+                probe.note(ProbeEvent {
+                    kind: "engage",
+                    from: limit,
+                    to: cap,
+                    bw_bps: anchor as u64,
+                });
                 {
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.yield_cap = cap;
@@ -482,8 +782,18 @@ impl HostBudget {
                     // next probe look for an even smaller one.
                     state.yield_cap = cap;
                     state.ceiling = cap;
+                    // A probe's ceiling is a measurement, not a punishment: it does
+                    // not get to creep back up on a timer.
+                    state.recover_at = None;
                     state.limit = state.limit.min(cap);
                     probe.probes += 1;
+                    let (was, now_bw) = (probe.anchor_limit, probe.bw);
+                    probe.note(ProbeEvent {
+                        kind: "keep",
+                        from: was,
+                        to: cap,
+                        bw_bps: now_bw as u64,
+                    });
                     probe.phase = Phase::Baseline;
                     probe.until = now + SAMPLE_EVERY * 4;
                     drop(state);
@@ -493,11 +803,19 @@ impl HostBudget {
                     // and leave this host alone for a while.
                     state.yield_cap = 0;
                     state.ceiling = self.max;
+                    state.recover_at = None;
                     // A rejected probe means the connections were earning their
                     // bandwidth, so the limit goes straight back where it was.
                     state.limit = probe.anchor_limit.min(state.ceiling);
                     state.grew_at = None;
                     drop(state);
+                    let (was, now_bw) = (probe.anchor_limit, probe.bw);
+                    probe.note(ProbeEvent {
+                        kind: "revert",
+                        from: cap,
+                        to: was,
+                        bw_bps: now_bw as u64,
+                    });
                     probe.phase = Phase::Trusted;
                     probe.until = now + TRUSTED;
                     trace(|| {
@@ -520,6 +838,50 @@ impl HostBudget {
     }
 
     /// The host reset a connection we opened. Back off.
+    /// The host stopped answering: not refused, not slow, silent. The bytes that
+    /// did arrive were at a rate this pool size apparently cannot sustain, so the
+    /// ceiling comes down to half of it and growth pauses for a few seconds.
+    ///
+    /// Unlike `on_rejection`, the ceiling is *not* reset to the maximum. A refusal
+    /// during a probe is our own doing and the probe should be free to try again;
+    /// a silence is the host saying something about the pool itself.
+    pub fn on_silence(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        // One outage, one halving. The workers that notice it are spread over
+        // seconds — a retry has to hit a read deadline before it counts — so a
+        // window longer than the cooldown used to halve the pool again for the
+        // same dead host: sixteen to eight at the first deadline, eight to four
+        // at the next, and the transfer paid for its tail at two sockets while
+        // the host was only hours... seconds into a routine punishment window.
+        // Only bytes reset this: they are the one thing a silent host cannot fake.
+        let fresh = self.answered.swap(false, Ordering::Relaxed);
+        state.silent_at = Some(now);
+        state.quiet_until = Some(now + SILENCE_QUIET);
+        if !fresh {
+            let at = state.limit;
+            drop(state);
+            trace(|| format!("silence: still quiet, pool held at {at}"));
+            self.notify.notify_waiters();
+            return;
+        }
+        let before = state.limit;
+        let ceiling = (state.limit / 2).max(2).min(self.max);
+        state.ceiling = ceiling;
+        state.limit = state.limit.min(ceiling);
+        state.yield_cap = 0;
+        // The ceiling can come back, but only on evidence, and not instantly: a
+        // host that accepts a connection and then says nothing must not be met by
+        // a regrown pool the moment it accepts. `note_bytes` supplies the
+        // evidence, and this is the floor it has to clear.
+        state.recover_at = Some(now + SILENCE_COOLDOWN);
+        let after = state.limit;
+        drop(state);
+        self.climbing.store(true, Ordering::Relaxed);
+        trace(|| format!("silence: shrink {before} -> {after} (host stopped answering)"));
+        self.notify.notify_waiters();
+    }
+
     pub fn on_rejection(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -556,6 +918,7 @@ impl HostBudget {
         // ceiling would otherwise keep the limit pinned where it started.
         state.yield_cap = 0;
         state.ceiling = self.max;
+        state.recover_at = None;
         let after = state.limit;
         drop(state);
         trace(|| format!("shrink {before} -> {after} (burst refused)"));
@@ -726,8 +1089,8 @@ mod tests {
         }
         assert_eq!(budget.in_flight(), 8);
         budget.on_rejection(); // limit 7, eight still held
-        // The held permits keep working and stay counted; nothing new is admitted
-        // until the number in flight drops below the new limit.
+                               // The held permits keep working and stay counted; nothing new is admitted
+                               // until the number in flight drops below the new limit.
         assert!(
             tokio::time::timeout(Duration::from_millis(200), budget.acquire())
                 .await
@@ -840,6 +1203,349 @@ mod tests {
         assert_eq!(budget.yield_cap(), 0, "a losing probe stayed in force");
         assert_eq!(budget.limit(), 16, "the pool did not grow back");
         assert!(!budget.should_yield(16));
+    }
+
+    /// A pool that held its rate is probed again, and the descent continues
+    /// while each smaller pool keeps up: 16 -> 8 -> 4 -> 2, then it stops,
+    /// because two is the floor of the halving rule.
+    #[tokio::test]
+    async fn a_kept_pool_is_probed_again_until_it_stops_halving() {
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+
+        // A steady 8 MiB/s, fed one interval at a time.
+        let mut t = t0;
+        let feed = |t: &mut Instant| {
+            *t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(*t);
+        };
+
+        for _ in 0..5 {
+            feed(&mut t);
+        }
+        assert_eq!(budget.yield_cap(), 8, "the first probe never engaged");
+
+        // Close the window on the same rate: 8 is kept.
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+        assert_eq!(budget.limit(), 8, "the first keep did not stick");
+
+        // Baseline again, then a second probe has to fire on its own.
+        for _ in 0..5 {
+            feed(&mut t);
+        }
+        assert_eq!(budget.yield_cap(), 4, "a kept pool was never probed again");
+
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+        assert_eq!(budget.limit(), 4, "the second keep did not stick");
+
+        for _ in 0..5 {
+            feed(&mut t);
+        }
+        assert_eq!(budget.yield_cap(), 2, "the descent stopped at four");
+
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+        assert_eq!(budget.limit(), 2);
+
+        // Two is the floor: halving it again would be one connection, and the
+        // probe does not go there.
+        for _ in 0..8 {
+            feed(&mut t);
+        }
+        assert_eq!(budget.limit(), 2, "the probe went below two connections");
+    }
+
+    /// A host that metered per address last run starts this run at the pool size
+    /// that worked, so the second download does not pay for the first one's
+    /// experiment.
+    #[tokio::test]
+    async fn a_silent_host_takes_the_ceiling_down_and_holds_it_there() {
+        let (budget, _held) = saturated(16).await;
+        assert_eq!(budget.limit(), 16);
+        budget.on_silence();
+        assert_eq!(budget.limit(), 8, "a silence must halve the pool");
+        assert_eq!(budget.probe_report().ceiling, 8, "and the ceiling with it");
+
+        // Sixteen workers see the same dead socket at once. Only the first one
+        // may count, or the pool lands on one connection for a host that merely
+        // hiccuped.
+        for _ in 0..8 {
+            budget.on_silence();
+        }
+        assert_eq!(budget.limit(), 8);
+    }
+
+    /// Bytes arriving is the only proof that a silence is over, and the pool has
+    /// to act on it: a halved ceiling that outlives the outage cost 6.1 s on a
+    /// 32 MB file whose host came back after twenty seconds (30.1 s against
+    /// 24.0 s once the ceiling was allowed back up).
+    #[tokio::test]
+    async fn bytes_arriving_put_the_ceiling_back() {
+        let (budget, held) = saturated(16).await;
+        budget.on_silence();
+        assert_eq!(budget.limit(), 8);
+
+        // Still inside the cooldown: a host that accepts a connection and says
+        // nothing must not be handed the old pool back.
+        budget.note_bytes(4096);
+        assert_eq!(budget.limit(), 8, "the cooldown has not run out yet");
+        assert_eq!(budget.probe_report().ceiling, 8);
+
+        tokio::time::sleep(SILENCE_COOLDOWN + Duration::from_millis(50)).await;
+        budget.note_bytes(4096);
+        assert_eq!(
+            budget.probe_report().ceiling,
+            16,
+            "the ceiling must come back"
+        );
+        assert_eq!(budget.limit(), 16, "and the pool with it, in one step");
+
+        // Doubling continues until the maximum, then stops there.
+        tokio::time::sleep(SILENCE_RECOVER + Duration::from_millis(50)).await;
+        budget.note_bytes(4096);
+        assert_eq!(budget.probe_report().ceiling, 32);
+        drop(held);
+    }
+
+    /// One outage, one halving. A silence that lasts longer than a retry cycle
+    /// used to halve the pool again for the same dead host — sixteen to eight,
+    /// then eight to four — and the transfer paid for its tail at two sockets.
+    #[tokio::test]
+    async fn a_long_silence_halves_once() {
+        let (budget, _held) = saturated(16).await;
+        budget.on_silence();
+        assert_eq!(budget.limit(), 8);
+        for _ in 0..8 {
+            tokio::time::sleep(SILENCE_COOLDOWN + Duration::from_millis(20)).await;
+            budget.on_silence();
+            assert_eq!(budget.limit(), 8, "the same outage must not compound");
+        }
+        // Bytes prove the outage is over. That also lets the pool climb back, so
+        // the thing to assert is that the next silence halves whatever it climbed
+        // to, rather than confirming a number the climb can change under us.
+        budget.note_bytes(4096);
+        let before = budget.limit();
+        assert!(before > 8, "bytes must let the pool climb back");
+        budget.on_silence();
+        assert_eq!(budget.limit(), before / 2, "a new outage halves again");
+    }
+
+    /// The signal must survive the first chunk arriving too early. An earlier
+    /// version consumed it with a swap, so a host that answered inside the
+    /// cooldown was never revisited and the ceiling stayed halved for the rest of
+    /// the transfer.
+    #[tokio::test]
+    async fn an_early_chunk_does_not_eat_the_recovery_signal() {
+        let (budget, _held) = saturated(16).await;
+        budget.on_silence();
+        budget.note_bytes(1024);
+        assert_eq!(budget.probe_report().ceiling, 8);
+        tokio::time::sleep(SILENCE_COOLDOWN + Duration::from_millis(50)).await;
+        budget.note_bytes(1024);
+        assert_eq!(
+            budget.probe_report().ceiling,
+            16,
+            "the second chunk must still find the signal armed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shrunk_pool_still_admits_work_afterwards() {
+        let (budget, held) = saturated(16).await;
+        budget.on_silence();
+        assert_eq!(budget.limit(), 8);
+        // The permits open when the silence landed are left alone on purpose:
+        // clamping them down would un-count sockets that are still open, which is
+        // how an earlier version kept hammering a host that was refusing it. Once
+        // those drains finish, the smaller pool has to admit work again rather
+        // than deadlock behind a counter it can never satisfy.
+        drop(held);
+        let mut permits = Vec::new();
+        for _ in 0..8 {
+            permits.push(
+                tokio::time::timeout(Duration::from_millis(500), budget.acquire())
+                    .await
+                    .expect("every slot of the shrunk pool must be usable"),
+            );
+        }
+        assert_eq!(budget.in_flight(), 8);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), budget.acquire())
+                .await
+                .is_err(),
+            "the ninth worker must wait for the shrunk pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seeded_shared_host_starts_at_the_learned_pool() {
+        let budget = Arc::new(HostBudget::with_limits(16, 64));
+        budget.seed(ProfileKind::Shared, 4);
+
+        assert_eq!(budget.limit(), 4, "the seed did not take effect");
+        let report = budget.probe_report();
+        assert_eq!(report.ceiling, 4);
+        assert_eq!(report.phase, "baseline");
+        assert_eq!(report.probes, 0);
+    }
+
+    /// The seed is a head start, not a permanent ceiling: after `SEED_HOLD` growth
+    /// gets its room back, because a CDN that metered per address last week may
+    /// not this week.
+    #[tokio::test]
+    async fn a_seeded_pool_is_released_when_it_stops_being_useful() {
+        let budget = Arc::new(HostBudget::with_limits(16, 64));
+        budget.seed(ProfileKind::Shared, 4);
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+
+        // Just inside the hold: still capped.
+        budget.probe_step(t0 + SEED_HOLD - Duration::from_secs(1));
+        assert_eq!(budget.probe_report().ceiling, 4);
+
+        budget.probe_step(t0 + SEED_HOLD + Duration::from_secs(1));
+        assert_eq!(
+            budget.probe_report().ceiling,
+            64,
+            "a stale seed kept the pool pinned"
+        );
+    }
+
+    /// A host proven to meter per connection must not spend the run asking again.
+    #[tokio::test]
+    async fn a_seeded_per_connection_host_is_not_probed() {
+        let (budget, _held) = saturated(16).await;
+        budget.seed(ProfileKind::PerConnection, 64);
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+
+        let mut t = t0;
+        for _ in 0..12 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(t);
+        }
+        assert_eq!(
+            budget.yield_cap(),
+            0,
+            "a known per-connection host was probed"
+        );
+        assert_eq!(budget.limit(), 16);
+        assert_eq!(budget.probe_report().phase, "trusted");
+    }
+
+    /// The verdict is what gets stored, so it has to be the current one.
+    #[tokio::test]
+    async fn the_stored_verdict_follows_the_last_decision() {
+        let (budget, _held) = saturated(16).await;
+        assert!(budget.profile().is_none(), "a fresh host has no verdict");
+
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(t);
+        }
+        // Still only an engage: no verdict yet.
+        assert!(budget.profile().is_none());
+
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+        assert_eq!(budget.profile(), Some((ProfileKind::Shared, 8)));
+
+        // The host turns around and starts starving the small pool.
+        let t = budget.probe_report().probes;
+        assert_eq!(t, 1);
+        let (budget2, _held2) = saturated(16).await;
+        let t0 = Instant::now();
+        budget2.probe_step(t0);
+        budget2.note_task(4096 * MIB as i64);
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget2.note_bytes(2 * MIB);
+            budget2.probe_step(t);
+        }
+        t += PROBE_WINDOW;
+        budget2.note_bytes(MIB / 2);
+        budget2.probe_step(t);
+        assert_eq!(
+            budget2.profile(),
+            Some((ProfileKind::PerConnection, 64)),
+            "a revert was not recorded as a per-connection verdict"
+        );
+    }
+
+    /// The inspector has to be able to say what the probe did, not just what the
+    /// pool ended up at: a keep and a revert both just look like "the download got
+    /// slower for a second".
+    #[tokio::test]
+    async fn a_report_names_the_last_few_decisions() {
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(t);
+        }
+        assert_eq!(budget.probe_report().phase, "probing");
+
+        t += PROBE_WINDOW;
+        budget.note_bytes(14 * MIB);
+        budget.probe_step(t);
+
+        let report = budget.probe_report();
+        assert_eq!(report.phase, "baseline");
+        assert_eq!(report.probes, 1);
+        assert_eq!(report.yield_cap, 8);
+        assert_eq!(report.ceiling, 8);
+        assert_eq!(report.max, 64);
+        assert!(report.bw_bps > 0, "the report has no rate to show");
+        let kinds: Vec<&str> = report.history.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["engage", "keep"]);
+        let keep = report.history.last().unwrap();
+        assert_eq!((keep.from, keep.to), (16, 8));
+
+        // A revert is a different verdict on the same event and must look like it.
+        let (budget, _held) = saturated(16).await;
+        let t0 = Instant::now();
+        budget.probe_step(t0);
+        budget.note_task(4096 * MIB as i64);
+        let mut t = t0;
+        for _ in 0..5 {
+            t += SAMPLE_EVERY;
+            budget.note_bytes(2 * MIB);
+            budget.probe_step(t);
+        }
+        t += PROBE_WINDOW;
+        budget.note_bytes(MIB / 2);
+        budget.probe_step(t);
+
+        let report = budget.probe_report();
+        assert_eq!(report.phase, "trusted");
+        let kinds: Vec<&str> = report.history.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["engage", "revert"]);
+        let revert = report.history.last().unwrap();
+        assert_eq!((revert.from, revert.to), (8, 16));
+        assert_eq!(report.yield_cap, 0);
+        assert_eq!(report.ceiling, 64, "a revert left a ceiling behind");
     }
 
     /// A reset outranks the probe: the host has spoken, stop guessing.

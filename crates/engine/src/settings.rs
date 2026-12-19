@@ -17,6 +17,9 @@ pub struct SavedSettings {
     pub speed_limit_bps: Option<u64>,
     pub queue: QueueConfig,
     pub auto_call_mode: bool,
+    /// The user stopped the queue: nothing queued starts on its own until they release it.
+    /// Kept across restarts, or a held queue would quietly start everything on the next launch.
+    pub queue_held: bool,
 }
 
 impl SavedSettings {
@@ -126,6 +129,7 @@ mod tests {
                 schedule_end_hour: Some(7),
             },
             auto_call_mode: true,
+            queue_held: true,
         };
         save(&p, &s).unwrap();
         assert_eq!(load(&p), (s, None));

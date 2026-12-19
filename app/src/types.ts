@@ -147,11 +147,35 @@ export interface SidecarStatus {
   torrentBackend: string | null;
 }
 
+/** One decision the throughput probe made on a host. `from` and `to` are
+ * connection counts; `engage` is the probe starting, `keep` the smaller pool
+ * winning, `revert` the larger pool winning. */
+export interface ProbeEventView {
+  kind: "engage" | "keep" | "revert";
+  from: number;
+  to: number;
+  bwBps: number;
+}
+
+/** What the throughput probe is doing on a host: it halves the socket count for
+ * 700 ms and keeps the smaller pool when the rate holds. */
+export interface ProbeView {
+  phase: "warm" | "baseline" | "probing" | "trusted";
+  yieldCap: number;
+  probes: number;
+  ceiling: number;
+  max: number;
+  bwBps: number;
+  /** Newest last, at most four. */
+  history: ProbeEventView[];
+}
+
 /** How many sockets the engine will open to one host right now, and how many are
  * open. Present only for hosts that have been tried. */
 export interface HostBudgetView {
   limit: number;
   inFlight: number;
+  probe?: ProbeView;
 }
 
 export interface TelemetrySnapshot {
@@ -168,6 +192,8 @@ export interface TelemetrySnapshot {
   bridgeError: string | null;
   /** Saved settings could not be loaded at startup; the engine is on defaults. */
   settingsError?: string | null;
+  /** Stop Queue: queued downloads wait until released. Running ones carry on. */
+  queueHeld?: boolean;
   bridgeToken: string;
   sidecars: SidecarStatus;
   queueConfig: QueueConfig;

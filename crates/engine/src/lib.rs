@@ -26,16 +26,17 @@ use models::{
     SegmentState,
     SidecarStatus, StreamProbeResult, TelemetrySnapshot, UrlProbeResult,
 };
-use reqwest::Client;
+use reqwest::{Client, Url};
 use rss::{fetch_feed_entries, RssFeed};
 use rules::{default_rules, match_rule, run_post_pipeline, RoutingRule};
 use updater::{check_for_update, UpdateCheckResult};
-use hostbudget::HostBudget;
+use hostbudget::{HostBudget, ProfileKind};
 use segment::{
     build_header_map, plan_segments, probe_auto_sha256, probe_url, run_segment_worker,
+    SilenceWatch,
     sanitize_filename,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -68,6 +69,9 @@ pub struct DownloadEngine {
     /// and restores this one when it ends.
     user_speed_limit_bps: Arc<AtomicU64>,
     auto_call_mode: Arc<AtomicBool>,
+    /// Stop Queue: nothing queued starts on its own. Downloads already running carry on,
+    /// and resuming one by hand still starts it.
+    queue_held: Arc<AtomicBool>,
     /// Where preferences are saved. `None` for engines that must not touch the
     /// user's saved settings: tests, and one-shot CLI downloads.
     settings_path: Option<PathBuf>,
@@ -87,6 +91,20 @@ pub struct DownloadEngine {
     /// Four tasks that each open sixteen sockets get one host's worth of trouble
     /// otherwise, and a per-IP ceiling turns that into failed downloads.
     host_budgets: Arc<RwLock<HashMap<String, Arc<HostBudget>>>>,
+    /// What previous runs learned about each host's connection behaviour, loaded
+    /// once at startup. A host that metered per address last week starts this run
+    /// at the pool size that worked, instead of measuring it again.
+    host_profiles: Arc<RwLock<HashMap<String, (ProfileKind, u32)>>>,
+    /// The profile last written to the database, so a steady state does not rewrite
+    /// a row on every telemetry tick.
+    host_profiles_saved: Arc<RwLock<HashMap<String, (ProfileKind, u32)>>>,
+    /// Budget keys whose bytes did not come from their own host. A task whose
+    /// primary URL is dead serves the whole file from a mirror, and the probe
+    /// then measures the mirror's bucket while the budget is filed under the
+    /// primary's name: the verdict would be true for one host and stored
+    /// against another. Those keys are held out of persistence until a transfer
+    /// on that host actually serves bytes itself.
+    unattributable: Arc<RwLock<HashSet<String>>>,
 }
 
 /// Where the desktop app and the daemon keep their database. A one-shot CLI
@@ -313,6 +331,29 @@ impl DownloadEngine {
             .and_then(|s| serde_json::from_str::<Vec<RssFeed>>(&s).ok())
             .unwrap_or_default();
 
+        // Profiles are cheap to read and are only a starting point, so a failure
+        // here degrades to measuring the host again rather than to an error.
+        let mut host_profiles = HashMap::new();
+        match store.load_host_profiles() {
+            Ok(rows) => {
+                for row in rows.values() {
+                    let Some(kind) = ProfileKind::parse(&row.kind) else {
+                        continue;
+                    };
+                    let Ok(updated) = chrono::DateTime::parse_from_rfc3339(&row.updated_at) else {
+                        continue;
+                    };
+                    // Stale knowledge is worse than none: a CDN changes its metering.
+                    let age = chrono::Utc::now().signed_duration_since(updated);
+                    if age > chrono::Duration::days(7) {
+                        continue;
+                    }
+                    host_profiles.insert(row.host.clone(), (kind, row.limit));
+                }
+            }
+            Err(e) => tracing::warn!("host profiles unreadable: {e}"),
+        }
+
         let existing = store.load_all().unwrap_or_default();
         let mut map = HashMap::new();
         for mut task in existing {
@@ -354,6 +395,7 @@ impl DownloadEngine {
             call_mode: Arc::new(AtomicBool::new(false)),
             user_speed_limit_bps: Arc::new(AtomicU64::new(saved.speed_limit_bps.unwrap_or(0))),
             auto_call_mode: Arc::new(AtomicBool::new(saved.auto_call_mode)),
+            queue_held: Arc::new(AtomicBool::new(saved.queue_held)),
             settings_path,
             settings_write: Arc::new(tokio::sync::Mutex::new(())),
             settings_error,
@@ -366,6 +408,9 @@ impl DownloadEngine {
             schedule_notify: Arc::new(Notify::new()),
             telemetry_tx,
             host_budgets: Arc::new(RwLock::new(HashMap::new())),
+            host_profiles_saved: Arc::new(RwLock::new(HashMap::new())),
+            unattributable: Arc::new(RwLock::new(HashSet::new())),
+            host_profiles: Arc::new(RwLock::new(host_profiles)),
         };
 
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -473,6 +518,17 @@ impl DownloadEngine {
         self.persist_settings().await
     }
 
+    /// Hold or release the queue. Releasing starts whatever is waiting, within the usual
+    /// concurrency limits and active hours.
+    pub async fn set_queue_held(&self, held: bool) -> Result<(), String> {
+        self.queue_held.store(held, Ordering::Relaxed);
+        let saved = self.persist_settings().await;
+        if !held {
+            self.dispatch_queued().await;
+        }
+        saved
+    }
+
     pub async fn check_duplicate(&self, url: &str) -> Option<DownloadTask> {
         let guard = self.tasks.read().await;
         guard
@@ -503,13 +559,23 @@ impl DownloadEngine {
             }
         }
         let mut guard = self.host_budgets.write().await;
+        let mut created = false;
         let budget = guard
             .entry(key.to_string())
-            .or_insert_with(|| Arc::new(HostBudget::new()))
+            .or_insert_with(|| {
+                created = true;
+                Arc::new(HostBudget::new())
+            })
             .clone();
         // Sampling starts with the first transfer on this host and stops when the
         // last handle is dropped.
         budget.start_probe();
+        if created {
+            let known = self.host_profiles.read().await.get(key).copied();
+            if let Some((kind, limit)) = known {
+                budget.seed(kind, limit);
+            }
+        }
         budget
     }
 
@@ -566,6 +632,7 @@ impl DownloadEngine {
             speed_limit_bps: self.user_speed_limit(),
             queue: self.queue_config.read().await.clone(),
             auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
+            queue_held: self.queue_held.load(Ordering::Relaxed),
         };
         settings::save(path, &current)
             .map_err(|e| format!("Applied, but it will reset when KestremDM restarts: {e}"))
@@ -628,13 +695,67 @@ impl DownloadEngine {
             .filter_map(|d| diagnose::diagnose(d, &ctx).map(|v| (d.id.clone(), v)))
             .collect();
 
+        // Write back what this run learned, but only when the verdict changed: a
+        // probe that keeps deciding "shared, four sockets" must not rewrite a row
+        // four times a second for the life of the download.
+        let learned: Vec<(String, (ProfileKind, u32))> = self
+            .host_budgets
+            .read()
+            .await
+            .iter()
+            .filter_map(|(host, b)| b.profile().map(|p| (host.clone(), p)))
+            .collect();
+        if !learned.is_empty() {
+            let held_out = self.unattributable.read().await.clone();
+            let learned: Vec<(String, (ProfileKind, u32))> = learned
+                .into_iter()
+                .filter(|(host, _)| !held_out.contains(host))
+                .collect();
+            let mut saved = self.host_profiles_saved.write().await;
+            let mut known = self.host_profiles.write().await;
+            for (host, profile) in learned {
+                if saved.get(&host) == Some(&profile) {
+                    continue;
+                }
+                let stamp = chrono::Utc::now().to_rfc3339();
+                match self.store.save_host_profile(host.as_str(), profile.0.as_str(), profile.1, &stamp) {
+                    Ok(()) => {
+                        saved.insert(host.clone(), profile);
+                        known.insert(host, profile);
+                    }
+                    Err(e) => tracing::warn!("host profile not saved for {host}: {e}"),
+                }
+            }
+        }
+
         let mut host_budgets = HashMap::new();
         for (host, b) in self.host_budgets.read().await.iter() {
             host_budgets.insert(
                 host.clone(),
-                models::HostBudgetView {
-                    limit: b.limit(),
-                    in_flight: b.in_flight(),
+                {
+                    let r = b.probe_report();
+                    models::HostBudgetView {
+                        limit: b.limit(),
+                        in_flight: b.in_flight(),
+                        probe: Some(models::ProbeView {
+                            phase: r.phase.to_string(),
+                            yield_cap: r.yield_cap,
+                            probes: r.probes,
+                            ceiling: r.ceiling,
+                            max: r.max,
+                            bw_bps: r.bw_bps,
+                            history: r
+                                .history
+                                .iter()
+                                .map(|e| models::ProbeEventView {
+                                    kind: e.kind.to_string(),
+                                    from: e.from,
+                                    to: e.to,
+                                    bw_bps: e.bw_bps,
+                                })
+                                .collect(),
+                        }),
+                    }
                 },
             );
         }
@@ -645,6 +766,7 @@ impl DownloadEngine {
             active_sockets,
             speed_limit_bps: self.limiter.limit_bps(),
             settings_error: self.settings_error.clone(),
+            queue_held: self.queue_held.load(Ordering::Relaxed),
             user_speed_limit_bps: self.user_speed_limit(),
             call_mode: self.call_mode.load(Ordering::Relaxed),
             auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
@@ -971,16 +1093,26 @@ impl DownloadEngine {
     }
 
     pub async fn resume(&self, id: &str) -> Result<(), String> {
-        {
+        let requeued = {
             let mut guard = self.tasks.write().await;
-            if let Some(task) = guard.get_mut(id) {
-                if task.status == DownloadStatus::Paused || task.status == DownloadStatus::Failed {
+            match guard.get_mut(id) {
+                Some(task)
+                    if task.status == DownloadStatus::Paused
+                        || task.status == DownloadStatus::Failed =>
+                {
                     task.status = DownloadStatus::Queued;
                     task.error = None;
                     task.updated_at = Utc::now();
                     let _ = self.store.upsert(task);
+                    true
                 }
+                _ => false,
             }
+        };
+        // A held queue starts nothing on its own, but resuming a download by hand is
+        // the user saying "this one, now".
+        if requeued && self.queue_held.load(Ordering::Relaxed) {
+            return self.start_task(id).await;
         }
         self.dispatch_queued().await;
         Ok(())
@@ -1026,6 +1158,9 @@ impl DownloadEngine {
     }
 
     async fn dispatch_queued(&self) {
+        if self.queue_held.load(Ordering::Relaxed) {
+            return;
+        }
         let cfg = self.queue_config.read().await.clone();
         if !within_schedule(&cfg) {
             return;
@@ -1294,6 +1429,14 @@ impl DownloadEngine {
             None
         };
 
+        let distinct_hosts = {
+            let mut seen = HashSet::new();
+            url_pool.iter().filter_map(|u| Url::parse(u).ok())
+                .filter_map(|u| u.host_str().map(|h| h.to_string()))
+                .filter(|h| seen.insert(h.clone()))
+                .count()
+        };
+
         // One health record per distinct URL, shared by every worker, so a host
         // that just reset a connection is skipped by the other fifteen too.
         let mirror_health = Arc::new(mirrors::MirrorHealth::new(url_pool.len()));
@@ -1316,6 +1459,9 @@ impl DownloadEngine {
         let retry_budget = if url_pool.len() > 1 { 1 } else { segment::MAX_RETRIES };
 
         let mut handles = Vec::new();
+        // Shared by every worker: sixteen sockets go quiet together, and the
+        // patience for that is a property of the transfer, not of a segment.
+        let silence = std::sync::Arc::new(SilenceWatch::default());
         for i in 0..task.segments.len() {
             let client = self.client.clone();
             let urls = url_pool.clone();
@@ -1327,10 +1473,11 @@ impl DownloadEngine {
             let tok = cancel.clone();
             let pool = pool.clone();
             let health = mirror_health.clone();
+            let silence = silence.clone();
             handles.push(tokio::spawn(async move {
                 run_segment_worker(
                     client, pool, urls, health, budget, &dest, i, segs, hdrs, limiter, tok,
-                    use_range, retry_budget,
+                    silence, use_range, retry_budget,
                 )
                     .await
             }));
@@ -1359,6 +1506,23 @@ impl DownloadEngine {
         // host's probe budget.
         if task_bytes > 0 {
             budget.note_task(-(task_bytes as i64));
+        }
+
+        // Is what this budget just learned worth storing? Two ways it is not:
+        // the transfer failed — a host that blocked us mid-flight is evidence
+        // about its patience, not about its connection policy — and the bytes
+        // came from another host, which would file a mirror's verdict under the
+        // dead primary's name.
+        {
+            let served = mirror_health.served_counts();
+            let own_bytes = distinct_hosts <= 1 || served.first().copied().unwrap_or(0) > 0;
+            let clean = first_err.is_none();
+            let mut held = self.unattributable.write().await;
+            if clean && own_bytes {
+                held.remove(&task.host);
+            } else {
+                held.insert(task.host.clone());
+            }
         }
 
         let final_segs = shared_segs.read().await.clone();
@@ -1798,6 +1962,7 @@ mod tests {
             engine.set_speed_limit_bps(Some(5 * mb)).await.unwrap();
             engine.set_queue_config(queue.clone()).await.unwrap();
             engine.set_auto_call_mode(true).await.unwrap();
+            engine.set_queue_held(true).await.unwrap();
             // Forced Call Mode is a "right now" switch and is not carried over.
             engine.set_call_mode(true);
         }
@@ -1808,6 +1973,10 @@ mod tests {
         assert_eq!(snap.speed_limit_bps, Some(5 * mb), "the cap is enforced, not just remembered");
         assert_eq!(snap.queue_config, queue);
         assert!(snap.auto_call_mode);
+        assert!(
+            snap.queue_held,
+            "a held queue must not start everything on the next launch"
+        );
         assert!(!snap.call_mode);
         assert!(snap.settings_error.is_none());
 
@@ -1818,7 +1987,53 @@ mod tests {
         assert_eq!(snap.speed_limit_bps, None);
         assert_eq!(snap.queue_config, QueueConfig::default());
         assert!(!snap.auto_call_mode);
+        assert!(!snap.queue_held);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_held_queue_starts_nothing_until_released() {
+        let dir = std::env::temp_dir().join(format!("kestrem-hold-{}", Uuid::new_v4().simple()));
+        let engine = DownloadEngine::new(None, Some(dir.clone())).expect("engine init");
+        engine.set_queue_held(true).await.unwrap();
+
+        // A stream task is queued without touching the network, so the only thing
+        // that can move it out of Queued is the scheduler.
+        let task = engine
+            .add_download(AddDownloadRequest {
+                url: "https://video.example.com/watch?v=held".into(),
+                mirrors: Vec::new(),
+                destination_dir: Some(dir.clone()),
+                filename: None,
+                segments: None,
+                expected_sha256: None,
+                headers: HashMap::new(),
+                format_id: None,
+                stream: true,
+            })
+            .await
+            .expect("queued");
+        engine.dispatch_queued().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let status = |e: &DownloadEngine, id: &str| {
+            let (e, id) = (e.clone(), id.to_string());
+            async move { e.tasks.read().await.get(&id).map(|t| t.status) }
+        };
+        assert_eq!(
+            status(&engine, &task.id).await,
+            Some(DownloadStatus::Queued)
+        );
+        assert!(engine.snapshot().await.queue_held);
+
+        engine.set_queue_held(false).await.unwrap();
+        assert_ne!(
+            status(&engine, &task.id).await,
+            Some(DownloadStatus::Queued),
+            "releasing the queue starts what was waiting"
+        );
+
+        let _ = engine.remove(&task.id).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

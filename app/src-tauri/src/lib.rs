@@ -169,6 +169,11 @@ async fn set_auto_call_mode(state: State<'_, AppState>, enabled: bool) -> Result
 }
 
 #[tauri::command]
+async fn set_queue_held(state: State<'_, AppState>, held: bool) -> Result<(), String> {
+    state.engine.set_queue_held(held).await
+}
+
+#[tauri::command]
 async fn check_duplicate(
     state: State<'_, AppState>,
     url: String,
@@ -401,6 +406,7 @@ pub fn run() {
             pause_all,
             set_call_mode,
             set_auto_call_mode,
+            set_queue_held,
             set_speed_limit,
             check_duplicate,
             get_rules,
