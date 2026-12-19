@@ -548,13 +548,16 @@ Measured on the published v0.3.0 build, idle 12 s, 2026-12-19
 | What | RSS |
 | :-- | --: |
 | `kestrem-app`, the Rust process | 30 MB |
-| WebKit helpers (web content, GPU, networking) | 143 MB |
-| Everything an open window costs | 173 MB |
-| `kestrem --daemon`, headless server | **4 MB** |
+| WebKit helpers (web content, GPU, networking) | 137 MB |
+| Everything an open window costs | 167 MB |
+| `kestrem --daemon`, headless server | **13 MB** |
 
 The README used to claim "~22 MB idle RAM". Nothing produced that number and it
 is false in the only state the app is ever in, so it is gone. The daemon figure
-is the one worth quoting: a download server with its whole HTTP surface in 4 MB.
+is the one worth quoting: a download server with its whole HTTP surface in 13 MB.
+That figure was first recorded as 4 MB here, from a sample taken while the daemon
+was still starting; it does not reproduce at any settle time, and 13 MB is what
+the running process reports.
 
 Two caveats, because this is an honour-system harness: `top -l 1` reports 0 for
 processes younger than itself, so the script always samples the second iteration;

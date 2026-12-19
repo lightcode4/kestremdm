@@ -64,7 +64,7 @@
         <a href="#features">Features</a>
         <a href="#bench">Benchmarks</a>
         <a href="#cli">CLI</a>
-        <a class="btn btn-primary" href="#download" style="padding: 6px 14px; font-size: 12px; color: #09090b;">Download v0.3.0</a>
+        <a class="btn btn-primary" href="#download" style="padding: 6px 14px; font-size: 12px; color: #09090b;">Download v0.4.0</a>
       </div>
     </div>
   </header>
@@ -88,7 +88,7 @@
         macOS build is ad-hoc signed, not notarized yet — first launch needs right-click → Open.
       </p>
       <div class="meta-strip mono">
-        <span>4 MB headless daemon</span>
+        <span>13 MB headless daemon</span>
         <span>•</span>
         <span>Dynamic Work-Stealing</span>
         <span>•</span>
@@ -429,7 +429,7 @@
       <h2 style="margin-top: 48px;">What it costs to sit there</h2>
       <p class="lead">
         Throughput is half of it. The other half is what the thing costs when it is not downloading:
-        resident size from <code class="mono">bench/mem.py</code>, on the published v0.3.0 build, twelve
+        resident size from <code class="mono">bench/mem.py</code>, on the v0.4.0 build, twelve
         seconds after launch so the WebView has stopped warming up. A Tauri window on macOS is the Rust
         process plus three system WebKit helpers — and the helpers are the larger part, which is why the
         old "~22 MB" tagline is gone.
@@ -440,15 +440,17 @@
           <thead><tr><th>What</th><th>RSS</th></tr></thead>
           <tbody>
             <tr><td>kestrem-app, the Rust process</td><td class="win">30 MB</td></tr>
-            <tr><td>WebKit helpers (web content, GPU, networking)</td><td class="ceil">143 MB</td></tr>
-            <tr><td>Everything an open window costs</td><td class="ceil">173 MB</td></tr>
-            <tr><td><code class="mono">kestrem --daemon</code>, the whole HTTP server</td><td class="win">4 MB</td></tr>
+            <tr><td>WebKit helpers (web content, GPU, networking)</td><td class="ceil">137 MB</td></tr>
+            <tr><td>Everything an open window costs</td><td class="ceil">167 MB</td></tr>
+            <tr><td><code class="mono">kestrem --daemon</code>, the whole HTTP server</td><td class="win">13 MB</td></tr>
           </tbody>
         </table>
       </div>
       <p class="note">
-        Four megabytes for a download server with its entire control surface, on a NAS or a Raspberry Pi.
-        That is the number to quote. The window is 173 MB and it is mostly Apple's WebKit, not our Rust.
+        Thirteen megabytes for a download server with its entire control surface, on a NAS or a Raspberry Pi.
+        That is the number to quote. (It was first recorded as 4 MB, from a sample taken while the daemon
+        was still starting; that reading does not reproduce, and 13 MB is what the running process reports.)
+        The window is 167 MB and it is mostly Apple's WebKit, not our Rust.
         Reproduce with <code class="mono">python3 bench/mem.py</code> and close other browsers first: helpers
         are attributed by PID diff, so another WebKit app launching in the same twelve seconds lands in the
         wrong column.

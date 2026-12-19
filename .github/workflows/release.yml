@@ -175,15 +175,17 @@ jobs:
             codesign -dv "$app" 2>&1 | grep -E 'Identifier|Signature|TeamIdentifier|flags|Runtime' || true
             echo
             echo "== spctl (expected to reject until notarized)"
-            spctl_out=$(spctl -a -vvv -t exec "$app" 2>&1); spctl_rc=$?
+            spctl_rc=0
+            spctl_out=$(spctl -a -vvv -t exec "$app" 2>&1) || spctl_rc=$?
             echo "$spctl_out"
             echo "spctl exit: $spctl_rc"
             echo
             echo "== stapler"
-            xcrun stapler validate "$app" 2>&1 || true
+            stapler_out=$(xcrun stapler validate "$app" 2>&1) || true
+            echo "$stapler_out"
             echo
             echo "== sha256"
-            find . -path '*/bundle/dmg/*.dmg' -exec shasum -a 256 {} \;
+            find . -path '*/bundle/dmg/*.dmg' -exec shasum -a 256 {} \; || true
           } > "$out"
           cat "$out"
           if ! codesign --verify --deep --strict "$app" 2>/dev/null; then

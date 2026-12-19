@@ -5,7 +5,7 @@
 <h1 align="center">KestremDM</h1>
 
 <p align="center">
-  <strong>Cross-platform, Rust-powered download manager — segmented, resumable, and verified (9.4 MB `.dmg`, 6.8 MB `.msi`, 4 MB headless daemon)</strong>
+  <strong>Cross-platform, Rust-powered download manager — segmented, resumable, and verified (9.4 MB `.dmg`, 6.8 MB `.msi`, 13 MB headless daemon)</strong>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@ Most download managers are either stuck in 2005 UIs, Windows-only, ad-ridden, or
 - **Unified Protocols:** HTTP/1.1 & HTTP/2, **YouTube/HLS/DASH streams** (`yt-dlp` + `ffmpeg` with format picker pills), **Magnet links** (handed to `aria2` or `rqbit` when installed; with aria2 the row draws the real piece map read from its `bitfield`, so holes in a 50%-done torrent are visible as holes), **Batch Pattern Expander** (`img_[001-100].png`), **Webpage Site Grabber**, and **RSS Auto-Downloader**.
 - **One-Click Video Grabber:** Hover any video for a `⬇ KestremDM` button. The extension spots MP4/WebM files and HLS/DASH streams on the page (badge count + popup list) and picks the best source automatically — YouTube, Vimeo, X, TikTok and other supported sites go through `yt-dlp` for full quality with merged audio, with your cookies and referer forwarded.
 - **Browser Extension Bridge (MV3):** Authenticated localhost bridge (`127.0.0.1:9420`) forwarding cookies & headers from Chrome, Brave, Arc, and Edge—plus **Expired Link Refresh** to resume broken CDN URLs from the exact byte offset.
-- **Headless NAS / Server Daemon:** Run `kestrem --daemon --port 9421` (or Docker) and manage transfers from any browser — 4 MB resident, measured with `bench/mem.py` (the desktop window is 173 MB, almost all of it macOS WebKit).
+- **Headless NAS / Server Daemon:** Run `kestrem --daemon --port 9421` (or Docker) and manage transfers from any browser — 13 MB resident, measured with `bench/mem.py` (the desktop window is 167 MB, almost all of it macOS WebKit).
 
 ---
 
