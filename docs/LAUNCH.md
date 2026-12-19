@@ -14,10 +14,52 @@ to the release as `kestremdm-extension.zip`. Never upload a hand-built zip.
 Privacy policy for both stores: `https://lightcode4.github.io/kestremdm/privacy.html`
 (source: `docs/privacy.html`).
 
-## 2. Optional Code Signing (Settings → Secrets, then Settings → Variables)
-Add the secrets below, **then** set the repository variable `APPLE_SIGNING` to `true` so the release job exports them. Leaving the secrets in place without that variable is deliberate: an empty `APPLE_CERTIFICATE` makes the macOS bundler attempt a PKCS#12 import and fail the build (this is what broke the first v0.3.0 run).
-- **macOS:** `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`
-- **Windows:** `TAURI_SIGNING_PRIVATE_KEY` (or Azure Trusted Signing / SignPath)
+## 2. macOS signing & notarization (Settings → Secrets, then Settings → Variables)
+
+**What ships today:** ad-hoc signed. `tauri.conf.json` pins
+`bundle.macOS.signingIdentity: "-"`, so every macOS build gets a real bundle seal
+(`Contents/_CodeSignature/CodeResources`, Info.plist bound, hardened runtime on)
+without a certificate. Verified on the v0.3.0 sources: `codesign --verify --deep
+--strict` exits 0 and `spctl` reports `rejected` (exit 3) with no "damaged"
+complaint. Before this change the bundle carried only the linker's signature —
+no `_CodeSignature` at all — and `codesign --verify` failed with *"code has no
+resources but signature indicates they must be present"*, which is the state
+macOS reports as damaged.
+
+**Every release records the evidence** in `checksums-macos.txt`, attached to the
+release: the `codesign --verify` result, the CodeDirectory flags, the `spctl`
+verdict, the stapler verdict, and the `.dmg` hashes. `codesign --verify` is a
+gate — the build fails if the seal does not validate. `spctl` and `stapler` are
+not gates: while the build is unnotarized they are expected to reject.
+
+**To go to Developer ID + notarization**, add these secrets and *then* set the
+repository variable `APPLE_SIGNING` to `true`:
+
+| Secret | What it is |
+| :-- | :-- |
+| `APPLE_CERTIFICATE` | Developer ID Application `.p12`, base64: `base64 -i cert.p12 \| pbcopy` |
+| `APPLE_CERTIFICATE_PASSWORD` | password used when exporting the `.p12` |
+| `APPLE_SIGNING_IDENTITY` | `Developer ID Application: Name (TEAMID)` |
+| `APPLE_ID` | Apple ID for notarization |
+| `APPLE_PASSWORD` | an app-specific password for that Apple ID |
+| `APPLE_TEAM_ID` | 10-character team ID |
+
+The variable matters more than the secrets: with the secrets present but
+`APPLE_SIGNING` unset, nothing is exported, so the build stays ad-hoc — which is
+the safe default. The reverse (secrets absent, variable true) is what broke the
+first v0.3.0 run: an empty `APPLE_CERTIFICATE` makes the bundler try to import an
+empty PKCS#12 and die with *"Unable to decode the provided data"*.
+
+When signing is on, the workflow writes `app/src-tauri/tauri.mac-sign.json` with
+the real identity and passes it as `--config`, so the certificate overrides the
+`"-"` in the committed config by exactly one flag. After that, `checksums-macos.txt`
+should show `TeamIdentifier: <TEAMID>` and `stapler` should report a validated
+ticket — if those two lines still say `not set` and `does not have a ticket`, the
+run was ad-hoc.
+
+- **Windows:** `WINDOWS_CERTIFICATE_BASE64` + `WINDOWS_CERTIFICATE_PASSWORD` feed
+  `packaging/windows/sign.ps1`; the release job then records `Authenticode OK`
+  per artifact in `checksums-windows.csv`.
 
 ---
 

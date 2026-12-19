@@ -82,6 +82,7 @@ jobs:
       # makes the macOS bundler try to import an empty PKCS#12 and fail the whole
       # build with "Unable to decode the provided data".
       - name: Configure macOS signing
+        id: macsign
         if: matrix.platform == 'macos-latest' && vars.APPLE_SIGNING == 'true'
         run: |
           {
@@ -92,6 +93,14 @@ jobs:
             echo "APPLE_PASSWORD=${{ secrets.APPLE_PASSWORD }}"
             echo "APPLE_TEAM_ID=${{ secrets.APPLE_TEAM_ID }}"
           } >> "$GITHUB_ENV"
+          # tauri.conf.json pins signingIdentity to "-" (ad-hoc) so that an
+          # unsigned build still gets a valid bundle seal. When a real
+          # certificate is configured, override it here rather than editing the
+          # config, so the two builds differ by exactly one flag.
+          printf '{"bundle":{"macOS":{"signingIdentity":"%s"}}}' \
+            "${{ secrets.APPLE_SIGNING_IDENTITY }}" > app/src-tauri/tauri.mac-sign.json
+          cat app/src-tauri/tauri.mac-sign.json
+          echo "flag=--config src-tauri/tauri.mac-sign.json" >> "$GITHUB_OUTPUT"
 
       - name: Build Tauri bundles
         uses: tauri-apps/tauri-action@v0
@@ -106,7 +115,7 @@ jobs:
           releaseBody: 'KestremDM — segmented download manager with verified, resumable transfers. Every byte, accounted for.'
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }} ${{ steps.winsign.outputs.flag }}
+          args: ${{ matrix.args }} ${{ steps.winsign.outputs.flag }} ${{ steps.macsign.outputs.flag }}
 
       # Publish checksums so a download can be verified independently of the
       # signature. Never blocks a release; it is evidence, not a gate.
@@ -140,6 +149,56 @@ jobs:
           path: app/src-tauri/checksums-windows.csv
           if-no-files-found: ignore
 
+      # A bundle whose seal does not validate is what makes macOS say the app
+      # "is damaged" instead of offering the right-click Open path, so this one
+      # is a gate. spctl and stapler are recorded as evidence, not gates: while
+      # the build is ad-hoc signed they are expected to reject.
+      - name: Verify macOS bundle seal
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          set -uo pipefail
+          app=$(find . -name 'KestremDM.app' -type d -not -path '*/dmg/*' | head -1)
+          if [ -z "$app" ]; then echo 'no .app bundle produced'; exit 1; fi
+          out="app/src-tauri/checksums-macos.txt"
+          {
+            echo "bundle: $app"
+            echo
+            echo "== codesign --verify --deep --strict"
+            if codesign --verify --deep --strict "$app" 2>&1; then
+              echo "result: PASS"
+            else
+              echo "result: FAIL"
+            fi
+            echo
+            echo "== codesign -dv"
+            codesign -dv "$app" 2>&1 | grep -E 'Identifier|Signature|TeamIdentifier|flags|Runtime' || true
+            echo
+            echo "== spctl (expected to reject until notarized)"
+            spctl_out=$(spctl -a -vvv -t exec "$app" 2>&1); spctl_rc=$?
+            echo "$spctl_out"
+            echo "spctl exit: $spctl_rc"
+            echo
+            echo "== stapler"
+            xcrun stapler validate "$app" 2>&1 || true
+            echo
+            echo "== sha256"
+            find . -path '*/bundle/dmg/*.dmg' -exec shasum -a 256 {} \;
+          } > "$out"
+          cat "$out"
+          if ! codesign --verify --deep --strict "$app" 2>/dev/null; then
+            echo "::error::The macOS bundle seal does not validate; downloads would be reported as damaged."
+            exit 1
+          fi
+
+      - name: Upload macOS signature record
+        if: matrix.platform == 'macos-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-checksums
+          path: app/src-tauri/checksums-macos.txt
+          if-no-files-found: error
+
   package-extension:
     runs-on: ubuntu-latest
     steps:
@@ -170,6 +229,11 @@ jobs:
         with:
           name: windows-checksums
           path: checksums
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: macos-checksums
+          path: checksums
       - name: Resolve version
         id: v
         run: |
@@ -196,5 +260,8 @@ jobs:
           gh release upload "${{ steps.v.outputs.tag }}" kestremdm-extension.zip --clobber
           if [ -f checksums/checksums-windows.csv ]; then
             gh release upload "${{ steps.v.outputs.tag }}" checksums/checksums-windows.csv --clobber
+          fi
+          if [ -f checksums/checksums-macos.txt ]; then
+            gh release upload "${{ steps.v.outputs.tag }}" checksums/checksums-macos.txt --clobber
           fi
           gh release view "${{ steps.v.outputs.tag }}" --json assets --jq '.assets[].name'

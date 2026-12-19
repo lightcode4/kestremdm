@@ -43,6 +43,14 @@ brew install --cask lightcode4/tap/kestremdm
 ```
 Or download the `.dmg` (Apple Silicon & Intel) from [GitHub Releases](https://github.com/lightcode4/kestremdm/releases/latest).
 
+> **First launch:** the build is ad-hoc signed, not yet Developer ID signed or
+> notarized, so macOS will say it cannot verify the developer. Right-click
+> KestremDM in Applications → **Open** → **Open**, or clear the quarantine flag
+> once: `xattr -dr com.apple.quarantine /Applications/KestremDM.app`. The bundle
+> seal itself is valid (`codesign --verify --deep --strict` passes, checked in CI
+> on every release), so this is the ordinary unidentified-developer prompt, not a
+> damaged download.
+
 ### Windows
 Download the `.msi` or `.exe` installer from [GitHub Releases](https://github.com/lightcode4/kestremdm/releases/latest).
 
