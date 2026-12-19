@@ -10,7 +10,7 @@ InstallModes:
   - silent
   - silentWithProgress
 UpgradeBehavior: install
-ReleaseDate: 2026-12-19
+ReleaseDate: "2026-12-19"
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/lightcode4/kestremdm/releases/download/v0.3.0/KestremDM_0.3.0_x64-setup.exe

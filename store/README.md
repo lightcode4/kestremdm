@@ -98,7 +98,9 @@ README says too.
 
 Opened as **PR microsoft/winget-pkgs#511778** on 2026-12-19.
 
-Manifests live in `packaging/winget/manifests/l/lightcode4/kestremdm/0.3.0/`
+Manifests live in `packaging/winget/manifests/l/LightCode4/KestremDM/0.3.0/` — the
+folder case must match `PackageIdentifier` exactly or validation fails on the path,
+not on the content.
 and are copied verbatim into the PR branch. Notes for the next version:
 
 - Bump all three files (`version`, `installer`, `locale`), not just one.
