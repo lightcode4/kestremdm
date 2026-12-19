@@ -33,6 +33,42 @@ async fn probe_stream(
     state.engine.probe_stream(&url).await
 }
 
+/// Free and total space on the volume a download would land on.
+///
+/// The path may not exist yet (a routing rule can point at a folder the user has
+/// not created), so it walks up to the first ancestor that does before asking.
+#[derive(serde::Serialize)]
+struct DiskUsage {
+    free: u64,
+    total: u64,
+    path: String,
+}
+
+#[tauri::command]
+fn disk_usage(path: Option<String>) -> Result<DiskUsage, String> {
+    let wanted = match path {
+        Some(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => dirs::download_dir().ok_or("No download directory on this system")?,
+    };
+    let mut probe = wanted.clone();
+    loop {
+        if probe.exists() {
+            break;
+        }
+        match probe.parent() {
+            Some(parent) => probe = parent.to_path_buf(),
+            None => return Err(format!("No existing folder above {}", wanted.display())),
+        }
+    }
+    let free = fs2::available_space(&probe).map_err(|e| format!("Space check failed: {e}"))?;
+    let total = fs2::total_space(&probe).map_err(|e| format!("Capacity check failed: {e}"))?;
+    Ok(DiskUsage {
+        free,
+        total,
+        path: wanted.to_string_lossy().into_owned(),
+    })
+}
+
 #[tauri::command]
 fn get_sidecar_status(state: State<'_, AppState>) -> SidecarStatus {
     state.engine.sidecar_status()
@@ -396,6 +432,7 @@ pub fn run() {
             probe_url,
             probe_stream,
             get_sidecar_status,
+            disk_usage,
             add_download,
             pause_download,
             resume_download,

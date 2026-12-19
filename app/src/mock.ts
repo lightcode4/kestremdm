@@ -7,6 +7,7 @@
 import type { Diagnosis, DownloadTask, SegmentState, TelemetrySnapshot } from './types';
 
 const MiB = 1024 * 1024;
+const GiB = 1024 * MiB;
 
 function segments(count: number, size: number, done: number, opts: { stolen?: number[]; retries?: Record<number, number> } = {}) {
   const per = Math.floor(size / count);
@@ -234,8 +235,37 @@ function snapshot(wander = 1): TelemetrySnapshot {
     downloads: [...tasks],
     diagnoses: { t1: diagnosis, t2: diagnosis, t3: diagnosis, t4: diagnosis },
     hostBudgets: {
-      'cdn.example.org': { limit: 12, inFlight: 12 },
-      'slow.example.com': { limit: 4, inFlight: 0 },
+      'cdn.example.org': {
+        limit: 12,
+        inFlight: 12,
+        probe: {
+          phase: 'baseline',
+          yieldCap: 0,
+          probes: 2,
+          ceiling: 12,
+          max: 64,
+          bwBps: 12.6 * MiB,
+          history: [
+            { kind: 'engage', from: 24, to: 12, bwBps: 0 },
+            { kind: 'keep', from: 24, to: 12, bwBps: 12.1 * MiB },
+            { kind: 'engage', from: 12, to: 6, bwBps: 0 },
+            { kind: 'revert', from: 6, to: 12, bwBps: 7.4 * MiB },
+          ],
+        },
+      },
+      'slow.example.com': {
+        limit: 4,
+        inFlight: 0,
+        probe: {
+          phase: 'trusted',
+          yieldCap: 0,
+          probes: 0,
+          ceiling: 4,
+          max: 64,
+          bwBps: 0,
+          history: [{ kind: 'keep', from: 8, to: 4, bwBps: 8.8 * MiB }],
+        },
+      },
     },
   };
 }
@@ -282,6 +312,9 @@ export function installMockBridge() {
         return args?.handler ?? 1;
       }
       if (cmd === 'plugin:event|unlisten') return null;
+      if (cmd === 'disk_usage') {
+        return { free: 512 * GiB - 178 * GiB, total: 512 * GiB, path: '/Users/you/Downloads' };
+      }
       if (cmd === 'check_update') return { currentVersion: '0.3.0', latestVersion: '0.3.0', updateAvailable: false, releaseUrl: '' };
       if (cmd === 'check_duplicate') return null;
       if (cmd === 'probe_url')
@@ -294,7 +327,47 @@ export function installMockBridge() {
           contentType: 'application/octet-stream',
           isStream: false,
         };
-      if (cmd === 'expand_batch') return [String(args?.input ?? '')];
+      if (cmd === 'expand_batch') {
+        // Same shape as the engine: one link per line, [001-120] counts up with its padding.
+        const out: string[] = [];
+        for (const line of String(args?.input ?? '').split('\n').map((l) => l.trim()).filter(Boolean)) {
+          const m = line.match(/\[(\d+)-(\d+)\]/);
+          if (!m) {
+            out.push(line);
+            continue;
+          }
+          const [from, to] = [Number(m[1]), Number(m[2])];
+          for (let n = from; n <= Math.min(to, from + 499); n++) out.push(line.replace(m[0], String(n).padStart(m[1].length, '0')));
+        }
+        return out;
+      }
+      if (cmd === 'grab_page_links') {
+        await new Promise((r) => setTimeout(r, 600));
+        const base = 'https://releases.example.com/v2/';
+        return [
+          ['kestrem-2.0-arm64.dmg', 'dmg', 'Apps'],
+          ['kestrem-2.0-x64.msi', 'msi', 'Apps'],
+          ['kestrem-2.0.tar.gz', 'gz', 'Archives'],
+          ['release-notes.pdf', 'pdf', 'Documents'],
+          ['demo-1080p.mp4', 'mp4', 'Video'],
+          ['SHA256SUMS', '', 'Other'],
+        ].map(([filename, extension, category]) => ({ url: base + filename, filename, extension, category }));
+      }
+      if (cmd === 'probe_stream') {
+        await new Promise((r) => setTimeout(r, 500));
+        return {
+          url: args?.url,
+          title: 'Launch day keynote: full recap',
+          host: 'youtube.com',
+          durationSecs: 2843,
+          formats: [
+            { formatId: '401', label: '2160p', ext: 'mp4', resolution: '3840x2160', filesizeApprox: 3.1 * 1024 * MiB },
+            { formatId: '137', label: '1080p', ext: 'mp4', resolution: '1920x1080', filesizeApprox: 940 * MiB },
+            { formatId: '136', label: '720p', ext: 'mp4', resolution: '1280x720', filesizeApprox: 410 * MiB },
+            { formatId: '140', label: 'Audio only', ext: 'm4a', resolution: null, filesizeApprox: 44 * MiB },
+          ],
+        };
+      }
       const byId = (id: unknown) => tasks.find((t) => t.id === id);
       if (cmd === 'pause_download') {
         const t = byId(args?.id);

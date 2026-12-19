@@ -92,6 +92,15 @@ export interface UpdateCheckResult {
   releaseUrl: string;
 }
 
+export interface DiskUsage {
+  /** Bytes the volume will still accept. */
+  free: number;
+  /** Bytes the volume holds in total. */
+  total: number;
+  /** The folder the numbers describe (the download root or a rule's destination). */
+  path: string;
+}
+
 export interface QueueConfig {
   maxConcurrentDownloads: number;
   maxPerHost: number;

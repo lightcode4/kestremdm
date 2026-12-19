@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
-import type { DownloadStatus, DownloadTask, TelemetrySnapshot } from './types';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type JSX, type ReactNode } from 'react';
+import type { DiskUsage, DownloadStatus, DownloadTask, TelemetrySnapshot } from './types';
 import { formatBytes, formatEta, formatSpeed, progressPct } from './format';
 import {
   KINDS,
@@ -37,6 +37,8 @@ export function isDownloadLink(text: string): boolean {
 
 interface Props {
   snapshot: TelemetrySnapshot;
+  /** Free/total space on the download volume; null until the first read lands. */
+  disk?: DiskUsage | null;
   /** Downloads still on screen: anything waiting out its undo window is already gone. */
   downloads: DownloadTask[];
   theme: Theme;
@@ -354,6 +356,29 @@ export default function MainView(p: Props) {
           ))}
         </nav>
 
+        {p.disk && p.disk.total > 0 && (
+          <div
+            className="pu-disk"
+            data-low={bytesLeft > p.disk.free || undefined}
+            title={`${p.disk.path} · ${formatBytes(p.disk.free)} free of ${formatBytes(p.disk.total)}`}
+          >
+            <div className="pu-rail-label">Disk</div>
+            <p className="pu-disk-line">
+              <b>{formatBytes(p.disk.free)}</b> free
+            </p>
+            <p className="pu-disk-total">of {formatBytes(p.disk.total)}</p>
+            <div className="pu-disk-bar" aria-hidden="true">
+              <i style={{ width: `${Math.min(100, ((p.disk.total - p.disk.free) / p.disk.total) * 100)}%` }} />
+            </div>
+            {bytesLeft > 0 && (
+              <p className="pu-disk-need" data-over={bytesLeft > p.disk.free || undefined}>
+                {bytesLeft > p.disk.free
+                  ? `Not enough room for the remaining ${formatBytes(bytesLeft)}`
+                  : `${formatBytes(bytesLeft)} still to fetch`}
+              </p>
+            )}
+          </div>
+        )}
         <div className="pu-queue" data-held={held || undefined}>
           <div className="pu-queue-head">
             <span className="pu-rail-label" id="pu-hold-label">Queue</span>
@@ -471,9 +496,10 @@ export default function MainView(p: Props) {
                   </small>
                 </div>
               )}
-              {g.rows.map((d) => (
+              {g.rows.map((d, k) => (
             <Row
               key={d.id}
+              order={k}
               task={d}
               line={queueLine[d.id]}
               selected={current?.id === d.id}
@@ -543,6 +569,8 @@ function metaLine(d: DownloadTask): string {
 
 function Row(props: {
   task: DownloadTask;
+  /** Position in its group, so rows arriving together come in one after another. */
+  order: number;
   /** Where a queued download stands: "Next", "3rd in line", "Starts 01:00". */
   line?: string;
   selected: boolean;
@@ -566,6 +594,7 @@ function Row(props: {
       aria-selected={props.selected}
       data-status={d.status}
       data-ribbon={ribbon || undefined}
+      style={{ '--k': Math.min(props.order, 14) } as CSSProperties}
       onClick={props.onSelect}
       onDoubleClick={props.onPrimary}
     >

@@ -18,3 +18,4 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 dirs.workspace = true
+fs2 = "0.4"
