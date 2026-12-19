@@ -6,8 +6,8 @@
 - **Chrome Web Store:** Upload `kestremdm-extension.zip` (build it with `cd extension && zip -r ../kestremdm-extension.zip .`; the release workflow starts attaching it from v0.3.0) at `https://chrome.google.com/webstore/devconsole`.
 - **Firefox Add-ons (AMO):** Upload `kestremdm-extension.zip` at `https://addons.mozilla.org/developers/`.
 
-## 2. Optional Code Signing Secrets (GitHub Repo → Settings → Secrets)
-Add these secrets to enable zero-warning signed installers automatically in `.github/workflows/release.yml`:
+## 2. Optional Code Signing (Settings → Secrets, then Settings → Variables)
+Add the secrets below, **then** set the repository variable `APPLE_SIGNING` to `true` so the release job exports them. Leaving the secrets in place without that variable is deliberate: an empty `APPLE_CERTIFICATE` makes the macOS bundler attempt a PKCS#12 import and fail the build (this is what broke the first v0.3.0 run).
 - **macOS:** `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`
 - **Windows:** `TAURI_SIGNING_PRIVATE_KEY` (or Azure Trusted Signing / SignPath)
 
@@ -16,7 +16,7 @@ Add these secrets to enable zero-warning signed installers automatically in `.gi
 ## 3. Ready-to-Post Launch Copy
 
 ### Hacker News (Show HN)
-**Title:** `Show HN: KestremDM – A 9 MB Rust + Tauri download manager with work-stealing`
+**Title:** `Show HN: KestremDM – A 9.4 MB Rust + Tauri download manager with work-stealing`
 
 **Body:**
 > Hi HN! I built **KestremDM** because most download managers are either Windows-only, stuck in 2005 UIs, ad-ridden, or ship 250 MB Electron bundles just to sit in the menubar.
@@ -33,4 +33,4 @@ Add these secrets to enable zero-warning signed installers automatically in `.gi
 > Would love feedback on the work-stealing engine, UI density, or features you miss from IDM/JDownloader/aria2!
 
 ### Reddit (`r/rust`, `r/macapps`, `r/software`)
-**Title:** `I built KestremDM — a fast, open-source Rust + Tauri v2 download manager with dynamic work-stealing, Auto Call Mode, and a 9 MB installer`
+**Title:** `I built KestremDM — a fast, open-source Rust + Tauri v2 download manager with dynamic work-stealing, Auto Call Mode, and a 9.4 MB installer`

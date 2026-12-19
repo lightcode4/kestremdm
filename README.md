@@ -5,7 +5,7 @@
 <h1 align="center">KestremDM</h1>
 
 <p align="center">
-  <strong>Cross-platform, Rust-powered download manager — segmented, resumable, and verified (9.1 MB `.dmg`, 6.3 MB `.msi`)</strong>
+  <strong>Cross-platform, Rust-powered download manager — segmented, resumable, and verified (9.4 MB `.dmg`, 6.8 MB `.msi`)</strong>
 </p>
 
 <p align="center">
@@ -56,8 +56,8 @@ docker compose up -d
 ```
 
 ### Browser Extension (Chrome / Brave / Arc / Edge)
-1. Grab the `extension/` folder from this repo (the release workflow also attaches `kestremdm-extension.zip` — but only from the next release onward; the current v0.2.0 assets do not include it).
-2. Open `chrome://extensions` → enable **Developer mode** → **Load unpacked** → pick that folder.
+1. Download `kestremdm-extension.zip` (45 KB) from [GitHub Releases](https://github.com/lightcode4/kestremdm/releases/latest) and unzip it — or point **Load unpacked** straight at the `extension/` folder in this repo.
+2. Open `chrome://extensions` → enable **Developer mode** → **Load unpacked** → pick the unzipped folder.
 3. Open KestremDM once. The extension pairs with the app automatically — no token to paste.
    (Fallback: click **Copy Ext Token** in KestremDM's sidebar and paste it under **Manual pairing** in the extension popup.)
 
