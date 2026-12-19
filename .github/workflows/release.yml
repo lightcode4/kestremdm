@@ -142,3 +142,48 @@ jobs:
         with:
           name: kestremdm-extension
           path: kestremdm-extension.zip
+
+  # tauri-action only uploads what Tauri bundles. The extension zip, the Windows
+  # checksum manifest and the release notes have to be attached afterwards,
+  # otherwise the README tells people to download a file that is not there.
+  attach-extras:
+    needs: [build-desktop, package-extension]
+    if: always() && needs.build-desktop.result == 'success' && needs.package-extension.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kestremdm-extension
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-checksums
+          path: checksums
+      - name: Resolve version
+        id: v
+        run: |
+          tag="${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+          if [ -z "$tag" ]; then
+            tag="v$(node -p "require('./app/package.json').version")"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Wait for the draft release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in $(seq 1 60); do
+            if gh release view "${{ steps.v.outputs.tag }}" >/dev/null 2>&1; then
+              echo "draft ${{ steps.v.outputs.tag }} is up"; exit 0
+            fi
+            sleep 5
+          done
+          echo "release never appeared"; exit 1
+      - name: Attach extension zip and checksums
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ steps.v.outputs.tag }}" kestremdm-extension.zip --clobber
+          if [ -f checksums/checksums-windows.csv ]; then
+            gh release upload "${{ steps.v.outputs.tag }}" checksums/checksums-windows.csv --clobber
+          fi
+          gh release view "${{ steps.v.outputs.tag }}" --json assets --jq '.assets[].name'

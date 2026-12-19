@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>KestremDM — Fast, Resumable, Verified Download Manager</title>
-  <meta name="description" content="Cross-platform, Rust-powered Internet Download Manager with dynamic work-stealing, Call Mode throttling, smart routing pipelines, streams, and BitTorrent." />
+  <meta name="description" content="Cross-platform, Rust-powered Internet Download Manager with dynamic work-stealing, Call Mode throttling, smart routing pipelines, streams, and magnet links." />
   <style>
     :root { --bg: #09090b; --card: #111114; --border: #27272a; --cyan: #22d3ee; --amber: #f59e0b; --emerald: #34d399; --text: #f4f4f5; --muted: #a1a1aa; }
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -50,6 +50,7 @@
     td.win { color: var(--emerald); font-weight: 600; }
     td.ceil { color: var(--muted); }
     .note { color: #71717a; font-size: 12px; margin-top: 12px; max-width: 720px; }
+    .deps { margin: -44px 0 72px; max-width: 820px; line-height: 1.65; }
   </style>
 </head>
 <body>
@@ -63,7 +64,7 @@
         <a href="#features">Features</a>
         <a href="#bench">Benchmarks</a>
         <a href="#cli">CLI</a>
-        <a class="btn btn-primary" href="#download" style="padding: 6px 14px; font-size: 12px;">Download v0.3.0</a>
+        <a class="btn btn-primary" href="#download" style="padding: 6px 14px; font-size: 12px;">Download v0.2.0</a>
       </div>
     </div>
   </header>
@@ -74,16 +75,17 @@
       <h1>Every byte, <span class="grad">accounted for</span>.</h1>
       <p class="subtitle">
         A cross-platform download manager built in Rust: dynamic work-stealing segments, verified
-        resumable transfers, pre-flight server probes, and BitTorrent — in a ~15 MB native app.
+        resumable transfers, pre-flight server probes, and magnet links — in a 9 MB native app
+        with no Electron underneath.
       </p>
       <div id="download" class="cta-row">
-        <a class="btn btn-primary" href="https://github.com/lightcode4/kestremdm/releases/latest">Download for macOS (.dmg)</a>
-        <a class="btn btn-ghost" href="https://github.com/lightcode4/kestremdm/releases/latest">Windows (.msi)</a>
-        <a class="btn btn-ghost" href="https://github.com/lightcode4/kestremdm/releases/latest">Linux (.AppImage)</a>
-        <a class="btn btn-ghost" href="https://github.com/lightcode4/kestremdm/releases/latest">Browser Extension</a>
+        <a class="btn btn-primary" href="https://github.com/lightcode4/kestremdm/releases/latest">macOS · .dmg · 9.1 MB</a>
+        <a class="btn btn-ghost" href="https://github.com/lightcode4/kestremdm/releases/latest">Windows · .msi · 6.3 MB</a>
+        <a class="btn btn-ghost" href="https://github.com/lightcode4/kestremdm/releases/latest">Linux · .AppImage · 86 MB</a>
+        <a class="btn btn-ghost" href="https://github.com/lightcode4/kestremdm/tree/main/extension">Extension · load unpacked</a>
       </div>
       <div class="meta-strip mono">
-        <span>~22 MB Idle RAM</span>
+        <span>9.1 MB .dmg</span>
         <span>•</span>
         <span>Dynamic Work-Stealing</span>
         <span>•</span>
@@ -111,14 +113,22 @@
         <p>Route installers, ISOs, videos, and papers into folders automatically—then auto-extract archives, verify SHA-256, and run custom post-download hooks.</p>
       </div>
       <div class="card">
-        <h3>Streams & BitTorrent <span class="tag mono">UNIFIED</span></h3>
-        <p>Probe YouTube/HLS/DASH streams with clickable quality pills via <code>yt-dlp</code> + <code>ffmpeg</code>, and queue Magnet links with live piece maps.</p>
+        <h3>Streams & Magnet Links <span class="tag mono">UNIFIED</span></h3>
+        <p>Probe YouTube/HLS/DASH streams with clickable quality pills via <code>yt-dlp</code> + <code>ffmpeg</code>. Magnet links go to <code>aria2</code> or <code>rqbit</code> when one is installed, with live bytes, speed and peers in the same row as every other transfer.</p>
       </div>
       <div class="card">
         <h3>Browser Bridge & Expired Links <span class="tag mono">MV3</span></h3>
         <p>Authenticated localhost bridge forwards cookies & headers from Chrome/Brave/Arc. If a signed CDN link expires mid-download, paste a fresh URL and resume at the exact byte offset.</p>
       </div>
     </section>
+
+    <p class="note deps">
+      <strong style="color:#d4d4d8">What needs something else installed.</strong>
+      Streams need <code class="mono">yt-dlp</code> + <code class="mono">ffmpeg</code>; magnet links need
+      <code class="mono">aria2</code> or <code class="mono">rqbit</code> (with neither present the row says so
+      instead of spinning); the companion extension is loaded unpacked in Chrome / Brave / Arc / Edge.
+      HTTP/1.1, HTTP/2, mirrors, resume, verification and the routing pipelines are all inside the binary.
+    </p>
 
     <section id="bench" class="bench">
       <h2>Measured, not claimed</h2>

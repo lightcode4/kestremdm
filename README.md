@@ -5,7 +5,7 @@
 <h1 align="center">KestremDM</h1>
 
 <p align="center">
-  <strong>Cross-platform, Rust-powered download manager — segmented, resumable, and verified (~8.5 MB installer, ~22 MB idle RAM)</strong>
+  <strong>Cross-platform, Rust-powered download manager — segmented, resumable, and verified (9.1 MB `.dmg`, 6.3 MB `.msi`)</strong>
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@ Most download managers are either stuck in 2005 UIs, Windows-only, ad-ridden, or
 - **Live Transfer Inspector + `⌘K` Command Palette:** 60-second throughput graph, per-segment chunk heatmap with live work-steal attribution (amber), pre-flight probe that reports real size / content-type / resumability *before* you commit, global `⌘V` paste, drag-and-drop capture, duplicate detection, and `ON DISK` / `MOVED` tracking.
 - **Call Mode — `OFF → AUTO → FORCE`:** One control, three states. **FORCE** caps to 15 MB/s immediately; **AUTO** arms detection so Zoom, FaceTime, Discord, Teams, or Webex throttles you only while a call is actually live. Your own bandwidth cap survives Call Mode.
 - **Smart Auto-Routing & Pipelines:** Route files by extension/domain (`Installers`, `Archives`, `Videos`, `Documents`, `ISOs`), auto-extract archives, and run custom post-download shell hooks.
-- **Unified Protocols:** HTTP/1.1 & HTTP/2, **YouTube/HLS/DASH streams** (`yt-dlp` + `ffmpeg` with format picker pills), **BitTorrent / Magnet links**, **Batch Pattern Expander** (`img_[001-100].png`), **Webpage Site Grabber**, and **RSS Auto-Downloader**.
+- **Unified Protocols:** HTTP/1.1 & HTTP/2, **YouTube/HLS/DASH streams** (`yt-dlp` + `ffmpeg` with format picker pills), **Magnet links** (handed to `aria2` or `rqbit` when installed — live bytes, speed and peers; no piece map yet), **Batch Pattern Expander** (`img_[001-100].png`), **Webpage Site Grabber**, and **RSS Auto-Downloader**.
 - **One-Click Video Grabber:** Hover any video for a `⬇ KestremDM` button. The extension spots MP4/WebM files and HLS/DASH streams on the page (badge count + popup list) and picks the best source automatically — YouTube, Vimeo, X, TikTok and other supported sites go through `yt-dlp` for full quality with merged audio, with your cookies and referer forwarded.
 - **Browser Extension Bridge (MV3):** Authenticated localhost bridge (`127.0.0.1:9420`) forwarding cookies & headers from Chrome, Brave, Arc, and Edge—plus **Expired Link Refresh** to resume broken CDN URLs from the exact byte offset.
 - **Headless NAS / Server Daemon:** Run `kestrem --daemon --port 9421` (or Docker) and manage transfers from any browser.
@@ -56,8 +56,8 @@ docker compose up -d
 ```
 
 ### Browser Extension (Chrome / Brave / Arc / Edge)
-1. Download `kestremdm-extension.zip` from [GitHub Releases](https://github.com/lightcode4/kestremdm/releases/latest) and unzip it (or use the `extension/` folder).
-2. Open `chrome://extensions` → enable **Developer mode** → **Load unpacked**.
+1. Grab the `extension/` folder from this repo (the release workflow also attaches `kestremdm-extension.zip` — but only from the next release onward; the current v0.2.0 assets do not include it).
+2. Open `chrome://extensions` → enable **Developer mode** → **Load unpacked** → pick that folder.
 3. Open KestremDM once. The extension pairs with the app automatically — no token to paste.
    (Fallback: click **Copy Ext Token** in KestremDM's sidebar and paste it under **Manual pairing** in the extension popup.)
 
