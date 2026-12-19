@@ -3,11 +3,11 @@ use crate::models::{SegmentState, UrlProbeResult};
 use crate::stream::is_stream_url;
 use crate::throttle::BandwidthLimiter;
 use futures_util::StreamExt;
-use reqwest::Client;
 use reqwest::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap,
-    HeaderName, HeaderValue, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION,
+    CONTENT_LENGTH, CONTENT_TYPE, RANGE,
 };
+use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
@@ -106,12 +106,34 @@ impl SilenceWatch {
             // them as a new round burned the whole allowance in 160 s, which is
             // shorter than the penalty it is meant to outlast.
             if now < t {
-                return self.rounds.load(std::sync::atomic::Ordering::Relaxed).max(1);
+                return self
+                    .rounds
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .max(1);
             }
         }
-        let round = self.rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let round = self
+            .rounds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         *next = Some(now + wait_for(round));
         round
+    }
+
+    /// A byte arrived, so the outage is over: forget the rounds.
+    ///
+    /// Without this the backoff keeps growing past the outage it was waiting out.
+    /// Measured on a host that went quiet at 8 MB of a 32 MB file and came back
+    /// after ten seconds: the round counter had reached the four-second sleeps by
+    /// then, so the pool sat idle for another four seconds after service had
+    /// resumed and the transfer finished 4.2 s behind aria2 (15.4 s against
+    /// 11.2 s). Bytes arriving is proof the punishment is over; waiting out a
+    /// sleep that was sized for a dying host is not patience, it is idleness.
+    pub fn answered(&self) {
+        if self.rounds.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            self.rounds.store(0, std::sync::atomic::Ordering::Relaxed);
+            *self.next_at.lock().unwrap() = None;
+        }
     }
 }
 
@@ -327,8 +349,22 @@ async fn probe_with_retries(
         .await;
         match ranged {
             Ok(Ok(r)) => return Ok(r),
+            // A connection that is refused, reset, or cannot be resolved is an
+            // answer, and a fast one. Retrying it buys nothing and costs a
+            // download: a dead primary URL behind a working mirror spent three
+            // seconds on sleeps between attempts it was never going to pass, and
+            // the mirror row went from 1.93 s to 4.96 s because of it. Only
+            // silence is worth asking about twice.
+            Ok(Err(e)) if e.is_connect() => {
+                return Err(format!("Network probe failed: {e}"));
+            }
             Ok(Err(e)) => last = format!("Network probe failed: {e}"),
-            Err(_) => last = format!("Network probe failed: no answer in {}s", PROBE_TIMEOUT.as_secs()),
+            Err(_) => {
+                last = format!(
+                    "Network probe failed: no answer in {}s",
+                    PROBE_TIMEOUT.as_secs()
+                )
+            }
         }
     }
     Err(last)
@@ -562,6 +598,7 @@ pub async fn run_segment_worker(
             budget.clone(),
             pool.as_ref().zip(socket).map(|(p, i)| (p.clone(), i)),
             rank,
+            silence.clone(),
         )
         .await;
         drop(permit);
@@ -699,6 +736,7 @@ async fn download_segment(
     budget: Arc<crate::hostbudget::HostBudget>,
     socket: Option<(Arc<crate::connpool::ConnPool>, usize)>,
     rank: u32,
+    silence: Arc<SilenceWatch>,
 ) -> Result<(), String> {
     loop {
         if cancel.is_cancelled() {
@@ -950,6 +988,11 @@ async fn download_segment(
                     hasher.update(write_slice);
 
                     let n = write_slice.len() as u64;
+                    if local_downloaded == 0 {
+                        // First bytes of this attempt: whatever silence was being
+                        // waited out is over.
+                        silence.answered();
+                    }
                     local_downloaded += n;
                     window_bytes += n;
                     budget.note_bytes(n);

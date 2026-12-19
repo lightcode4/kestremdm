@@ -18,6 +18,8 @@ python3 bench/run.py --scenario mirror
 python3 bench/run.py --scenario tamper
 python3 bench/run.py --scenario h2cap         # h2 with eight sessions per address
 python3 bench/run.py --scenario connections   # four downloads, per-IP ceilings
+python3 bench/run.py --scenario hostile       # the host goes silent, then maybe stays that way
+python3 bench/run.py --scenario recover       # it comes back: does the pool come back too
 ```
 
 Results land in `bench/results/latest.md` and a timestamped JSON next to it.
@@ -309,12 +311,14 @@ edges. Same origin, but the silence never lifts:
 
 | tool | gave up after (s) | left behind |
 | --- | --- | --- |
-| kestrem | 379.1 | file and segment offsets kept — resumes |
+| kestrem | 363.6 | file and segment offsets kept — resumes |
 | aria2c -x16 -s16 | 300.9 | partial file deleted |
 | curl x16 | 420.2 | partial bytes kept, no offsets |
 
 `kestrem`'s patience is twelve rounds, doubling from 600 ms to a 45 s cap, which
-comes to about six minutes including detection — sized against the roughly five
+comes to about six minutes including detection (363.6 s this run, 379.1 s the
+previous one: the rounds are shared and the exact point where the last one
+expires moves with the socket timing) — sized against the roughly five
 minutes `proof.ovh.net` ignored the address, not against a feeling. A host that
 comes back inside that window is a slow download; one that does not produces
 `host stopped answering and did not recover` and a file the next run can
@@ -336,6 +340,12 @@ never writes a byte:
 | time to an answer | never | 57.7 s |
 | what the user is told | nothing | `Network probe failed: no answer in 12s` |
 
+Those attempts are for silence only. A connection that is refused, reset, or
+cannot be resolved is an answer, and a fast one, so it is not asked again: a dead
+primary URL behind a working mirror was paying three seconds of sleeps between
+attempts it could never pass, and that row went from 1.93 s to 4.96 s until the
+retry learned the difference between "said no" and "said nothing".
+
 A healthy origin is unaffected: probe plus 16 MB still starts in under a second.
 The trade is deliberate — the probe gets less patience than the transfer, because
 a first byte that never arrives is better spent starting late than waited for
@@ -348,6 +358,48 @@ the way the OVH `per_conn / 64` verdict did. And a probe that fails teaches the
 budget nothing either: the transfer aborts before a budget exists, so the next
 attempt starts at sixteen again. Making "this host would not answer" a stored
 fact is the same poisoning question as above, and it is not settled here.
+
+**recover** — the other half of a silence. Halving the pool when a host goes
+quiet is right; keeping it small after the host comes back is not, and nothing
+in the transfer asks for more sockets while the smaller pool is already carrying
+what is left. Two defects sat behind that sentence.
+
+The first was compounding. A silence that outlasts a retry cycle was counted
+again: sixteen came down to eight when the first read deadline expired, then
+eight to four on the next attempt, so a long outage left the transfer paying for
+its tail at a quarter of the pool. Now one outage halves once, and an outage only
+ends when bytes arrive — the one thing a dead host cannot fake.
+
+The second was that the ceiling never came back. It could not be a timer: after a
+silence the pool sits *below* its shrunken limit (workers park their sockets and
+return their permits), so the branch that grows a pool never runs, and a
+`recover_at` checked there is dead code — tried, measured, and it never fired once.
+Recovery now hangs off the per-chunk path instead: the first bytes that arrive
+after a two-second cooldown restore the ceiling, and it doubles again every four
+seconds while bytes keep coming, so the pool climbs back exactly as fast as the
+host proves it can carry it.
+
+Same origin, two outage lengths, 32 MB file, silence after a quarter of it:
+
+| outage | done in (s) | before | ideal |
+| --- | --- | --- | --- |
+| 10 s | 14.07 | 15.43 | 14.0 |
+| 20 s | 24.06 | 30.12 | 24.0 |
+
+`ideal` is window + the second before the cutoff + the remaining 24 MB at sixteen
+sockets; both rows land on it. The ten-second row is the one that shows the fix
+costs nothing where there was nothing to fix: that outage ends before the smaller
+pool has time to matter, and 1.4 s of the previous time was the second halving,
+not the window. Both runs verified the hash, so this is a rate difference, not a
+correctness one.
+
+There is no aria2 column here, and that is deliberate. This origin pays a socket
+that sat through a stall the whole stall's worth of rate budget, so a client that
+keeps its stalled sockets open gets a free burst afterwards and one that retires
+them pays the real per-connection rate. That is an artifact of the harness, not of
+recovery, and a cross-tool column would flatter whichever client it happened to
+suit. The honest comparison is the same client before and after, which is what the
+middle two columns are.
 
 The read deadlines cost something: sixteen connections against the token bucket
 went from 4.68 s to 4.94 s when every body read became interruptible. That is

@@ -1400,6 +1400,66 @@ def run_hostile_scenario(size_mb, per_conn, latency, timeout, reps=1):
     }
 
 
+def run_recover_scenario(size_mb, per_conn, latency, timeout, reps=1):
+    """The host comes back: does the pool still know how to use it?
+
+    The hostile scenario established that a client survives a silence. This one
+    asks the other half of the question. A silence halves the pool, correctly —
+    but the halving has to end when the host starts answering again, and nothing
+    in the transfer asks for more sockets while the remnants of the pool are
+    already enough to carry them. So the halved ceiling silently became the
+    transfer's ceiling, and the rest of the file was paid for at half the rate.
+
+    Two windows, because the defect only shows when the outage outlasts the
+    remaining work by enough for the tail to be the tail: ten seconds is a
+    hiccup the shrink barely touches, twenty seconds is where the difference is.
+    """
+    windows = [10.0, 20.0]
+    rows = []
+    global TRACE_SILENCE
+    for window in windows:
+        # kestrem only, and deliberately: this origin credits a socket that sat
+        # through the stall with the whole stall's worth of rate budget, so a
+        # client that keeps its stalled sockets open gets a free burst and a
+        # client that retires them pays the real per-connection rate. That is a
+        # property of the harness, not of recovery, and a cross-tool column here
+        # would flatter whichever client it happened to suit.
+        for label, run in (("kestrem", run_kestrem),):
+            times = []
+            for rep in range(reps):
+                with Origin(size_mb, per_conn, latency, False, cutoff_mb=size_mb * 0.25,
+                            cutoff_secs=window) as origin:
+                    workdir = TMP_ROOT / f"recover-{label.replace(' ', '-')}-{window:g}-{rep}"
+                    shutil.rmtree(workdir, ignore_errors=True)
+                    TRACE_SILENCE = label == "kestrem"
+                    try:
+                        res = run(origin.info["url"], workdir, timeout)
+                        if res.ok:
+                            times.append(res.seconds)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    finally:
+                        TRACE_SILENCE = False
+                    shutil.rmtree(workdir, ignore_errors=True)
+            rows.append({
+                "tool": label,
+                "window_secs": window,
+                "seconds": round(sorted(times)[len(times) // 2], 2) if times else None,
+                "verified": len(times) == reps,
+            })
+    return {
+        "scenario": "recover",
+        "title": "The host comes back: whether the pool goes back with it",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "windows": windows,
+        "cutoff_mb": size_mb * 0.25,
+        "reps": reps,
+        "rows": rows,
+    }
+
+
 def run_seed_scenario(size_mb, latency, timeout, reps=1):
     """The second download to a metered host should not pay the first one's tuition.
 
@@ -1586,6 +1646,37 @@ def render_markdown(report) -> str:
                          "kestrem measures the rate at sixteen, halves the pool, keeps the smaller\n"
                          "pool when the rate holds, and reports the change — so the number stops\n"
                          "falling off a cliff as connections are added.")
+        elif sc["scenario"] == "recover":
+            lines.append("| outage | tool | done in (s) | verified |")
+            lines.append("| --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                seconds = f"{r['seconds']:.2f}" if r["seconds"] is not None else "—"
+                lines.append(f"| {r['window_secs']:g} s | {r['tool']} | {seconds} "
+                             f"| {'yes' if r['verified'] else 'no'} |")
+            lines.append("")
+            lines.append(
+                "The origin serves a quarter of the file, goes silent for the whole window,\n"
+                "then resumes at the same per-connection rate. The silence is not the\n"
+                "downloader's cost, so what the table shows is how much of the file is\n"
+                "left to fetch when service returns, and how much of the pool is still\n"
+                "willing to fetch it."
+            )
+            lines.append("")
+            lines.append(
+                "Both rows were measured before the fix as well: 15.43 s and 30.12 s.\n"
+                "Two things were wrong. A silence longer than a retry cycle halved the\n"
+                "pool a second time — 16 to 8 when the first deadline expired, 8 to 4\n"
+                "at the next — so the tail of the file was paid for at four sockets.\n"
+                "And the ceiling stayed where the silence left it for the rest of the\n"
+                "transfer, because nothing asks for more sockets while the shrunken\n"
+                "pool is carrying what is left. Now one outage halves once, and the\n"
+                "ceiling climbs back on the first bytes that arrive after a two second\n"
+                "cooldown, then doubles every four seconds while bytes keep coming.\n"
+                "The ideal line is window + the pre-cutoff second + the 24 MB tail at\n"
+                "sixteen sockets: 14.0 s and 24.0 s, which is where both rows land."
+            )
+            lines.append("")
+
         elif sc["scenario"] == "hostile":
             lines.append("| tool | done in (s) | verified | what it did |")
             lines.append("| --- | --- | --- | --- |")
@@ -1693,7 +1784,7 @@ def main():
     ap.add_argument("--scenario", default="all",
                     choices=["all", "segment-cap", "straggler", "resume", "resume-h2", "h2", "h2cap",
                              "mirror", "tamper", "connections", "ipthrottle", "seed",
-                             "hostile"])
+                             "hostile", "recover"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -1746,6 +1837,9 @@ def main():
     if args.scenario in ("all", "hostile"):
         scenarios.append(run_hostile_scenario(
             args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "recover"):
+        scenarios.append(run_recover_scenario(
+            max(args.size_mb, 32), args.per_conn, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "seed"):
         scenarios.append(run_seed_scenario(
             args.size_mb, args.latency_ms, args.timeout, args.reps))

@@ -363,7 +363,7 @@
             <tr><th>Client</th><th>Gave up after</th><th>Left behind</th></tr>
           </thead>
           <tbody>
-            <tr><td>KestremDM</td><td class="win">379.1 s</td><td class="win">file and segment offsets kept — resumes</td></tr>
+            <tr><td>KestremDM</td><td class="win">363.6 s</td><td class="win">file and segment offsets kept — resumes</td></tr>
             <tr><td>aria2c -x16 -s16</td><td>300.9 s</td><td>partial file deleted</td></tr>
             <tr><td>curl x16</td><td>420.2 s</td><td>partial bytes, no offsets</td></tr>
           </tbody>
@@ -380,12 +380,37 @@
         a slow download; one that does not is an error and a file the next run continues, instead of a
         partial file deleted or a process still waiting.
       </p>
+      <div class="table-wrap" style="margin-top: 22px;">
+        <table>
+          <caption class="mono">The host comes back · 32 MB, silence after a quarter of the file</caption>
+          <thead>
+            <tr><th>Outage</th><th>Finished in</th><th>Before</th><th>Ideal</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>10 s of silence</td><td class="win">14.07 s</td><td>15.43 s</td><td class="ceil">14.0 s</td></tr>
+            <tr><td>20 s of silence</td><td class="win">24.06 s</td><td>30.12 s</td><td class="ceil">24.0 s</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        Surviving an outage and recovering from one are different problems. Two things were wrong. A silence
+        longer than a retry cycle was counted again — 16 sockets to 8 at the first read deadline, 8 to 4 at
+        the next — so a long outage left the tail of the file to be paid for at a quarter of the pool. And
+        the ceiling stayed where the silence left it, because nothing asks for more sockets while the
+        shrunken pool is already carrying what is left. Now one outage halves once, and the ceiling comes
+        back on evidence rather than on a timer: a timer never fired, since after a silence the pool sits
+        below its own limit. The first bytes to arrive after a two-second cooldown restore it, and it doubles
+        every four seconds while bytes keep coming. Ideal is the window plus the remaining 24 MB at sixteen
+        sockets.
+      </p>
       <p class="note">
         The probe that runs before a transfer had the same hole and no retry, which is how a 19%-complete
         file once became a fresh download. It now asks three times — six seconds for the HEAD, twelve for
         the ranged GET — and against a socket that accepts and never writes, it reports
-        <code class="mono">no answer in 12s</code> after 57.7 s instead of holding the process forever. A
-        healthy origin still starts in under a second.
+        <code class="mono">no answer in 12s</code> after 57.7 s instead of holding the process forever. The
+        retries are for silence only: a refused or unresolvable connection is an answer, and asking it three
+        times cost a dead primary URL three seconds before the working mirror was touched. A healthy origin
+        still starts in under a second.
       </p>
 
     </section>
