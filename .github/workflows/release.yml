@@ -77,12 +77,12 @@ jobs:
           Write-Host $cfg
           "flag=--config src-tauri/tauri.win-sign.json" >> $env:GITHUB_OUTPUT
 
-      # Only export the Apple credentials when a certificate is actually present.
-      # Passing them as empty strings makes the macOS bundler try to import an
-      # empty PKCS#12 and fail the whole build with "Unable to decode the
-      # provided data".
+      # Only export the Apple credentials when signing is switched on, by setting
+      # the repository variable APPLE_SIGNING=true. Passing them as empty strings
+      # makes the macOS bundler try to import an empty PKCS#12 and fail the whole
+      # build with "Unable to decode the provided data".
       - name: Configure macOS signing
-        if: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_CERTIFICATE != '' }}
+        if: matrix.platform == 'macos-latest' && vars.APPLE_SIGNING == 'true'
         run: |
           {
             echo "APPLE_CERTIFICATE=${{ secrets.APPLE_CERTIFICATE }}"
