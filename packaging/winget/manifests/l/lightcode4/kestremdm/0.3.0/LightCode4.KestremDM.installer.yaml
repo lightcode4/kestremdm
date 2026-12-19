@@ -1,0 +1,22 @@
+# The NSIS installer is published rather than the .msi: a wix manifest has to
+# carry the MSI ProductCode, and winget would then pin upgrades to that GUID.
+# The NSIS vendor switch is the same one Tauri passes, so the hash below is the
+# exact file the release page serves.
+PackageIdentifier: LightCode4.KestremDM
+PackageVersion: 0.3.0
+InstallerType: nullsoft
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+ReleaseDate: 2026-12-19
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/lightcode4/kestremdm/releases/download/v0.3.0/KestremDM_0.3.0_x64-setup.exe
+    InstallerSha256: 442d221939075405e38605bb92d746d82d993859d0264f75df5225465e757fec
+    InstallerSwitches:
+      Silent: /S
+      SilentWithProgress: /S
+ManifestType: installer
+ManifestVersion: 1.6.0

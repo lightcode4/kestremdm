@@ -46,6 +46,8 @@ Or download the `.dmg` (Apple Silicon & Intel) from [GitHub Releases](https://gi
 ### Windows
 Download the `.msi` or `.exe` installer from [GitHub Releases](https://github.com/lightcode4/kestremdm/releases/latest).
 
+Or, once the manifest PR lands: `winget install LightCode4.KestremDM` (microsoft/winget-pkgs#511778).
+
 ### Linux
 Download the `.AppImage` or `.deb` package from [GitHub Releases](https://github.com/lightcode4/kestremdm/releases/latest).
 

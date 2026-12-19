@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KestremDM — Privacy</title>
+  <meta name="description" content="What KestremDM collects: nothing. Where downloads go: your disk. What the browser extension can see and why." />
+  <style>
+    :root { --bg: #09090b; --card: #111113; --border: #1f1f23; --text: #e4e4e7; --muted: #a1a1aa; --cyan: #22d3ee; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; line-height: 1.65; -webkit-font-smoothing: antialiased; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace; }
+    .container { max-width: 760px; margin: 0 auto; padding: 0 24px; }
+    header { border-bottom: 1px solid var(--border); }
+    .nav { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+    .brand { font-weight: 700; text-decoration: none; color: var(--text); }
+    .nav a:hover { color: var(--cyan); }
+    main { padding: 56px 0 80px; }
+    h1 { font-size: 34px; letter-spacing: -0.02em; margin-bottom: 8px; }
+    .lead { color: var(--muted); margin-bottom: 36px; }
+    h2 { font-size: 17px; margin: 34px 0 10px; }
+    p, li { color: var(--muted); font-size: 15px; margin-bottom: 10px; }
+    ul { padding-left: 20px; margin-bottom: 10px; }
+    code { color: var(--cyan); font-size: 13.5px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; margin: 18px 0; }
+    footer { border-top: 1px solid var(--border); padding: 26px 0; color: var(--muted); font-size: 13px; text-align: center; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="index.html">KestremDM</a>
+      <a class="mono nav" style="font-size: 13px; color: var(--muted); text-decoration: none;" href="index.html">← Back to the site</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <h1>Privacy</h1>
+    <p class="lead">Last updated 2026-12-19. This page covers both the desktop app and the KestremDM Companion browser extension.</p>
+
+    <div class="card">
+      <p style="margin: 0; color: var(--text)">
+        <strong>The short version.</strong> KestremDM has no server, no account, and no telemetry.
+        Nothing about your downloads leaves your machine except the requests you asked for, to the
+        URLs you gave it. The extension talks to the desktop app on <code>127.0.0.1:9420</code> and
+        to nothing else.
+      </p>
+    </div>
+
+    <h2>What the desktop app stores</h2>
+    <p>A local SQLite database, on your disk, in your user profile: the transfer list you can see
+      (URLs, filenames, sizes, status), the per-file rule and pipeline configuration you wrote, and
+      per-host connection notes it learned (for example "this host refuses more than 8 sockets") so
+      a second download from the same host does not repeat the discovery. Delete the app's data
+      directory and all of it is gone. Nothing in it is transmitted anywhere.</p>
+
+    <h2>What the desktop app never does</h2>
+    <ul>
+      <li>It does not contact a KestremDM server. There is no such server.</li>
+      <li>It does not phone home for usage counts, feature flags, ads, or crash reports.</li>
+      <li>It does not upload the file list, the host names, or the hashes it computes.</li>
+      <li>The optional updater checks for a new GitHub release, and only that.</li>
+    </ul>
+
+    <h2>What the browser extension can see, and why</h2>
+    <p>Every extension permission exists for one purpose: noticing a download or a video on the page
+      you are looking at and handing it to the local app. Nothing is sent to a third party.</p>
+    <ul>
+      <li><code>downloads</code> — catch a download the browser is about to start, so it can be sent to KestremDM instead of dying in the browser's own queue.</li>
+      <li><code>cookies</code> — forward the cookie header for the exact URL being downloaded, so a login-protected link works. Cookies go to the local app on 127.0.0.1 and nowhere else.</li>
+      <li><code>webRequest</code> — read response headers to spot media (<code>video/mp4</code>, <code>application/vnd.apple.mpegurl</code>) and signed CDN links that expire.</li>
+      <li><code>storage</code> — remember the pairing token and your preferences locally.</li>
+      <li><code>activeTab</code> — act on the tab you invoked the extension from.</li>
+      <li><code>nativeMessaging</code> — let the extension reach the app without a port if the bridge is not running.</li>
+      <li><code>&lt;all_urls&gt;</code> content script — a video can be on any site, so the detector has to be able to run on any site. It reads the page's media elements and network hints; it does not exfiltrate page text.</li>
+    </ul>
+
+    <h2>Third-party binaries</h2>
+    <p>If you install <code>yt-dlp</code>, <code>ffmpeg</code>, <code>aria2</code> or <code>rqbit</code>,
+      KestremDM runs them as local subprocesses. Their own privacy behaviour is theirs; they receive
+      only the URL and options for the transfer you started.</p>
+
+    <h2>Contact</h2>
+    <p>Issues and questions: <a href="https://github.com/lightcode4/kestremdm/issues" style="color: var(--cyan)">github.com/lightcode4/kestremdm/issues</a>.</p>
+  </main>
+
+  <footer class="mono">KestremDM · MIT · no telemetry, on purpose</footer>
+</body>
+</html>

@@ -1,10 +1,18 @@
 # KestremDM Launch & Distribution Checklist
 
 ## 1. Store & Package Manager Submissions
-- **Homebrew Cask:** Hosted at `https://github.com/lightcode4/homebrew-tap` (`brew install --cask lightcode4/tap/kestremdm`).
-- **Windows Winget:** Submit `packaging/winget/LightCode4.KestremDM.yaml` via PR to `https://github.com/microsoft/winget-pkgs`.
-- **Chrome Web Store:** Upload `kestremdm-extension.zip` (build it with `cd extension && zip -r ../kestremdm-extension.zip .`; the release workflow starts attaching it from v0.3.0) at `https://chrome.google.com/webstore/devconsole`.
-- **Firefox Add-ons (AMO):** Upload `kestremdm-extension.zip` at `https://addons.mozilla.org/developers/`.
+
+| Channel | State (2026-12-19) | What is left |
+| :-- | :-- | :-- |
+| Homebrew cask | **live**, v0.3.0 pinned with real sha256, `brew fetch` verified | bump the cask on each release |
+| winget | **PR open**: microsoft/winget-pkgs#511778 | wait for review |
+| Chrome Web Store | listing copy, permission justifications and privacy policy written (`store/README.md`) | $5 dev account, 1280×800 screenshots from a real browser |
+| Firefox (AMO) | **blocked by code, not paperwork** | needs a `background.scripts` manifest variant and a Firefox native-messaging host file — see `store/README.md` |
+
+The extension zip every store wants is built by the release workflow and attached
+to the release as `kestremdm-extension.zip`. Never upload a hand-built zip.
+Privacy policy for both stores: `https://lightcode4.github.io/kestremdm/privacy.html`
+(source: `docs/privacy.html`).
 
 ## 2. Optional Code Signing (Settings → Secrets, then Settings → Variables)
 Add the secrets below, **then** set the repository variable `APPLE_SIGNING` to `true` so the release job exports them. Leaving the secrets in place without that variable is deliberate: an empty `APPLE_CERTIFICATE` makes the macOS bundler attempt a PKCS#12 import and fail the build (this is what broke the first v0.3.0 run).
