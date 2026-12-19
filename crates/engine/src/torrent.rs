@@ -1,9 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+use crate::piece;
 
 #[derive(Debug, Clone)]
 pub struct MagnetMetadata {
@@ -89,12 +94,17 @@ pub fn find_torrent_backend() -> Option<(&'static str, PathBuf)> {
     None
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TorrentProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub speed_bps: u64,
     pub peers: usize,
+    /// One `true` per completed piece, when the backend exposes a bitfield.
+    /// `None` means "unknown", not "nothing done" — the caller falls back to
+    /// slicing the overall ratio, which is what the app did before.
+    pub pieces: Option<Vec<bool>>,
+    pub state: Option<String>,
 }
 
 /// Download a magnet link or `.torrent` using the detected BitTorrent backend (`aria2c` or `rqbit`).
@@ -102,7 +112,7 @@ pub async fn download_torrent<F>(
     uri: &str,
     dest_dir: &Path,
     cancel: CancellationToken,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(TorrentProgress),
@@ -111,24 +121,149 @@ where
         "No BitTorrent backend found. Install `aria2` (`brew install aria2`) or `rqbit` to download magnets/torrents.".to_string()
     })?;
 
-    let mut cmd = Command::new(bin_path);
-    match name {
-        "aria2c" => {
-            cmd.args([
-                "--seed-time=0",
-                "--summary-interval=1",
-                "--console-log-level=notice",
-                "-d",
-                &dest_dir.to_string_lossy(),
-                "--",
-                uri,
-            ]);
-        }
-        _ => {
-            cmd.args(["download", "-o", &dest_dir.to_string_lossy(), "--", uri]);
-        }
+    if name == "aria2c" {
+        download_with_aria2(&bin_path, uri, dest_dir, cancel, on_progress).await
+    } else {
+        download_console(&name, &bin_path, uri, dest_dir, cancel, on_progress).await
     }
+}
 
+/// aria2 with its JSON-RPC endpoint on a loopback port we picked, so progress can
+/// carry the real piece bitfield. Console lines are still parsed, but only until
+/// the first RPC answer arrives: once pieces are known, the coarser totals would
+/// only fight with them.
+async fn download_with_aria2<F>(
+    bin_path: &Path,
+    uri: &str,
+    dest_dir: &Path,
+    cancel: CancellationToken,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(TorrentProgress),
+{
+    let port =
+        piece::free_port().ok_or_else(|| "No free loopback port for aria2 RPC".to_string())?;
+    let secret = piece::rpc_secret();
+
+    let mut cmd = Command::new(bin_path);
+    cmd.args([
+        "--seed-time=0",
+        "--summary-interval=1",
+        "--console-log-level=notice",
+        "--enable-rpc",
+        "--rpc-listen-all=false",
+        &format!("--rpc-listen-port={port}"),
+        &format!("--rpc-secret={secret}"),
+        "-d",
+        &dest_dir.to_string_lossy(),
+        "--",
+        uri,
+    ]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn aria2c: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture aria2c stdout".to_string())?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    let (tx, mut rx) = mpsc::channel::<TorrentProgress>(32);
+    let rpc_seen = Arc::new(AtomicBool::new(false));
+    let stop = CancellationToken::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|e| format!("Failed to build aria2 RPC client: {e}"))?;
+
+    let poller = {
+        let stop = stop.clone();
+        let rpc_seen = rpc_seen.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(piece::RPC_POLL) => {}
+                }
+                if let Some(status) = piece::poll_active(&client, port, &secret).await {
+                    let progress = TorrentProgress {
+                        downloaded_bytes: status.downloaded_bytes,
+                        total_bytes: status.total_bytes,
+                        speed_bps: status.speed_bps,
+                        peers: status.peers,
+                        pieces: status.pieces,
+                        state: status.state,
+                    };
+                    if progress.pieces.is_some() {
+                        rpc_seen.store(true, Ordering::Relaxed);
+                    }
+                    if tx.send(progress).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+    };
+
+    let result: Result<(), String> = loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                break Ok(());
+            }
+            maybe = rx.recv() => {
+                match maybe {
+                    Some(p) => on_progress(p),
+                    None => break Ok(()),
+                }
+            }
+            line = reader.next_line() => {
+                match line {
+                    Ok(Some(l)) => {
+                        if !rpc_seen.load(Ordering::Relaxed) {
+                            if let Some(p) = parse_aria2_progress(&l) {
+                                on_progress(p);
+                            }
+                        }
+                    }
+                    Ok(None) => break Ok(()),
+                    Err(_) => break Ok(()),
+                }
+            }
+        }
+    };
+
+    stop.cancel();
+    poller.abort();
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("aria2c wait failed: {e}"))?;
+    result?;
+    if !status.success() {
+        return Err(format!("aria2c exited with status {status}"));
+    }
+    Ok(())
+}
+
+/// rqbit path: no RPC bitfield we rely on, so progress stays at totals.
+async fn download_console<F>(
+    name: &str,
+    bin_path: &Path,
+    uri: &str,
+    dest_dir: &Path,
+    cancel: CancellationToken,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(TorrentProgress),
+{
+    let mut cmd = Command::new(bin_path);
+    cmd.args(["download", "-o", &dest_dir.to_string_lossy(), "--", uri]);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -208,6 +343,8 @@ pub fn parse_aria2_progress(line: &str) -> Option<TorrentProgress> {
         total_bytes,
         speed_bps,
         peers,
+        pieces: None,
+        state: None,
     })
 }
 

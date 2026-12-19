@@ -16,6 +16,10 @@ pub mod settings;
 pub mod store;
 pub mod stream;
 pub mod throttle;
+/// How many cells a torrent's piece map is squeezed into for display. A torrent
+/// can have thousands of pieces and the row has room for this many.
+const PIECE_BUCKETS: usize = 64;
+pub mod piece;
 pub mod torrent;
 pub mod updater;
 
@@ -1247,8 +1251,38 @@ impl DownloadEngine {
                     t.total_bytes = p.total_bytes.or(t.total_bytes);
                     t.speed_bps = p.speed_bps;
                     t.peers = Some(p.peers);
-                    // Map overall piece progress across the 8 visual piece buckets
-                    if let Some(total) = t.total_bytes.filter(|&v| v > 0) {
+                    // The real piece map when the backend reports one. Each cell
+                    // is a run of pieces and its fill is the share of that run
+                    // that is complete, so a half-filled cell means half of those
+                    // pieces are actually on disk.
+                    if let Some(pieces) = p.pieces.as_deref().filter(|p| !p.is_empty()) {
+                        let buckets = PIECE_BUCKETS.min(pieces.len());
+                        let cells = crate::piece::bucket_pieces(pieces, buckets);
+                        if t.segments.len() != cells.len() {
+                            t.segments = cells
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, _)| {
+                                    let mut seg = SegmentState::default();
+                                    seg.index = idx;
+                                    seg.start_byte = 0;
+                                    seg.end_byte = 99;
+                                    seg
+                                })
+                                .collect();
+                        }
+                        for (seg, pct) in t.segments.iter_mut().zip(cells.iter()) {
+                            seg.downloaded_bytes = *pct as u64;
+                            seg.completed = *pct == 100;
+                            seg.speed_bps = 0;
+                        }
+                        if let Some(last) = t.segments.last_mut() {
+                            last.speed_bps = p.speed_bps;
+                        }
+                    } else if let Some(total) = t.total_bytes.filter(|&v| v > 0) {
+                        // No bitfield (rqbit, or a magnet before metadata): fall
+                        // back to slicing the overall ratio, and say so by
+                        // leaving the piece counters empty.
                         let ratio = (p.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0);
                         let buckets = t.segments.len().max(1);
                         let filled = (ratio * buckets as f64) as usize;
