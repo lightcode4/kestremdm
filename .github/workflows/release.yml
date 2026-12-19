@@ -156,11 +156,14 @@ jobs:
       - name: Verify macOS bundle seal
         if: matrix.platform == 'macos-latest'
         shell: bash
+        env:
+          # both macOS matrix jobs run this step; the record has to say which arch it covers
+          SIG_ARCH: ${{ contains(matrix.args, 'aarch64') && 'arm64' || 'x64' }}
         run: |
           set -uo pipefail
           app=$(find . -name 'KestremDM.app' -type d -not -path '*/dmg/*' | head -1)
           if [ -z "$app" ]; then echo 'no .app bundle produced'; exit 1; fi
-          out="app/src-tauri/checksums-macos.txt"
+          out="app/src-tauri/checksums-macos-$SIG_ARCH.txt"
           {
             echo "bundle: $app"
             echo
@@ -197,8 +200,8 @@ jobs:
         if: matrix.platform == 'macos-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: macos-checksums
-          path: app/src-tauri/checksums-macos.txt
+          name: macos-checksums-${{ contains(matrix.args, 'aarch64') && 'arm64' || 'x64' }}
+          path: app/src-tauri/checksums-macos-*.txt
           if-no-files-found: error
 
   package-extension:
@@ -234,8 +237,9 @@ jobs:
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: macos-checksums
+          pattern: macos-checksums-*
           path: checksums
+          merge-multiple: true
       - name: Resolve version
         id: v
         run: |
@@ -263,7 +267,7 @@ jobs:
           if [ -f checksums/checksums-windows.csv ]; then
             gh release upload "${{ steps.v.outputs.tag }}" checksums/checksums-windows.csv --clobber
           fi
-          if [ -f checksums/checksums-macos.txt ]; then
-            gh release upload "${{ steps.v.outputs.tag }}" checksums/checksums-macos.txt --clobber
-          fi
+          for f in checksums/checksums-macos-*.txt; do
+            [ -e "$f" ] && gh release upload "${{ steps.v.outputs.tag }}" "$f" --clobber
+          done
           gh release view "${{ steps.v.outputs.tag }}" --json assets --jq '.assets[].name'

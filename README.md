@@ -5,7 +5,7 @@
 <h1 align="center">KestremDM</h1>
 
 <p align="center">
-  <strong>Cross-platform, Rust-powered download manager — segmented, resumable, and verified (9.4 MB `.dmg`, 6.8 MB `.msi`, 13 MB headless daemon)</strong>
+  <strong>Cross-platform, Rust-powered download manager — segmented, resumable, and verified (9.3 MB `.dmg`, 6.8 MB `.msi`, 13 MB headless daemon)</strong>
 </p>
 
 <p align="center">
