@@ -533,3 +533,31 @@ shaped like OVH it turns 7.21 s into 4.94 s at sixteen connections. The caveat i
 that a probe costs a window of transfer, so it is only spent when the remaining
 bytes are worth several — a host that throttles for the last kilobyte of a large
 file is still not measured.
+
+## What it costs to run
+
+Throughput is half the story; the other half is what the thing costs when it is
+not downloading. `bench/mem.py` measures that on macOS by launching the app,
+snapshoting the `com.apple.WebKit.*` PID set before and after, and attributing
+every helper that appeared in between to the app — a Tauri window is the Rust
+process plus three system WebKit helpers, and the helpers are the larger part.
+
+Measured on the published v0.3.0 build, idle 12 s, 2026-12-19
+(full table in `bench/results/mem-20261219.md`):
+
+| What | RSS |
+| :-- | --: |
+| `kestrem-app`, the Rust process | 30 MB |
+| WebKit helpers (web content, GPU, networking) | 143 MB |
+| Everything an open window costs | 173 MB |
+| `kestrem --daemon`, headless server | **4 MB** |
+
+The README used to claim "~22 MB idle RAM". Nothing produced that number and it
+is false in the only state the app is ever in, so it is gone. The daemon figure
+is the one worth quoting: a download server with its whole HTTP surface in 4 MB.
+
+Two caveats, because this is an honour-system harness: `top -l 1` reports 0 for
+processes younger than itself, so the script always samples the second iteration;
+and WebKit helpers are attributed by PID diff, which misattributes a helper if
+another WebKit app launches in the same 12 seconds. Close other browsers first if
+you want a clean number.

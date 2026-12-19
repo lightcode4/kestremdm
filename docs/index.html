@@ -85,7 +85,7 @@
         <a class="btn btn-ghost" href="https://github.com/lightcode4/kestremdm/releases/latest">Extension · .zip · 45 KB</a>
       </div>
       <div class="meta-strip mono">
-        <span>9.4 MB .dmg</span>
+        <span>4 MB headless daemon</span>
         <span>•</span>
         <span>Dynamic Work-Stealing</span>
         <span>•</span>
@@ -421,6 +421,34 @@
         retries are for silence only: a refused or unresolvable connection is an answer, and asking it three
         times cost a dead primary URL three seconds before the working mirror was touched. A healthy origin
         still starts in under a second.
+      </p>
+
+      <h2 style="margin-top: 48px;">What it costs to sit there</h2>
+      <p class="lead">
+        Throughput is half of it. The other half is what the thing costs when it is not downloading:
+        resident size from <code class="mono">bench/mem.py</code>, on the published v0.3.0 build, twelve
+        seconds after launch so the WebView has stopped warming up. A Tauri window on macOS is the Rust
+        process plus three system WebKit helpers — and the helpers are the larger part, which is why the
+        old "~22 MB" tagline is gone.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <caption>Same build, same machine &middot; resident size, Activity Monitor's number</caption>
+          <thead><tr><th>What</th><th>RSS</th></tr></thead>
+          <tbody>
+            <tr><td>kestrem-app, the Rust process</td><td class="win">30 MB</td></tr>
+            <tr><td>WebKit helpers (web content, GPU, networking)</td><td class="ceil">143 MB</td></tr>
+            <tr><td>Everything an open window costs</td><td class="ceil">173 MB</td></tr>
+            <tr><td><code class="mono">kestrem --daemon</code>, the whole HTTP server</td><td class="win">4 MB</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">
+        Four megabytes for a download server with its entire control surface, on a NAS or a Raspberry Pi.
+        That is the number to quote. The window is 173 MB and it is mostly Apple's WebKit, not our Rust.
+        Reproduce with <code class="mono">python3 bench/mem.py</code> and close other browsers first: helpers
+        are attributed by PID diff, so another WebKit app launching in the same twelve seconds lands in the
+        wrong column.
       </p>
 
     </section>
