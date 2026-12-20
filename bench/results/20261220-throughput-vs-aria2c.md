@@ -32,6 +32,9 @@ per-connection cap predicts (4 x 4.3 = 17 MB/s vs 16 x 4.3 = 69 MB/s, minus the
 cost of the Python server serialising 16 sockets). KestremDM finished 15%
 sooner than aria2c at the same stream count.
 
+> Follow-up: `20261220-wan-shaped-vs-aria2c.md` reruns this with latency and a
+> per-connection rate limit. On that link the gap is 31%, not 15%.
+
 ## What this does not prove
 
 - **Not a wide-area comparison.** Loopback, no latency, no packet loss, no
