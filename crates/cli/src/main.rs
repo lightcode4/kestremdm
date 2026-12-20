@@ -385,6 +385,9 @@ async fn run_doctor(route: Option<&str>, json_out: bool) -> i32 {
 
 #[tokio::main]
 async fn main() {
+    // Starts the timeline clock, so everything after this is measured from the
+    // moment the process had its arguments rather than from its first socket.
+    kestrem_engine::segment::seg_trace(|| "cli start".to_string());
     let args: Vec<String> = env::args().skip(1).collect();
 
     // Launched by the browser as the extension's native-messaging host.
@@ -822,6 +825,7 @@ async fn main() {
                 } else {
                     outln!("\nDone! SHA-256: {sha}");
                 }
+                kestrem_engine::segment::seg_trace(|| "status completed".to_string());
                 std::process::exit(EXIT_OK);
             }
             DownloadStatus::Failed => {

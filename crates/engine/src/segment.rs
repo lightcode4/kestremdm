@@ -185,6 +185,23 @@ fn retry_delay_ms(retries: u32) -> u64 {
     }
 }
 
+/// Per-worker timeline, off unless `KDM_TRACE_SEGMENTS` is set.
+///
+/// End-to-end wall clock says a download was slow; it does not say whether every
+/// worker was slow or one worker finished two seconds after the rest. That
+/// distinction decides where to look, and it cannot be recovered after the fact,
+/// so each worker prints when it starts, when it gets a connection slot, and when
+/// it finishes. Timestamps are relative to the first worker, in milliseconds.
+pub fn seg_trace(what: impl FnOnce() -> String) {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    if std::env::var_os("KDM_TRACE_SEGMENTS").is_none() {
+        return;
+    }
+    let start = *START.get_or_init(std::time::Instant::now);
+    eprintln!("[seg] {:>8.1} {}", start.elapsed().as_secs_f64() * 1000.0, what());
+}
+
 /// Split `total_bytes` into balanced byte ranges for parallel downloading.
 pub fn plan_segments(total_bytes: u64, requested_segments: usize) -> Vec<SegmentState> {
     if total_bytes == 0 {
@@ -583,6 +600,8 @@ pub async fn run_segment_worker(
     let mut urls_tried: u32 = 0;
     let mut congestions: u32 = 0;
 
+    seg_trace(|| format!("worker {initial_index} up"));
+
     loop {
         let url_index = health.pick(url_cursor % url_count);
         let url = urls[url_index % url_count].clone();
@@ -604,11 +623,16 @@ pub async fn run_segment_worker(
         // done or the attempt fails. Waiting here is the engine's demand signal:
         // if four tasks want more sockets than the host allows, the budget grows
         // until a reset tells it to stop.
+        let wanted_at = std::time::Instant::now();
         let permit = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             p = budget.acquire() => p,
         };
         let rank = permit.rank;
+        let waited_ms = wanted_at.elapsed().as_millis() as u64;
+        if waited_ms >= 5 {
+            seg_trace(|| format!("worker {seg_index} waited {waited_ms} ms for a slot (rank {rank})"));
+        }
         let result = download_segment(
             worker_client,
             url,
@@ -633,6 +657,17 @@ pub async fn run_segment_worker(
             // No reset of urls_tried here: the only place the loop can go next is
             // the steal branch below, which resets it when it takes new work.
             Ok(()) => {
+                {
+                    let guard = segments_state.read().await;
+                    let seg = &guard[seg_index];
+                    seg_trace(|| {
+                        format!(
+                            "segment {seg_index} done, {} of {} bytes",
+                            seg.downloaded_bytes,
+                            seg.end_byte.saturating_sub(seg.start_byte) + 1
+                        )
+                    });
+                }
                 if let (Some(p), Some(idx)) = (pool.as_ref(), socket) {
                     p.unpark(idx);
                 }

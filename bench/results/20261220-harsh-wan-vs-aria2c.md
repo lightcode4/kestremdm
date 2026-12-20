@@ -44,12 +44,14 @@ it is kestrem using capacity aria2c declines to use. Quoting "45% faster" from
 that row without this sentence would be dishonest, and the sentence is why the
 row is here.
 
-**The engine is not demonstrably at its own limit.** The per-connection model
-predicts about 0.8 MiB/s and 32 segments should be 25.6 MiB/s; we measured 20.3,
-which is 79%. The harness is capable of more — four aria2c instances at 64
-connections in total moved 1024 MiB in 23.50 s, or 43.6 MiB/s — so the missing
-21% is somewhere in the engine's 32-socket path, and it has not been located.
-That is a bug report against ourselves, not a rounding error.
+**The 32-segment row is 95% of the floor the origin actually provides, not 79%
+of the one arithmetic predicts.** The first version of this file claimed 79% and
+called it an unlocated engine bug. That was measuring the model instead of the
+machine: a single connection on this profile delivers 0.72 MiB/s, not the
+0.8 MiB/s the latency and chunk size imply, and kestrem and aria2c agree on that
+number to two decimal places (32 MiB in 44.39 s and 44.17 s). With 32 connections
+the floor is therefore 11.11 s; the transfer took 11.70 s. The rest of the wall
+clock is the whole-file SHA-256, below.
 
 ## A bug this run found, in the harness
 
@@ -80,6 +82,42 @@ burst of resets. Two separate fixes, in this order.
    `a_refusal_before_any_bytes_does_not_shrink_the_pool` pins the rule in both
    directions: eight cold-start refusals leave the limit at 16, and the same
    refusal after `note_bytes` still shrinks it.
+
+## Where the wall clock actually goes
+
+`KDM_TRACE_SEGMENTS=1` prints a per-worker timeline — start, time spent waiting
+for a connection slot, finish — plus markers around the join and the terminal
+status. It is off by default because a queue of downloads would fill a console.
+
+One instrumented 32-segment run, 256 MiB, same profile:
+
+| phase | time |
+| :-- | --: |
+| process start → first worker has a socket | 0.16 s |
+| transfer (32 workers, all up within 0.9 s of each other) | 11.70 s |
+| whole-file SHA-256, after the last byte lands | 0.84 s |
+| confirmation and exit | 0.08 s |
+| **wall clock** | **12.62 s** |
+
+Three things this rules out, each of which was a plausible guess in the previous
+version of this file:
+
+- **Slow start.** No worker waited for a connection slot at all (zero waits
+  ≥ 5 ms), and the first byte moves 163 ms after the process starts. There is no
+  ramp to fix.
+- **A straggler.** All 32 segments finish inside a 1.08 s band (10.61 s to
+  11.69 s). Nothing was left pulling alone at 1/32 of the rate while the transfer
+  waited on it.
+- **The per-connection model.** It was wrong by 10%, and the single-connection
+  measurement that corrects it is the same for both clients, which is how a
+  harness artefact and a client defect are told apart.
+
+The verification pass is the one honest remaining cost: SHA-256 does not compose
+across byte ranges, so a whole-file digest means reading the file back. On 256 MiB
+that is 0.84 s; on a 20 GiB file it would be about a minute of `Verifying`, which
+the UI already shows as a distinct state. Making it optional would trade the only
+number this directory can use as proof for a faster headline, so it is not
+optional here.
 
 ## What this does not measure
 

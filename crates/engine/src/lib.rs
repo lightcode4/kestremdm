@@ -2101,6 +2101,7 @@ impl DownloadEngine {
             }
         }
 
+        segment::seg_trace(|| "all workers joined".to_string());
         sync_handle.abort();
         if let Some(w) = space_watch {
             w.abort();
