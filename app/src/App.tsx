@@ -896,6 +896,22 @@ export default function App() {
     }
   }
 
+  // Changing a route is a statement about the next attempt, not the current one:
+  // the engine refuses a running transfer, so the error it returns is shown as-is.
+  async function rerouteTask(task: DownloadTask, proxy: string | null) {
+    try {
+      const applied = await invoke<string | null>('set_task_route', { id: task.id, proxy });
+      notify(
+        'info',
+        applied
+          ? `${task.filename}: ${applied === 'direct' ? 'direct, no proxy' : `via ${applied}`}`
+          : `${task.filename}: route follows Settings`
+      );
+    } catch (e) {
+      fail('Changing the route', e);
+    }
+  }
+
   async function toggleTask(task: DownloadTask) {
     if (task.status === 'active') {
       await invoke('pause_download', { id: task.id }).catch((e) => fail('Pause', e));
@@ -1176,6 +1192,7 @@ export default function App() {
           onCycleCallMode={cycleCallMode}
           onToggle={toggleTask}
           onRemove={removeTask}
+          onReroute={rerouteTask}
           onPauseAll={pauseAll}
           onResumeAll={resumeAll}
           onClearFinished={clearFinished}

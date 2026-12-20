@@ -56,6 +56,8 @@ interface Props {
   onCycleCallMode: () => void;
   onToggle: (task: DownloadTask) => void;
   onRemove: (task: DownloadTask) => void;
+  /** Re-route one download: `null` follows Settings, `direct`, or a proxy URL. */
+  onReroute: (task: DownloadTask, proxy: string | null) => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
   /** Takes finished downloads off the list (one Undo); the files stay where they are. */
@@ -508,6 +510,7 @@ export default function MainView(p: Props) {
               onToggle={() => p.onToggle(d)}
               onReveal={() => p.onReveal(d.destination)}
               onRemove={() => p.onRemove(d)}
+              onRoute={(proxy) => p.onReroute(d, proxy)}
               onInspect={() => p.onOpenTelemetry(d.id)}
             />
               ))}
@@ -584,6 +587,82 @@ function metaLine(d: DownloadTask): string {
   return parts.join(' · ');
 }
 
+/* Route for one download. Three answers, the same three the Add dialog offers,
+   because "why is this one going somewhere else" should never need a guess.
+   A task that is transferring cannot be re-routed — the engine refuses, and
+   saying so here beats a button that appears to work and does nothing. */
+function RouteMenu(props: {
+  current: string | null;
+  busy: boolean;
+  onPick: (proxy: string | null) => void;
+  onClose: () => void;
+}) {
+  const [custom, setCustom] = useState(props.current && props.current !== 'direct' ? props.current : '');
+  const [open, setOpen] = useState(!!(props.current && props.current !== 'direct'));
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const away = (e: MouseEvent) => {
+      if (box.current && !box.current.contains(e.target as Node)) props.onClose();
+    };
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') props.onClose();
+    };
+    document.addEventListener('mousedown', away);
+    document.addEventListener('keydown', esc);
+    return () => {
+      document.removeEventListener('mousedown', away);
+      document.removeEventListener('keydown', esc);
+    };
+  }, [props]);
+
+  const pick = (proxy: string | null) => {
+    if (props.busy) return;
+    props.onPick(proxy);
+  };
+
+  return (
+    <div className="pu-routemenu" ref={box} onClick={(e) => e.stopPropagation()} role="menu">
+      <div className="pu-routemenu-head">Route for this download</div>
+      <button role="menuitemradio" aria-checked={props.current === null} disabled={props.busy} onClick={() => pick(null)}>
+        <span>Follow Settings</span>
+        {props.current === null && <b aria-hidden="true">✓</b>}
+      </button>
+      <button role="menuitemradio" aria-checked={props.current === 'direct'} disabled={props.busy} onClick={() => pick('direct')}>
+        <span>Direct — no proxy</span>
+        {props.current === 'direct' && <b aria-hidden="true">✓</b>}
+      </button>
+      <button
+        role="menuitemradio"
+        aria-checked={!!props.current && props.current !== 'direct'}
+        disabled={props.busy}
+        onClick={() => setOpen(true)}
+      >
+        <span>Through a proxy…</span>
+        {!!props.current && props.current !== 'direct' && <b aria-hidden="true">✓</b>}
+      </button>
+      {open && (
+        <div className="pu-routemenu-custom">
+          <input
+            value={custom}
+            placeholder="socks5h://host:1080"
+            aria-label="Proxy address for this download"
+            disabled={props.busy}
+            onChange={(e) => setCustom(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && custom.trim()) pick(custom.trim());
+            }}
+          />
+          <button disabled={props.busy || !custom.trim()} onClick={() => pick(custom.trim())}>
+            Apply
+          </button>
+        </div>
+      )}
+      {props.busy && <div className="pu-routemenu-note">Pause it first — a running transfer keeps the route it started with.</div>}
+    </div>
+  );
+}
+
 function Row(props: {
   task: DownloadTask;
   /** Position in its group, so rows arriving together come in one after another. */
@@ -596,6 +675,7 @@ function Row(props: {
   onToggle: () => void;
   onReveal: () => void;
   onRemove: () => void;
+  onRoute: (proxy: string | null) => void;
   onInspect: () => void;
 }) {
   const d = props.task;
@@ -603,6 +683,7 @@ function Row(props: {
   const status = statusLine(d, props.line);
   const canToggle = d.status !== 'completed' && d.status !== 'verifying';
   const ribbon = hasRibbon(d);
+  const [menu, setMenu] = useState(false);
   return (
     <div
       id={`pu-row-${d.id}`}
@@ -655,6 +736,31 @@ function Row(props: {
             <IconFolder />
           </button>
         )}
+        <div className="pu-routewrap">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenu((v) => !v);
+            }}
+            aria-label={`Route for ${d.filename}`}
+            aria-expanded={menu}
+            title={d.proxy ? (d.proxy === 'direct' ? 'Route: direct' : `Route: ${d.proxy}`) : 'Route: follows Settings'}
+            data-custom={!!d.proxy && d.proxy !== 'direct' ? 'yes' : undefined}
+          >
+            <IconRoute />
+          </button>
+          {menu && (
+            <RouteMenu
+              current={d.proxy ?? null}
+              busy={d.status === 'active' || d.status === 'verifying'}
+              onPick={(proxy) => {
+                setMenu(false);
+                props.onRoute(proxy);
+              }}
+              onClose={() => setMenu(false)}
+            />
+          )}
+        </div>
         <button
           onClick={(e) => {
             e.stopPropagation();
@@ -837,6 +943,7 @@ const IconSort = () => <Svg><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5" /><path d="M
 const IconSweep = () => <Svg><path d="M5 20h14" /><path d="M8 16 16 4" /><path d="m6 17 3.5-5.5L13 14l-2.5 3" /></Svg>;
 const IconPlus = () => <Svg><path d="M12 5v14M5 12h14" /></Svg>;
 const IconX = () => <Svg><path d="M6 6l12 12M18 6 6 18" /></Svg>;
+const IconRoute = () => <Svg><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="6" r="2.5" /><path d="M8.5 18H14a4 4 0 0 0 0-8H9.5a3.5 3.5 0 0 1 0-7H16" /></Svg>;
 
 const KIND_ICON: Record<Kind, JSX.Element> = {
   video: <Svg><rect x="3.5" y="5.5" width="17" height="13" rx="2" /><path d="m10.5 9.5 4 2.5-4 2.5Z" /></Svg>,

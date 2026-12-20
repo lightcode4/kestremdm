@@ -42,6 +42,14 @@ struct SpeedLimitPayload {
 }
 
 #[derive(Debug, Deserialize)]
+struct RoutePayload {
+    id: String,
+    /// `null`/absent means "follow Settings"; `direct` or a proxy URL otherwise.
+    #[serde(default)]
+    proxy: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct CallModePayload {
     enabled: bool,
 }
@@ -293,6 +301,24 @@ async fn handle_connection(mut stream: TcpStream, engine: DownloadEngine, expect
             }
             write_response(&mut stream, 200, "OK", "application/json", r#"{"ok":true}"#).await;
         }
+        ("POST", "/api/route") => match serde_json::from_str::<RoutePayload>(body) {
+            Ok(p) => match engine.reroute(&p.id, p.proxy.as_deref()).await {
+                Ok(applied) => {
+                    let json = serde_json::json!({ "ok": true, "proxy": applied }).to_string();
+                    write_response(&mut stream, 200, "OK", "application/json", &json).await;
+                }
+                // Refusals are the point here — a mid-transfer task, or a value the
+                // engine cannot use. A 200 would read as "it worked".
+                Err(e) => {
+                    let json = serde_json::json!({ "error": e }).to_string();
+                    write_response(&mut stream, 409, "Conflict", "application/json", &json).await;
+                }
+            },
+            Err(e) => {
+                let json = serde_json::json!({ "error": format!("Invalid JSON: {e}") }).to_string();
+                write_response(&mut stream, 400, "Bad Request", "application/json", &json).await;
+            }
+        },
         ("POST", "/api/call-mode") => {
             if let Ok(p) = serde_json::from_str::<CallModePayload>(body) {
                 engine.set_call_mode(p.enabled);

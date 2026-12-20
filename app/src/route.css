@@ -1,0 +1,119 @@
+/* Per-download route, in the list itself.
+
+   Kept in its own file so the row can gain a control without reaching into
+   precision.css — that file is where the type scale and the rhythm live, and it
+   is edited far more often than this menu changes. Everything here is scoped to
+   .pu-route* and inherits the theme variables, so light and dark both work. */
+
+.pu-routewrap {
+  position: relative;
+  display: flex;
+}
+
+/* A download carrying its own route is the exception, so its button stays lit
+   even when the row is not hovered — otherwise the one row that behaves
+   differently looks exactly like every other one. */
+.pu-routewrap button[data-custom] {
+  color: var(--pu-text);
+}
+
+.pu-routemenu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: 236px;
+  padding: 6px;
+  border: 1px solid var(--pu-line-2);
+  border-radius: 10px;
+  background: var(--pu-bg-2);
+  box-shadow: var(--pu-shadow), 0 18px 40px -18px rgba(0, 0, 0, 0.55);
+  text-align: left;
+  /* The row itself is a click target; nothing in here may bubble to it. */
+  cursor: default;
+}
+
+.pu-routemenu-head {
+  padding: 4px 8px 6px;
+  color: var(--pu-text-3);
+  font-size: 10px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.pu-routemenu > button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pu-text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+}
+
+.pu-routemenu > button:hover:not(:disabled) {
+  background: var(--pu-select);
+}
+
+.pu-routemenu > button:disabled {
+  color: var(--pu-text-3);
+  cursor: not-allowed;
+}
+
+.pu-routemenu > button b {
+  color: var(--pu-text-2);
+  font-weight: 400;
+}
+
+.pu-routemenu-custom {
+  display: flex;
+  gap: 4px;
+  padding: 4px 2px 2px;
+}
+
+.pu-routemenu-custom input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--pu-line-2);
+  border-radius: 6px;
+  background: var(--pu-bg);
+  color: var(--pu-text);
+  font: inherit;
+  font-size: 11px;
+}
+
+.pu-routemenu-custom input:focus {
+  outline: none;
+  border-color: var(--pu-text-3);
+}
+
+.pu-routemenu-custom button {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--pu-line-2);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pu-text);
+  font: inherit;
+  font-size: 11px;
+}
+
+.pu-routemenu-custom button:disabled {
+  color: var(--pu-text-3);
+}
+
+.pu-routemenu-note {
+  margin: 4px 4px 2px;
+  color: var(--pu-text-3);
+  font-size: 10.5px;
+  line-height: 1.35;
+}

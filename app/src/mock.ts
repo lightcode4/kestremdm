@@ -402,6 +402,11 @@ export function installMockBridge() {
         if (t && (t.status === 'paused' || t.status === 'failed')) t.status = 'active';
         return null;
       }
+      if (cmd === 'set_task_route') {
+        const t = byId(args?.id);
+        if (t) t.proxy = (args?.proxy as string | null) ?? null;
+        return t?.proxy ?? null;
+      }
       if (cmd === 'set_queue_held') {
         mockQueueHeld = Boolean(args?.held);
         return null;

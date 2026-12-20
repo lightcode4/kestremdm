@@ -92,6 +92,17 @@ async fn resume_download(state: State<'_, AppState>, id: String) -> Result<(), S
     state.engine.resume(&id).await
 }
 
+/// Change a download's route. Refused while it is transferring: the segments in
+/// flight already hold a client for the old route.
+#[tauri::command]
+async fn set_task_route(
+    state: State<'_, AppState>,
+    id: String,
+    proxy: Option<String>,
+) -> Result<Option<String>, String> {
+    state.engine.reroute(&id, proxy.as_deref()).await
+}
+
 #[tauri::command]
 async fn remove_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.engine.remove(&id).await
@@ -457,6 +468,7 @@ pub fn run() {
             set_auto_call_mode,
             set_proxy,
             detect_system_proxy,
+            set_task_route,
             set_queue_held,
             set_speed_limit,
             check_duplicate,

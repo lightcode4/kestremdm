@@ -1304,6 +1304,39 @@ impl DownloadEngine {
         Ok(task)
     }
 
+    /// Change which exit a download that is not currently transferring uses.
+    ///
+    /// Only a task that is paused, queued, failed or done can be re-routed: the
+    /// segment workers already in flight hold a client built for the old route,
+    /// and swapping half of them would split one file across two exits with no
+    /// way to say which bytes came from where. Returns the value that was
+    /// actually applied (`None` = follow Settings, `Some("direct")`, or a URL),
+    /// so a caller can show what happened instead of what it typed.
+    pub async fn reroute(&self, id: &str, route: Option<&str>) -> Result<Option<String>, String> {
+        let applied = normalize_task_proxy(route);
+        if applied.is_none() {
+            if let Some(raw) = route.map(str::trim).filter(|r| !r.is_empty()) {
+                return Err(format!(
+                    "not a route this build can use: {raw} (http://, https://, socks5://, socks5h://, or direct)"
+                ));
+            }
+        }
+
+        let mut guard = self.tasks.write().await;
+        let task = guard
+            .get_mut(id)
+            .ok_or_else(|| format!("no download with id {id}"))?;
+        if task.status == DownloadStatus::Active {
+            return Err(
+                "this download is transferring — pause it first, then change its route".to_string(),
+            );
+        }
+        task.proxy = applied.clone();
+        task.updated_at = Utc::now();
+        let _ = self.store.upsert(task);
+        Ok(applied)
+    }
+
     pub async fn pause(&self, id: &str) -> Result<(), String> {
         if let Some(tok) = self.tokens.write().await.remove(id) {
             tok.cancel();
@@ -2435,6 +2468,53 @@ mod tests {
         assert_eq!(got, 0);
         // A segment reset moves the total backwards: no garbage, just a fresh start.
         assert_eq!(r.sample(ms(6000), 1000), 0);
+    }
+
+    /// Re-routing is a change for the next attempt, and the refusals matter more
+    /// than the success: a task mid-transfer, an unknown id, and a value that is
+    /// not a route must all come back as errors rather than silently doing nothing.
+    #[tokio::test]
+    async fn reroute_changes_the_next_attempt_only() {
+        let engine = DownloadEngine::new(None, None).expect("engine init");
+        let mut task = task_fixture(std::path::Path::new("/tmp/kestrem-reroute.bin"));
+        task.id = "reroute-1".into();
+        engine.tasks.write().await.insert(task.id.clone(), task);
+
+        // Paused: allowed, and the value comes back normalised, not as typed.
+        let applied = engine.reroute("reroute-1", Some("  DIRECT ")).await.unwrap();
+        assert_eq!(applied.as_deref(), Some("direct"));
+        assert_eq!(
+            engine.tasks.read().await.get("reroute-1").unwrap().proxy.as_deref(),
+            Some("direct")
+        );
+
+        // Back to following Settings, spelled as an empty string.
+        assert_eq!(engine.reroute("reroute-1", Some("  ")).await.unwrap(), None);
+        assert_eq!(
+            engine.tasks.read().await.get("reroute-1").unwrap().proxy.as_deref(),
+            None
+        );
+
+        // A real address is kept verbatim; a bare host:port is refused.
+        assert_eq!(
+            engine.reroute("reroute-1", Some("socks5h://127.0.0.1:1080")).await.unwrap().as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        let err = engine.reroute("reroute-1", Some("127.0.0.1:1080")).await.unwrap_err();
+        assert!(err.contains("not a route"), "{err}");
+        // The refusal must not have changed what was there.
+        assert_eq!(
+            engine.tasks.read().await.get("reroute-1").unwrap().proxy.as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+
+        assert!(engine.reroute("nope", Some("direct")).await.unwrap_err().contains("no download"));
+
+        // Mid-transfer: refused, because half the segments already hold a client
+        // built for the old route.
+        engine.tasks.write().await.get_mut("reroute-1").unwrap().status = DownloadStatus::Active;
+        let err = engine.reroute("reroute-1", Some("direct")).await.unwrap_err();
+        assert!(err.contains("pause it first"), "{err}");
     }
 
     #[tokio::test]
