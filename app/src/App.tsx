@@ -114,6 +114,28 @@ const BOTTLENECK_STYLE: Record<Bottleneck, { label: string; tone: string }> = {
   measuring: { label: 'Measuring', tone: 'text-zinc-400 border-zinc-700' },
 };
 
+/**
+ * Torrents are the one transfer an HTTP proxy cannot carry in full, and the
+ * backends each speak a different one. Saying so here is cheaper than letting a
+ * user discover it from a failed magnet.
+ */
+function torrentProxyNote(proxy: string): string {
+  const p = proxy.trim().toLowerCase();
+  if (p === '' || p === 'system' || p === 'auto') {
+    return 'Torrents go direct: "system" does not cover peer connections.';
+  }
+  if (p.startsWith('socks5')) {
+    return 'Torrents need rqbit for SOCKS and carry peer traffic too; with only aria2 installed a torrent is refused rather than sent direct.';
+  }
+  if (p.startsWith('http://')) {
+    return 'Torrents use aria2: the .torrent fetch, HTTP trackers and webseeds go through the proxy. Peer connections cannot.';
+  }
+  if (p.startsWith('https://')) {
+    return 'Torrents are refused with an https:// proxy — aria2 only speaks plain http:// ones.';
+  }
+  return '';
+}
+
 function segmentColor(s: { completed: boolean; stolen: boolean; retries: number }): string {
   if (s.completed) return 'bg-emerald-400';
   if (s.retries > 0) return 'bg-rose-400';
@@ -2485,6 +2507,9 @@ export default function App() {
                     would be ignored by the engine.
                   </span>
                 )}
+                <div className="dl-sub st-proxy-note">
+                  {torrentProxyNote(editProxy)}
+                </div>
               </section>
 
               <section className="st-sec" aria-labelledby="st-hours">

@@ -449,7 +449,7 @@ mod live_tests {
 
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(usize, usize, usize)>::new()));
         let sink = seen.clone();
-        let _ = crate::torrent::download_torrent(&url, &dir, cancel, move |p| {
+        let _ = crate::torrent::download_torrent(&url, &dir, None, cancel, move |p| {
             if let Some(pieces) = p.pieces {
                 let done = pieces.iter().filter(|d| **d).count();
                 sink.lock().unwrap().push((pieces.len(), done, p.peers));

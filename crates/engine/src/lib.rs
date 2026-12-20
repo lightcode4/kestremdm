@@ -1426,7 +1426,8 @@ impl DownloadEngine {
         let tasks_ref = self.tasks.clone();
         let task_id = task.id.clone();
 
-        let res = download_torrent(&task.url, &task.destination, cancel.clone(), |p| {
+        let proxy = self.proxy().await;
+        let res = download_torrent(&task.url, &task.destination, proxy.as_deref(), cancel.clone(), |p| {
             if let Ok(mut guard) = tasks_ref.try_write() {
                 if let Some(t) = guard.get_mut(&task_id) {
                     t.downloaded_bytes = p.downloaded_bytes;

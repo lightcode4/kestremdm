@@ -70,24 +70,130 @@ pub fn parse_magnet(uri: &str) -> Result<MagnetMetadata, String> {
     })
 }
 
+/// How a torrent backend has to be told about the user's proxy — or why it
+/// cannot be told at all.
+///
+/// BitTorrent carries two different things: tracker and webseed requests (plain
+/// HTTP) and peer connections (raw TCP). An HTTP proxy can only relay the first
+/// kind; a SOCKS proxy tunnels both. The two backends each speak one of them, so
+/// the route decides which backend can honour the setting:
+///
+/// - `aria2c`: HTTP proxy only (`--all-proxy`)
+/// - `rqbit`: SOCKS5 only (`--socks-url`)
+///
+/// Returning an error rather than falling back to direct is deliberate. A
+/// download manager that quietly bypasses the proxy for *some* transfers is
+/// worse than one that refuses: the traffic the user meant to route is the
+/// traffic that leaks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TorrentRoute {
+    /// No proxy configured (or "system", which we do not interpret for peers).
+    Direct,
+    /// HTTP proxy. Covers the `.torrent` fetch, HTTP(S) trackers and webseeds;
+    /// peer TCP connections still go direct, which no HTTP proxy can change.
+    Http {
+        /// `host:port`, the form aria2 wants.
+        authority: String,
+        user: Option<String>,
+        pass: Option<String>,
+    },
+    /// SOCKS5. Carries peer connections too, so this is the route that actually
+    /// hides a torrent.
+    Socks { url: String },
+}
+
+pub fn torrent_route(proxy: Option<&str>) -> Result<TorrentRoute, String> {
+    let Some(raw) = proxy.map(str::trim).filter(|p| !p.is_empty() && *p != "system") else {
+        return Ok(TorrentRoute::Direct);
+    };
+    let parsed = Url::parse(raw).map_err(|_| format!("'{raw}' is not a proxy URL"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("'{raw}' has no host"))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| format!("'{raw}' has no port"))?;
+
+    let user = if parsed.username().is_empty() {
+        None
+    } else {
+        Some(parsed.username().to_string())
+    };
+    let pass = parsed.password().map(str::to_string);
+
+    match parsed.scheme() {
+        "http" => Ok(TorrentRoute::Http {
+            authority: format!("{host}:{port}"),
+            user,
+            pass,
+        }),
+        // aria2's `--all-proxy` takes `[http://][USER:PASSWORD@]HOST[:PORT]`.
+        // There is no TLS-to-proxy form, so accepting https:// here would mean
+        // silently downgrading to a plaintext hop.
+        "https" => Err(
+            "aria2 only speaks plain http:// proxies, so an https:// proxy cannot carry torrents. \
+             Point torrents at the proxy's http:// endpoint or clear the proxy."
+                .to_string(),
+        ),
+        "socks5" | "socks5h" => Ok(TorrentRoute::Socks {
+            url: raw.to_string(),
+        }),
+        "socks4" | "socks4a" => Err(
+            "rqbit speaks SOCKS5 only; a SOCKS4 proxy cannot carry torrents here.".to_string(),
+        ),
+        other => Err(format!(
+            "'{other}://' is not a proxy scheme a torrent backend can use (http:// or socks5://)"
+        )),
+    }
+}
+
+/// Pick a backend that can actually honour `route`, preferring aria2 when both
+/// could. The error text names the missing piece, because "install it" is the
+/// only fix a user has.
+pub fn backend_for(route: &TorrentRoute) -> Result<(&'static str, PathBuf), String> {
+    let found = find_torrent_backend();
+    match route {
+        TorrentRoute::Direct => found.ok_or_else(|| {
+            "No BitTorrent backend found. Install `aria2` (`brew install aria2`) or `rqbit` to download magnets/torrents.".to_string()
+        }),
+        TorrentRoute::Http { .. } => match found {
+            Some(("aria2c", path)) => Ok(("aria2c", path)),
+            _ => Err(
+                "An http:// proxy cannot carry torrents with rqbit, which speaks SOCKS5 only. \
+                 Install `aria2` (`brew install aria2`) to route torrents, or accept direct torrent \
+                 traffic."
+                    .to_string(),
+            ),
+        },
+        TorrentRoute::Socks { .. } => find_named("rqbit").ok_or_else(|| {
+            "aria2 cannot use a SOCKS proxy, and torrents are the one thing that would then go \
+             direct — so this is refused instead. Install `rqbit` (`cargo install rqbit`) to \
+             tunnel torrents, or clear the proxy."
+                .to_string()
+        }),
+    }
+}
+
 pub fn find_torrent_backend() -> Option<(&'static str, PathBuf)> {
-    for bin in ["aria2c", "rqbit"] {
-        let candidates = [
-            PathBuf::from(format!("/opt/homebrew/bin/{bin}")),
-            PathBuf::from(format!("/usr/local/bin/{bin}")),
-            PathBuf::from(format!("/usr/bin/{bin}")),
-        ];
-        for c in candidates {
-            if c.exists() {
-                return Some((bin, c));
-            }
+    ["aria2c", "rqbit"].iter().find_map(|bin| find_named(bin))
+}
+
+fn find_named(bin: &'static str) -> Option<(&'static str, PathBuf)> {
+    let candidates = [
+        PathBuf::from(format!("/opt/homebrew/bin/{bin}")),
+        PathBuf::from(format!("/usr/local/bin/{bin}")),
+        PathBuf::from(format!("/usr/bin/{bin}")),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return Some((bin, c));
         }
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let full = dir.join(bin);
-                if full.exists() {
-                    return Some((bin, full));
-                }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let full = dir.join(bin);
+            if full.exists() {
+                return Some((bin, full));
             }
         }
     }
@@ -108,24 +214,90 @@ pub struct TorrentProgress {
 }
 
 /// Download a magnet link or `.torrent` using the detected BitTorrent backend (`aria2c` or `rqbit`).
+///
+/// `proxy` is the same string the rest of the engine uses. It is refused rather
+/// than ignored when the available backend cannot honour it (see
+/// [`TorrentRoute`]).
 pub async fn download_torrent<F>(
     uri: &str,
     dest_dir: &Path,
+    proxy: Option<&str>,
     cancel: CancellationToken,
     on_progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(TorrentProgress),
 {
-    let (name, bin_path) = find_torrent_backend().ok_or_else(|| {
-        "No BitTorrent backend found. Install `aria2` (`brew install aria2`) or `rqbit` to download magnets/torrents.".to_string()
-    })?;
+    let route = torrent_route(proxy)?;
+    let (name, bin_path) = backend_for(&route)?;
 
     if name == "aria2c" {
-        download_with_aria2(&bin_path, uri, dest_dir, cancel, on_progress).await
+        download_with_aria2(&bin_path, uri, dest_dir, &route, cancel, on_progress).await
     } else {
-        download_console(&name, &bin_path, uri, dest_dir, cancel, on_progress).await
+        download_console(&name, &bin_path, uri, dest_dir, &route, cancel, on_progress).await
     }
+}
+
+/// A temp file removed when it goes out of scope, including on the cancel and
+/// error paths.
+struct PrivateConf {
+    path: PathBuf,
+}
+
+impl Drop for PrivateConf {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Write aria2's proxy options to a 0600 file. `ps` shows argv to every local
+/// user, and a proxy URL can carry `user:password@`; a config file keeps the
+/// credential out of the process table.
+fn aria2_proxy_conf(route: &TorrentRoute) -> Result<Option<PrivateConf>, String> {
+    let (authority, user, pass) = match route {
+        TorrentRoute::Direct => return Ok(None),
+        TorrentRoute::Http {
+            authority,
+            user,
+            pass,
+        } => (authority, user, pass),
+        TorrentRoute::Socks { .. } => {
+            return Err("aria2 cannot use a SOCKS proxy".to_string());
+        }
+    };
+
+    let mut body = format!("all-proxy=http://{authority}\n");
+    if let Some(user) = user {
+        // Newlines would end the option early and let the rest of the string be
+        // parsed as another option.
+        body.push_str(&format!(
+            "all-proxy-user={}\n",
+            user.replace(['\n', '\r'], "")
+        ));
+    }
+    if let Some(pass) = pass {
+        body.push_str(&format!(
+            "all-proxy-passwd={}\n",
+            pass.replace(['\n', '\r'], "")
+        ));
+    }
+
+    let path = std::env::temp_dir().join(format!("kestrem-aria2-{}.conf", piece::rpc_secret()));
+    let conf = PrivateConf { path };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write;
+    let mut file = opts
+        .open(&conf.path)
+        .map_err(|e| format!("Failed to write aria2 proxy config: {e}"))?;
+    file.write_all(body.as_bytes())
+        .map_err(|e| format!("Failed to write aria2 proxy config: {e}"))?;
+    Ok(Some(conf))
 }
 
 /// aria2 with its JSON-RPC endpoint on a loopback port we picked, so progress can
@@ -136,6 +308,7 @@ async fn download_with_aria2<F>(
     bin_path: &Path,
     uri: &str,
     dest_dir: &Path,
+    route: &TorrentRoute,
     cancel: CancellationToken,
     mut on_progress: F,
 ) -> Result<(), String>
@@ -146,20 +319,28 @@ where
         piece::free_port().ok_or_else(|| "No free loopback port for aria2 RPC".to_string())?;
     let secret = piece::rpc_secret();
 
+    // The proxy goes in a 0600 config file, not on the command line: argv is
+    // world-readable through `ps` on macOS, and a proxy URL can carry a password.
+    let conf = aria2_proxy_conf(route)?;
+
     let mut cmd = Command::new(bin_path);
-    cmd.args([
-        "--seed-time=0",
-        "--summary-interval=1",
-        "--console-log-level=notice",
-        "--enable-rpc",
-        "--rpc-listen-all=false",
-        &format!("--rpc-listen-port={port}"),
-        &format!("--rpc-secret={secret}"),
-        "-d",
-        &dest_dir.to_string_lossy(),
-        "--",
-        uri,
-    ]);
+    let mut args = vec![
+        "--seed-time=0".to_string(),
+        "--summary-interval=1".to_string(),
+        "--console-log-level=notice".to_string(),
+        "--enable-rpc".to_string(),
+        "--rpc-listen-all=false".to_string(),
+        format!("--rpc-listen-port={port}"),
+        format!("--rpc-secret={secret}"),
+    ];
+    if let Some(conf) = &conf {
+        args.push(format!("--conf-path={}", conf.path.display()));
+    }
+    args.push("-d".to_string());
+    args.push(dest_dir.to_string_lossy().to_string());
+    args.push("--".to_string());
+    args.push(uri.to_string());
+    cmd.args(&args);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -250,12 +431,14 @@ where
     Ok(())
 }
 
-/// rqbit path: no RPC bitfield we rely on, so progress stays at totals.
+/// rqbit path: no RPC bitfield we rely on, so progress stays at totals. rqbit's
+/// SOCKS flag is global, so it goes before the subcommand.
 async fn download_console<F>(
     name: &str,
     bin_path: &Path,
     uri: &str,
     dest_dir: &Path,
+    route: &TorrentRoute,
     cancel: CancellationToken,
     mut on_progress: F,
 ) -> Result<(), String>
@@ -263,6 +446,15 @@ where
     F: FnMut(TorrentProgress),
 {
     let mut cmd = Command::new(bin_path);
+    match route {
+        TorrentRoute::Direct => {}
+        TorrentRoute::Socks { url } => {
+            cmd.args(["--socks-url", url]);
+        }
+        TorrentRoute::Http { .. } => {
+            return Err(format!("{name} has no HTTP proxy support"));
+        }
+    }
     cmd.args(["download", "-o", &dest_dir.to_string_lossy(), "--", uri]);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
@@ -362,4 +554,87 @@ fn parse_human_bytes(s: &str) -> Option<u64> {
         _ => 1.0,
     };
     Some((num * mult) as u64)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn no_proxy_and_system_mean_direct() {
+        assert_eq!(torrent_route(None), Ok(TorrentRoute::Direct));
+        assert_eq!(torrent_route(Some("")), Ok(TorrentRoute::Direct));
+        // "system" is reqwest's environment handling; it says nothing about peer
+        // connections, so torrents stay direct rather than pretending otherwise.
+        assert_eq!(torrent_route(Some("system")), Ok(TorrentRoute::Direct));
+    }
+
+    #[test]
+    fn http_proxy_becomes_the_authority_aria2_wants() {
+        assert_eq!(
+            torrent_route(Some("http://proxy.corp:8080")),
+            Ok(TorrentRoute::Http {
+                authority: "proxy.corp:8080".into(),
+                user: None,
+                pass: None,
+            })
+        );
+        assert_eq!(
+            torrent_route(Some("http://scott:s3cret@proxy.corp:3128")),
+            Ok(TorrentRoute::Http {
+                authority: "proxy.corp:3128".into(),
+                user: Some("scott".into()),
+                pass: Some("s3cret".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn socks5_keeps_the_url_rqbit_understands() {
+        assert_eq!(
+            torrent_route(Some("socks5h://user:pw@127.0.0.1:1080")),
+            Ok(TorrentRoute::Socks {
+                url: "socks5h://user:pw@127.0.0.1:1080".into()
+            })
+        );
+    }
+
+    // Each of these is a case where letting the torrent run would send traffic
+    // around the proxy the user asked for. Refusing is the whole point.
+    #[test]
+    fn schemes_a_backend_cannot_use_are_refused() {
+        assert!(torrent_route(Some("https://proxy.corp:443")).is_err());
+        assert!(torrent_route(Some("socks4://127.0.0.1:1080")).is_err());
+        assert!(torrent_route(Some("ftp://proxy.corp:21")).is_err());
+        assert!(torrent_route(Some("http://")).is_err());
+    }
+
+    #[test]
+    fn the_conf_file_holds_the_credentials_and_is_private() {
+        let route = TorrentRoute::Http {
+            authority: "proxy.corp:3128".into(),
+            user: Some("scott".into()),
+            pass: Some("s3cret".into()),
+        };
+        let conf = aria2_proxy_conf(&route).unwrap().expect("a conf for a proxy");
+        let body = std::fs::read_to_string(&conf.path).unwrap();
+        assert_eq!(
+            body,
+            "all-proxy=http://proxy.corp:3128\nall-proxy-user=scott\nall-proxy-passwd=s3cret\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&conf.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the proxy password is in this file");
+        }
+        let path = conf.path.clone();
+        drop(conf);
+        assert!(!path.exists(), "the conf must not outlive the download");
+    }
+
+    #[test]
+    fn direct_needs_no_conf_file() {
+        assert!(aria2_proxy_conf(&TorrentRoute::Direct).unwrap().is_none());
+    }
 }
