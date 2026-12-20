@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Turn the master artwork into every icon this project ships.
+
+One painted source (a flat image with a background, a shadow and a watermark in
+the corner) has to become: the macOS .icns, a Windows .ico, the PNG sizes Tauri
+asks for, the extension's four sizes, and the logo on the landing page. Doing
+that by hand once is fine; doing it again when the mark changes is how a product
+ends up with four slightly different logos.
+
+So: the mark is lifted out by colour (it is the only saturated thing in the
+frame), the tile behind it is drawn here rather than cropped, and every output
+is a resample of one 1024 master. A rounded square drawn at 1024 and downsampled
+stays a rounded square at 16; a cropped one keeps whatever faint edge the
+original had, in the wrong place.
+
+    tools/make_icons.py <master.webp|png>
+
+Requires Pillow. Everything it writes is committed, so this only has to run when
+the artwork changes.
+"""
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFilter
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# The tile. Near-black, a hair lighter than pure black so it is still a shape on
+# a black desktop, with a 1px-ish rim that survives being scaled down.
+TILE = (10, 10, 11, 255)
+RIM = (28, 28, 32, 255)
+RADIUS = 0.225          # of the canvas; the squircle Apple and Microsoft both use
+MARK = 0.60             # of the canvas, measured across the mark's own bounds
+SMALL_MARK = 0.74       # the same, at 16-48 px, where a wide margin is wasted
+
+
+def load_mark(path: Path) -> Image.Image:
+    """The wing and the bolt, with everything else removed."""
+    src = Image.open(path).convert("RGB")
+    pixels = src.load()
+    w, h = src.size
+
+    mask = Image.new("L", (w, h), 0)
+    out = mask.load()
+    left, top, right, bottom = w, h, 0, 0
+    for y in range(h):
+        for x in range(w):
+            r, g, b = pixels[x, y]
+            # Saturation, not brightness: the tile and the background are grey,
+            # the mark is cyan and orange. A watermark in the corner is neither.
+            if max(r, g, b) - min(r, g, b) > 40 and max(r, g, b) > 60:
+                out[x, y] = 255
+                left, top = min(left, x), min(top, y)
+                right, bottom = max(right, x), max(bottom, y)
+
+    if right <= left:
+        raise SystemExit(f"no mark found in {path}: is the artwork still coloured?")
+
+    # Feather by a pixel: a hard cut-out of an antialiased drawing leaves a
+    # stair-step edge that shows up badly at 512.
+    mask = mask.filter(ImageFilter.GaussianBlur(0.7))
+
+    rgba = src.convert("RGBA")
+    rgba.putalpha(mask)
+    return rgba.crop((left, top, right + 1, bottom + 1))
+
+
+def rounded_tile(size: int) -> Image.Image:
+    tile = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(tile)
+    radius = int(size * RADIUS)
+    draw.rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=TILE)
+    # Inset rim, drawn only where the tile already is, so the corners stay clean.
+    inset = max(1, round(size * 0.004))
+    draw.rounded_rectangle(
+        [inset, inset, size - 1 - inset, size - 1 - inset],
+        radius=radius - inset,
+        outline=RIM,
+        width=max(1, round(size * 0.004)),
+    )
+    return tile
+
+
+def compose(mark: Image.Image, size: int = 1024, ratio: float = MARK) -> Image.Image:
+    canvas = rounded_tile(size)
+
+    # Fit the mark inside MARK of the canvas, keeping its proportions, then place
+    # it slightly above centre: the chevron at the bottom reads as part of the
+    # arrow, and centring the bounding box would push the wing's tip into the rim.
+    target = int(size * ratio)
+    scale = min(target / mark.width, target / mark.height)
+    fitted = mark.resize(
+        (max(1, round(mark.width * scale)), max(1, round(mark.height * scale))),
+        Image.LANCZOS,
+    )
+    x = (size - fitted.width) // 2
+    y = (size - fitted.height) // 2 - int(size * 0.01)
+    canvas.alpha_composite(fitted, (x, y))
+    return canvas
+
+
+def save_ico(master: Image.Image, out: Path) -> None:
+    sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+    master.save(out, format="ICO", sizes=sizes)
+
+
+def save_icns(master: Image.Image, out: Path) -> None:
+    """iconutil wants an .iconset folder with these exact names."""
+    with tempfile.TemporaryDirectory() as tmp:
+        iconset = Path(tmp) / "icon.iconset"
+        iconset.mkdir()
+        for name, px in [
+            ("icon_16x16.png", 16),
+            ("icon_16x16@2x.png", 32),
+            ("icon_32x32.png", 32),
+            ("icon_32x32@2x.png", 64),
+            ("icon_128x128.png", 128),
+            ("icon_128x128@2x.png", 256),
+            ("icon_256x256.png", 256),
+            ("icon_256x256@2x.png", 512),
+            ("icon_512x512.png", 512),
+            ("icon_512x512@2x.png", 1024),
+        ]:
+            master.resize((px, px), Image.LANCZOS).save(iconset / name)
+        subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(out)], check=True)
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        raise SystemExit(__doc__)
+    mark = load_mark(Path(sys.argv[1]))
+    master = compose(mark)
+    master.save(ROOT / "tools" / "icon-master.png")
+
+    def write(rel: str, px: int) -> None:
+        path = ROOT / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Below about 48 the mark is a few pixels wide and the tile's margin is
+        # wasted space: at those sizes it is redrawn larger rather than shrunk.
+        image = (
+            compose(mark, px, SMALL_MARK) if px <= 48 else master.resize((px, px), Image.LANCZOS)
+        )
+        image.save(path)
+        print(f"{rel:<34} {px}x{px}")
+
+    # Tauri reads these; the names are fixed by tauri.conf.json.
+    write("app/src-tauri/icons/32x32.png", 32)
+    write("app/src-tauri/icons/128x128.png", 128)
+    write("app/src-tauri/icons/128x128@2x.png", 256)
+    write("app/src-tauri/icons/icon.png", 512)
+    save_icns(master, ROOT / "app/src-tauri/icons/icon.icns")
+    print(f"{'app/src-tauri/icons/icon.icns':<34} 10 sizes")
+
+    for px in (16, 32, 48, 128):
+        write(f"extension/icons/{px}.png", px)
+    # Windows picks 16/24/32/48/256 out of the .ico; drawing those larger here
+    # means the .ico is not a downscale of a 60%-full master either.
+    save_ico(compose(mark, 256, SMALL_MARK), ROOT / "app/src-tauri/icons/icon.ico")
+
+    # The landing page shows it at 128; docs/ is what gets copied to the site.
+    write("docs/kestrem-icon.png", 128)
+    # The app's own header, two files: the tiled icon for anything that shows a
+    # product tile, and the mark alone for the header, where a 20px dark tile on
+    # a dark bar is invisible and the tile's corners are mush at that size.
+    write("app/public/kestrel-icon.png", 128)
+    mark_only = mark.copy()
+    pad = int(max(mark.size) * 0.04)
+    padded = Image.new("RGBA", (mark.width + pad * 2, mark.height + pad * 2), (0, 0, 0, 0))
+    padded.alpha_composite(mark_only, (pad, pad))
+    padded.save(ROOT / "app/public/kestrel-mark.png")
+    print(f"{'app/public/kestrel-mark.png':<34} {padded.width}x{padded.height}")
+
+
+if __name__ == "__main__":
+    main()

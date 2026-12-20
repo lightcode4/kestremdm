@@ -1231,7 +1231,7 @@ export default function App() {
       {/* Header */}
       <header className="k-top">
         <div className="k-brand">
-          <img src="/kestrel-icon.png" alt="KestremDM" />
+          <img src="/kestrel-mark.png" alt="KestremDM" />
           <div className="leading-tight">
             <b className="block">KestremDM</b>
             <span>segment engine</span>

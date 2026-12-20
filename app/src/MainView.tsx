@@ -227,7 +227,7 @@ export default function MainView(p: Props) {
     <div className="pu" data-theme={p.theme}>
       <header className="pu-bar">
         <div className="pu-brand">
-          <img src="/kestrel-icon.png" alt="" />
+          <img src="/kestrel-mark.png" alt="" />
           <span>KestremDM</span>
         </div>
 
