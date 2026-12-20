@@ -4,6 +4,14 @@ Everything the Chrome Web Store asks for, at the sizes it asks for, except where
 noted below. Regenerate the tiles with the command in the last section; the
 screenshots come from the real interface against `?mock=1`.
 
+- `listing.md` — name, short description, category, single-purpose statement,
+  the detailed description, screenshot captions and the submission checklist,
+  written to be pasted into the form. Character counts measured.
+- `privacy.md` / `privacy.html` — the privacy policy, in Markdown and as a
+  self-contained page. Every claim was checked against the extension's code:
+  the only host it ever contacts is `127.0.0.1`. Publish the HTML somewhere
+  stable (GitHub Pages on this repo is the obvious place) before submitting.
+
 | File | Size | Where it goes |
 |---|---|---|
 | `icon-128.png` | 128×128 | Store icon — the extension's own `icons/128.png`, not a redraw |
