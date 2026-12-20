@@ -980,9 +980,16 @@ async fn download_segment(
                     }
 
                     let disk_start = Instant::now();
-                    file.write_all(write_slice)
-                        .await
-                        .map_err(|e| format!("Disk write error: {e}"))?;
+                    file.write_all(write_slice).await.map_err(|e| {
+                        // A volume that filled up is not a network fault and must not
+                        // be retried as one: retrying writes the same bytes to the
+                        // same full disk. Say what happened and stop.
+                        if e.raw_os_error() == Some(28) || e.raw_os_error() == Some(112) {
+                            "Not enough disk space: the volume filled while writing".to_string()
+                        } else {
+                            format!("Disk write error: {e}")
+                        }
+                    })?;
                     win_disk += disk_start.elapsed().as_micros();
 
                     hasher.update(write_slice);

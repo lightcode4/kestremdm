@@ -1948,6 +1948,7 @@ version = "0.4.0"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
+ "fs2",
  "futures-util",
  "hex",
  "reqwest 0.12.28",

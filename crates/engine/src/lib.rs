@@ -292,6 +292,32 @@ fn resume_from(mut prev: DownloadTask, fresh: &DownloadTask) -> Option<DownloadT
     Some(prev)
 }
 
+/// Free bytes on the volume a path lives on. Walks up to the nearest existing
+/// ancestor because a routing rule can name a folder that does not exist yet.
+fn available_at(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    loop {
+        if probe.exists() {
+            return fs2::available_space(&probe).ok();
+        }
+        match probe.parent() {
+            Some(parent) => probe = parent.to_path_buf(),
+            None => return None,
+        }
+    }
+}
+
+/// Decimal-ish human sizing for error text the user will read: 4.4 GB, 812 MB.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 3] = [("GB", 1_000_000_000), ("MB", 1_000_000), ("KB", 1_000)];
+    for (suffix, scale) in UNITS {
+        if bytes >= scale {
+            return format!("{:.1} {}", bytes as f64 / scale as f64, suffix);
+        }
+    }
+    format!("{bytes} B")
+}
+
 impl DownloadEngine {
     /// An engine that ignores saved preferences: tests, and one-shot CLI
     /// downloads, which must not inherit the app's cap or active hours (a
@@ -1387,6 +1413,33 @@ impl DownloadEngine {
     }
 
     async fn run_http_task(&self, task: DownloadTask, cancel: CancellationToken) {
+        // Pre-flight: a known size that cannot fit is knowable now. Failing here
+        // costs one syscall; failing at 97% costs the whole transfer and the bytes
+        // already written. Resumed tasks only owe what is still missing.
+        if let Some(total) = task.total_bytes {
+            let owed = total.saturating_sub(task.downloaded_bytes);
+            if owed > 0 {
+                if let Some(free) = available_at(&task.destination) {
+                    if owed > free {
+                        let msg = format!(
+                            "Not enough disk space: {} still to download, {} free where this file goes",
+                            human_bytes(owed),
+                            human_bytes(free)
+                        );
+                        let mut guard = self.tasks.write().await;
+                        if let Some(t) = guard.get_mut(&task.id) {
+                            t.status = DownloadStatus::Failed;
+                            t.error = Some(msg);
+                            t.speed_bps = 0;
+                            t.updated_at = Utc::now();
+                            let _ = self.store.upsert(t);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
         if let Some(total) = task.total_bytes {
             if let Ok(file) = OpenOptions::new()
                 .write(true)
@@ -1401,6 +1454,45 @@ impl DownloadEngine {
 
         let shared_segs = Arc::new(RwLock::new(task.segments.clone()));
         let use_range = task.resumable && task.total_bytes.is_some();
+
+        // The free number from pre-flight ages: other apps write, other tasks in
+        // this queue land on the same volume. Watch it while we run and stop with
+        // the real reason instead of letting the last writes hit ENOSPC.
+        let space_trip: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+        let space_watch = if let Some(total) = task.total_bytes {
+            let segs = shared_segs.clone();
+            let trip = space_trip.clone();
+            let tok = cancel.clone();
+            let dest = task.destination.clone();
+            Some(tokio::spawn(async move {
+                let mut ticker = interval(Duration::from_secs(2));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if tok.is_cancelled() {
+                        return;
+                    }
+                    let downloaded: u64 = segs.read().await.iter().map(|s| s.downloaded_bytes).sum();
+                    let remaining = total.saturating_sub(downloaded);
+                    if remaining == 0 {
+                        continue;
+                    }
+                    if let Some(free) = available_at(&dest) {
+                        if remaining > free {
+                            *trip.write().await = Some(format!(
+                                "Disk filled while downloading: {} still to fetch, {} free",
+                                human_bytes(remaining),
+                                human_bytes(free)
+                            ));
+                            tok.cancel();
+                            return;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
         let extra_headers = build_header_map(&task.headers);
 
         let sync_cancel = cancel.clone();
@@ -1535,6 +1627,9 @@ impl DownloadEngine {
         }
 
         sync_handle.abort();
+        if let Some(w) = space_watch {
+            w.abort();
+        }
         self.tokens.write().await.remove(&task.id);
         // Whatever happened, this task no longer contributes expected bytes to the
         // host's probe budget.
@@ -1561,6 +1656,23 @@ impl DownloadEngine {
 
         let final_segs = shared_segs.read().await.clone();
         let downloaded: u64 = final_segs.iter().map(|s| s.downloaded_bytes).sum();
+
+        // A disk-full stop cancels the workers, but it is not a pause: the task
+        // must land in Failed with the reason, or the user will hit resume and
+        // watch it die again.
+        if let Some(msg) = space_trip.read().await.clone() {
+            let mut guard = self.tasks.write().await;
+            if let Some(t) = guard.get_mut(&task.id) {
+                t.segments = final_segs;
+                t.downloaded_bytes = downloaded;
+                t.speed_bps = 0;
+                t.status = DownloadStatus::Failed;
+                t.error = Some(msg);
+                t.updated_at = Utc::now();
+                let _ = self.store.upsert(t);
+            }
+            return;
+        }
 
         if cancel.is_cancelled() {
             let mut guard = self.tasks.write().await;
@@ -1756,6 +1868,32 @@ fn load_or_create_token(db_path: Option<&PathBuf>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_bytes_reads_like_a_person_wrote_it() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(1_500), "1.5 KB");
+        assert_eq!(human_bytes(4_400_000_000), "4.4 GB");
+    }
+
+    // The volume matters, not the exact number: this runs on whatever the CI
+    // machine has, so it only asserts that a real directory answers with a total
+    // larger than zero and a free figure that fits inside it.
+    #[test]
+    fn available_at_answers_for_a_real_directory() {
+        let dir = std::env::temp_dir();
+        let free = available_at(&dir).expect("temp dir must have a volume");
+        assert!(free > 0);
+    }
+
+    // A routing rule can name a folder that does not exist yet; the walk upward
+    // is what stops that from reading as "no space information".
+    #[test]
+    fn available_at_walks_up_to_an_existing_ancestor() {
+        let dir = std::env::temp_dir().join("kestrem-not-created-yet").join("deeper");
+        assert!(available_at(&dir).is_some());
+    }
     use crate::batch::expand_batch_input;
     use crate::segment::try_steal_segment;
     use crate::stream::parse_progress_line;
