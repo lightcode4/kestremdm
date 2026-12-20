@@ -49,6 +49,13 @@ const CONGESTION_RETRIES: u32 = 12;
 /// never moves.
 const SILENCE_RETRIES: u32 = 12;
 
+/// How many times one worker may abandon its current URL for a faster one.
+///
+/// Two is enough to fix a bad initial assignment, and bounded so a table of
+/// mirrors that keeps changing its mind cannot turn into a download that moves
+/// house five times and finishes last.
+const MAX_REROUTES: u32 = 2;
+
 /// Marks an attempt that was turned away by the host's ceiling. It travels as an
 /// error because that is how the attempt unwinds, but the worker treats it as
 /// "not finished, not a failure": the connection slot is released and the segment
@@ -61,6 +68,11 @@ const CONGESTION_MARK: &str = "\u{1}congestion";
 /// segment stays incomplete and the worker rejoins the queue: the point of the
 /// probe is fewer sockets, not fewer bytes, so the work has to survive it.
 const YIELD_MARK: &str = "\u{1}yield";
+
+/// Returned when the URL this worker is reading from has been measured at half
+/// the rate of a live peer. Like `YIELD_MARK`, the bytes already written stay
+/// written: the point is to move the socket, not to lose the work.
+const REROUTE_MARK: &str = "\u{1}reroute";
 
 /// The host accepted the request and then sent nothing. Distinct from a reset:
 /// a reset is the host saying "too many", silence is it saying nothing at all.
@@ -599,6 +611,7 @@ pub async fn run_segment_worker(
     // cycling until the retry budget runs out.
     let mut urls_tried: u32 = 0;
     let mut congestions: u32 = 0;
+    let mut reroutes: u32 = 0;
 
     seg_trace(|| format!("worker {initial_index} up"));
 
@@ -648,6 +661,9 @@ pub async fn run_segment_worker(
             pool.as_ref().zip(socket).map(|(p, i)| (p.clone(), i)),
             rank,
             silence.clone(),
+            health.clone(),
+            url_index,
+            reroutes < MAX_REROUTES,
         )
         .await;
         drop(permit);
@@ -690,6 +706,14 @@ pub async fn run_segment_worker(
                     // The bytes written so far are recorded, so the segment
                     // continues from where it stopped instead of restarting.
                     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    continue;
+                }
+                if e.starts_with(REROUTE_MARK) {
+                    // A peer was measured at twice this URL's rate. The bytes are
+                    // on disk and hashed, so this resumes on the other host at the
+                    // same offset; the cursor moves so `pick` is free to choose it.
+                    reroutes += 1;
+                    url_cursor = url_cursor.wrapping_add(1);
                     continue;
                 }
                 if e.starts_with(SILENCE_MARK) {
@@ -797,6 +821,9 @@ async fn download_segment(
     socket: Option<(Arc<crate::connpool::ConnPool>, usize)>,
     rank: u32,
     silence: Arc<SilenceWatch>,
+    health: Arc<MirrorHealth>,
+    url_index: usize,
+    may_reroute: bool,
 ) -> Result<(), String> {
     loop {
         if cancel.is_cancelled() {
@@ -1078,6 +1105,7 @@ async fn download_segment(
                     }
 
                     let elapsed = window_start.elapsed().as_secs_f64();
+                    let mut sampled_bps: u64 = 0;
                     let finished_early = {
                         let mut guard = segments_state.write().await;
                         guard[seg_index].downloaded_bytes = local_downloaded;
@@ -1094,6 +1122,7 @@ async fn download_segment(
                             } else {
                                 (seg.speed_bps * 3 + instant) / 4
                             };
+                            sampled_bps = seg.speed_bps;
                             let fastest = guard.iter().map(|s| s.speed_bps).max().unwrap_or(0);
                             let seg = &mut guard[seg_index];
                             if fastest > 0 && seg.speed_bps.saturating_mul(2) < fastest {
@@ -1115,6 +1144,21 @@ async fn download_segment(
                         }
                         use_range && (start_byte + local_downloaded) > guard[seg_index].end_byte
                     };
+
+                    // The same window that feeds work-stealing also tells the
+                    // mirror table what this host is worth. Leaving is worth it
+                    // only when a peer was measured twice as fast, and only twice
+                    // per worker: a third move is a download that cannot decide.
+                    if sampled_bps > 0 {
+                        health.record_rate(url_index, sampled_bps);
+                        if may_reroute && health.switch_target(url_index).is_some() {
+                            let _ = file.flush().await;
+                            let mut guard = segments_state.write().await;
+                            guard[seg_index].downloaded_bytes = local_downloaded;
+                            guard[seg_index].speed_bps = 0;
+                            return Err(format!("{REROUTE_MARK}{seg_index}"));
+                        }
+                    }
 
                     if finished_early {
                         break;
