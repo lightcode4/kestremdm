@@ -581,6 +581,14 @@ export default function App() {
   const fileLink = !['magnet', 'torrent', 'stream'].includes(linkKind.id);
   const hashInvalid = fileLink && !!expectedHash.trim() && !/^[a-fA-F0-9]{64}$/.test(expectedHash.trim());
 
+  // Pre-flight space gate. We know the volume's free bytes and, once probed, the
+  // exact size — so the one failure worth catching before it starts (a transfer
+  // that runs out of room near the end) is knowable now. It warns and relabels
+  // rather than blocking: a user may be about to free space, or only want part of it.
+  const spaceShort =
+    !!disk && !!preflight?.totalBytes && addMode === 'single' && preflight.totalBytes > disk.free;
+  const shortBy = spaceShort && disk && preflight?.totalBytes ? preflight.totalBytes - disk.free : 0;
+
   async function handleProbeStream() {
     if (!newUrl.trim()) return;
     setErrorMsg(null);
@@ -2292,6 +2300,12 @@ export default function App() {
             </div>
 
             <footer className="dl-foot">
+              {spaceShort && (
+                <p className="dl-space-short" role="status">
+                  Needs {formatBytes(preflight!.totalBytes!)} · {formatBytes(shortBy)} more than this volume
+                  has free
+                </p>
+              )}
               <span className="dl-hint" aria-hidden="true">
                 <kbd>⌘</kbd>
                 <kbd>↵</kbd>
@@ -2318,9 +2332,11 @@ export default function App() {
                     ? `Queue ${selectedGrabUrls.length} selected`
                     : streamProbe
                       ? 'Download video'
-                      : preflight?.totalBytes
-                        ? `Download · ${formatBytes(preflight.totalBytes)}`
-                        : 'Download'}
+                      : spaceShort
+                        ? 'Download anyway'
+                        : preflight?.totalBytes
+                          ? `Download · ${formatBytes(preflight.totalBytes)}`
+                          : 'Download'}
               </button>
             </footer>
           </section>

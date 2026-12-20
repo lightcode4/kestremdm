@@ -79,3 +79,39 @@
 .pu-disk-need[data-over] {
   color: #fb7185;
 }
+
+/* Add dialog: shown when the probed size will not fit the volume's free space.
+   The primary button stays live and reads "Download anyway" — the user may be
+   about to free space, or may want whatever fits. It just must not be a surprise
+   at 97%. */
+.dl-space-short {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 auto 0 0;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--pu-bad, #ff6b6b);
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-space-short::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: none;
+}
+
+/* The warning takes its own line above the buttons instead of squeezing them.
+   No :has() — WebKit versions older than 15.4 have to render this too. */
+.dl-foot {
+  flex-wrap: wrap;
+}
+
+.dl-space-short {
+  flex: 1 1 100%;
+  margin: 0;
+  padding: 0 2px 2px;
+}
