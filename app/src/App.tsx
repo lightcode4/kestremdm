@@ -234,6 +234,7 @@ export default function App() {
   const [editQueue, setEditQueue] = useState<QueueConfig>(EMPTY_SNAPSHOT.queueConfig);
   const [editFeeds, setEditFeeds] = useState<RssFeed[]>([]);
   const [editSpeedCap, setEditSpeedCap] = useState('');
+  const [editProxy, setEditProxy] = useState('');
   const [newFeedUrl, setNewFeedUrl] = useState('');
   const [newFeedFilter, setNewFeedFilter] = useState('');
 
@@ -740,11 +741,17 @@ export default function App() {
     setEditSpeedCap(
       snapshot.userSpeedLimitBps ? String(+(snapshot.userSpeedLimitBps / MIB).toFixed(2)) : ''
     );
+    setEditProxy(snapshot.proxy ?? '');
     setShowSettings(true);
   }
 
   const speedCapInvalid =
     editSpeedCap.trim() !== '' && !(Number(editSpeedCap) > 0 && Number.isFinite(Number(editSpeedCap)));
+  // Same rule the engine enforces, so the field cannot save something it would
+  // silently discard: empty, "system", or an explicit proxy URL.
+  const proxyInvalid =
+    editProxy.trim() !== '' &&
+    !/^(system|auto|none|off|direct|https?:\/\/|socks5h?:\/\/|socks4:\/\/)/i.test(editProxy.trim());
   const scheduleInvalid =
     (editQueue.scheduleStartHour === null) !== (editQueue.scheduleEndHour === null) ||
     (editQueue.scheduleStartHour !== null && editQueue.scheduleStartHour === editQueue.scheduleEndHour);
@@ -754,10 +761,11 @@ export default function App() {
     (JSON.stringify(editRules) !== JSON.stringify(snapshot.rules) ||
       JSON.stringify(editQueue) !== JSON.stringify(snapshot.queueConfig) ||
       JSON.stringify(editFeeds) !== JSON.stringify(snapshot.rssFeeds ?? []) ||
-      editSpeedCap !== (snapshot.userSpeedLimitBps ? String(+(snapshot.userSpeedLimitBps / MIB).toFixed(2)) : ''));
+      editSpeedCap !== (snapshot.userSpeedLimitBps ? String(+(snapshot.userSpeedLimitBps / MIB).toFixed(2)) : '') ||
+      editProxy.trim() !== (snapshot.proxy ?? ''));
 
   async function handleSaveSettings() {
-    if (speedCapInvalid || scheduleInvalid || invalidRules.length > 0) {
+    if (speedCapInvalid || proxyInvalid || scheduleInvalid || invalidRules.length > 0) {
       notify('error', 'Fix the highlighted fields before saving.');
       return;
     }
@@ -765,6 +773,10 @@ export default function App() {
     const capBps = editSpeedCap.trim() ? Math.round(Number(editSpeedCap) * MIB) : null;
     await invoke('set_speed_limit', { bps: capBps }).catch((e) =>
       failures.push(`speed limit (${String(e)})`)
+    );
+    const proxyValue = editProxy.trim() === '' ? null : editProxy.trim();
+    await invoke('set_proxy', { proxy: proxyValue }).catch((e) =>
+      failures.push(`proxy (${String(e)})`)
     );
     await invoke('save_rules', { rules: editRules }).catch((e) =>
       failures.push(`rules (${String(e)})`)
@@ -2441,6 +2453,38 @@ export default function App() {
                   ))}
                 </div>
                 {speedCapInvalid && <span className="dl-err">Use a number above zero, or leave it empty for no cap.</span>}
+              </section>
+
+              <section className="st-sec" aria-labelledby="st-proxy">
+                <h3 className="st-h" id="st-proxy">Network route</h3>
+                <div className="st-row">
+                  <div>
+                    <label className="dl-label" htmlFor="st-proxy-input">
+                      Proxy
+                    </label>
+                    <div className="dl-sub">
+                      Empty or “system” follows your OS and environment. Otherwise
+                      http://, https://, socks5:// or socks5h://host:port
+                    </div>
+                  </div>
+                  <div className="st-cap st-proxy" data-invalid={proxyInvalid || undefined}>
+                    <input
+                      id="st-proxy-input"
+                      value={editProxy}
+                      onChange={(e) => setEditProxy(e.target.value)}
+                      placeholder="system"
+                      spellCheck={false}
+                      autoComplete="off"
+                      aria-invalid={proxyInvalid || undefined}
+                    />
+                  </div>
+                </div>
+                {proxyInvalid && (
+                  <span className="dl-err">
+                    Use system, or a full URL such as http://proxy.corp:8080 — anything else
+                    would be ignored by the engine.
+                  </span>
+                )}
               </section>
 
               <section className="st-sec" aria-labelledby="st-hours">

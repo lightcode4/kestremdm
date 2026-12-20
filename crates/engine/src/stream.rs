@@ -73,14 +73,28 @@ pub fn detect_sidecars() -> SidecarStatus {
     }
 }
 
-pub async fn probe_stream(raw_url: &str) -> Result<StreamProbeResult, String> {
+/// yt-dlp wants one proxy string; "system" and empty mean "use my defaults", and
+/// yt-dlp already honours the same environment variables, so they pass through.
+fn ytdlp_proxy(proxy: Option<&str>) -> Option<&str> {
+    proxy.map(str::trim).filter(|p| !p.is_empty() && *p != "system")
+}
+
+pub async fn probe_stream(raw_url: &str, proxy: Option<&str>) -> Result<StreamProbeResult, String> {
     let yt_dlp = find_binary("yt-dlp").ok_or_else(|| {
         "yt-dlp not found. Install it (e.g. `brew install yt-dlp ffmpeg`) to download streams."
             .to_string()
     })?;
 
-    let output = Command::new(yt_dlp)
-        .args(["--dump-single-json", "--no-playlist", "--no-warnings", "--", raw_url])
+    let mut cmd = Command::new(yt_dlp);
+    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
+    // yt-dlp reaches the network on its own, so it has to be told the route
+    // separately: a proxy that covers the engine but not the video download is
+    // worse than no proxy, because only some links fail.
+    if let Some(authority) = ytdlp_proxy(proxy) {
+        cmd.arg("--proxy").arg(authority);
+    }
+    cmd.args(["--", raw_url]);
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("Failed to invoke yt-dlp: {e}"))?;
@@ -172,6 +186,7 @@ pub struct StreamProgress {
 /// Download a stream via `yt-dlp` (with `ffmpeg` remuxing when available) and report live progress.
 pub async fn download_stream<F>(
     raw_url: &str,
+    proxy: Option<&str>,
     dest_dir: &Path,
     format_id: Option<&str>,
     headers: &HashMap<String, String>,
@@ -196,6 +211,10 @@ where
         "-o",
         &out_template.to_string_lossy(),
     ]);
+
+    if let Some(authority) = ytdlp_proxy(proxy) {
+        cmd.arg("--proxy").arg(authority);
+    }
 
     if let Some(fmt) = format_id {
         cmd.args(["-f", fmt]);

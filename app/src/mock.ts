@@ -323,6 +323,7 @@ export function installMockBridge() {
       if (cmd === 'disk_usage') {
         return { free: 512 * GiB - 178 * GiB, total: 512 * GiB, path: '/Users/you/Downloads' };
       }
+      if (cmd === 'set_proxy') return null;
       if (cmd === 'check_update') return { currentVersion: '0.3.0', latestVersion: '0.3.0', updateAvailable: false, releaseUrl: '' };
       if (cmd === 'check_duplicate') return null;
       if (cmd === 'probe_url')

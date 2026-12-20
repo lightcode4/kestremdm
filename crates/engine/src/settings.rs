@@ -20,6 +20,10 @@ pub struct SavedSettings {
     /// The user stopped the queue: nothing queued starts on its own until they release it.
     /// Kept across restarts, or a held queue would quietly start everything on the next launch.
     pub queue_held: bool,
+    /// How to reach the network: `None` follows the system (environment
+    /// variables included), `"system"` says so explicitly, anything else is
+    /// `http://`, `https://`, `socks5://` or `socks5h://`.
+    pub proxy: Option<String>,
 }
 
 impl SavedSettings {
@@ -27,6 +31,26 @@ impl SavedSettings {
     /// concurrent downloads would mean nothing ever starts.
     pub fn sanitized(mut self) -> Self {
         self.speed_limit_bps = self.speed_limit_bps.filter(|v| *v > 0);
+        // A typo here would otherwise mean "every download fails", so anything
+        // unrecognised falls back to the system setting instead of being kept.
+        self.proxy = self.proxy.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "system" || lower == "auto" {
+                return Some("system".to_string());
+            }
+            if lower == "none" || lower == "off" || lower == "direct" {
+                return None;
+            }
+            const SCHEMES: [&str; 5] = ["http://", "https://", "socks5://", "socks5h://", "socks4://"];
+            if SCHEMES.iter().any(|s| lower.starts_with(s)) {
+                return Some(trimmed.to_string());
+            }
+            None
+        });
         let q = &mut self.queue;
         q.max_concurrent_downloads = q.max_concurrent_downloads.clamp(1, 64);
         q.max_per_host = q.max_per_host.clamp(1, 64);
@@ -116,6 +140,41 @@ mod tests {
         assert!(warn.is_none());
     }
 
+    fn sanitized(proxy: Option<&str>) -> Option<String> {
+        SavedSettings {
+            proxy: proxy.map(str::to_string),
+            ..Default::default()
+        }
+        .sanitized()
+        .proxy
+    }
+
+    #[test]
+    fn proxy_accepts_what_the_engine_can_use() {
+        assert_eq!(sanitized(None), None);
+        assert_eq!(sanitized(Some("")), None);
+        assert_eq!(sanitized(Some("system")), Some("system".into()));
+        assert_eq!(sanitized(Some(" AUTO ")), Some("system".into()));
+        assert_eq!(
+            sanitized(Some("http://proxy.corp:8080")),
+            Some("http://proxy.corp:8080".into())
+        );
+        // Credentials in the URL are the proxy's business, not ours.
+        assert_eq!(
+            sanitized(Some("socks5h://user:pass@127.0.0.1:1080")),
+            Some("socks5h://user:pass@127.0.0.1:1080".into())
+        );
+    }
+
+    // A typo must not be kept: every download failing with "proxy rejected" at
+    // startup is worse than quietly following the system setting.
+    #[test]
+    fn proxy_rejects_nonsense_and_falls_back_to_the_system() {
+        assert_eq!(sanitized(Some("proxy.corp:8080")), None);
+        assert_eq!(sanitized(Some("ftp://proxy.corp")), None);
+        assert_eq!(sanitized(Some("off")), None);
+    }
+
     #[test]
     fn round_trip() {
         let d = tmp_dir("roundtrip");
@@ -130,6 +189,7 @@ mod tests {
             },
             auto_call_mode: true,
             queue_held: true,
+            proxy: Some("http://proxy.corp:8080".into()),
         };
         save(&p, &s).unwrap();
         assert_eq!(load(&p), (s, None));

@@ -58,7 +58,8 @@ const CALL_MODE_CAP_BPS: u64 = 15 * 1024 * 1024; // 15 MB/s
 
 #[derive(Clone)]
 pub struct DownloadEngine {
-    client: Client,
+    /// Rebuilt when the proxy changes, hence the lock: every caller takes a clone.
+    client: Arc<RwLock<Client>>,
     store: DownloadStore,
     tasks: Arc<RwLock<HashMap<String, DownloadTask>>>,
     tokens: Arc<RwLock<HashMap<String, CancellationToken>>>,
@@ -76,6 +77,9 @@ pub struct DownloadEngine {
     /// Stop Queue: nothing queued starts on its own. Downloads already running carry on,
     /// and resuming one by hand still starts it.
     queue_held: Arc<AtomicBool>,
+    /// The proxy in force. Kept beside the client because changing it rebuilds
+    /// the client, and the two must never disagree.
+    proxy: Arc<RwLock<Option<String>>>,
     /// Where preferences are saved. `None` for engines that must not touch the
     /// user's saved settings: tests, and one-shot CLI downloads.
     settings_path: Option<PathBuf>,
@@ -119,10 +123,20 @@ pub struct DownloadEngine {
 /// nowhere to record its progress and cannot be resumed.
 /// The one place a `Client` is configured. Two calls produce two independent
 /// connection pools, which is how HTTP/2 gets more than one socket.
-fn build_http_client() -> Result<Client, String> {
+fn build_http_client(proxy: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent("KestremDM/0.1 (Rust; Multi-Segment Engine)")
         .pool_max_idle_per_host(32);
+    // `None` and "system" both mean "whatever the OS and environment say", which
+    // is reqwest's default. Anything else is one explicit proxy for every
+    // request: a corporate gateway does not care which host the task asked for.
+    match proxy.map(str::trim).filter(|p| !p.is_empty() && *p != "system") {
+        Some(url) => {
+            let p = reqwest::Proxy::all(url).map_err(|e| format!("Proxy rejected: {e}"))?;
+            builder = builder.proxy(p);
+        }
+        None => {}
+    }
     // A self-signed or corporate-proxy origin is not a reason to turn
     // verification off; trusting one extra root is.
     if let Some(path) = std::env::var_os("KESTREMDM_EXTRA_CA") {
@@ -137,6 +151,14 @@ fn build_http_client() -> Result<Client, String> {
     builder
         .build()
         .map_err(|e| format!("HTTP client init failed: {e}"))
+}
+
+impl DownloadEngine {
+    /// The client in force. Cheap: reqwest's `Client` is an `Arc` inside, so this
+    /// is a handle copy, not a connection pool rebuild.
+    async fn http(&self) -> Client {
+        self.client.read().await.clone()
+    }
 }
 
 /// The speed shown for a download: bytes that actually landed over the last two
@@ -434,8 +456,6 @@ impl DownloadEngine {
             map.insert(task.id.clone(), task);
         }
 
-        let client = build_http_client()?;
-
         let settings_path = if use_saved_settings {
             db_path.as_deref().map(settings::settings_path_for)
         } else {
@@ -449,10 +469,15 @@ impl DownloadEngine {
             tracing::warn!("{e}");
         }
 
+        // The proxy is part of the client, so the client has to be built after
+        // the preferences are read.
+        let proxy = saved.proxy.clone();
+        let client = build_http_client(proxy.as_deref())?;
+
         let (telemetry_tx, _) = broadcast::channel(64);
 
         let engine = Self {
-            client,
+            client: Arc::new(RwLock::new(client)),
             store,
             tasks: Arc::new(RwLock::new(map)),
             tokens: Arc::new(RwLock::new(HashMap::new())),
@@ -466,6 +491,7 @@ impl DownloadEngine {
             user_speed_limit_bps: Arc::new(AtomicU64::new(saved.speed_limit_bps.unwrap_or(0))),
             auto_call_mode: Arc::new(AtomicBool::new(saved.auto_call_mode)),
             queue_held: Arc::new(AtomicBool::new(saved.queue_held)),
+            proxy: Arc::new(RwLock::new(proxy)),
             settings_path,
             settings_write: Arc::new(tokio::sync::Mutex::new(())),
             settings_error,
@@ -497,11 +523,13 @@ impl DownloadEngine {
     }
 
     pub async fn grab_page_links(&self, page_url: &str) -> Result<Vec<GrabbedLink>, String> {
-        grab_links_from_page(&self.client, page_url).await
+        let client = self.http().await;
+        grab_links_from_page(&client, page_url).await
     }
 
     pub async fn check_update(&self) -> Result<UpdateCheckResult, String> {
-        check_for_update(&self.client).await
+        let client = self.http().await;
+        check_for_update(&client).await
     }
 
     pub async fn get_rss_feeds(&self) -> Vec<RssFeed> {
@@ -528,7 +556,8 @@ impl DownloadEngine {
             if !feed.enabled {
                 continue;
             }
-            if let Ok(entries) = fetch_feed_entries(&self.client, &feed.url).await {
+            let client = self.http().await;
+            if let Ok(entries) = fetch_feed_entries(&client, &feed.url).await {
                 for entry in entries.into_iter().take(10) {
                     if let Some(flt) = feed.filter_contains.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         let low = flt.to_lowercase();
@@ -591,6 +620,27 @@ impl DownloadEngine {
 
     /// Hold or release the queue. Releasing starts whatever is waiting, within the usual
     /// concurrency limits and active hours.
+    /// Change how the engine reaches the network. `None` and "system" follow the
+    /// OS and environment; `http://`, `https://`, `socks5://` and `socks5h://`
+    /// are explicit. The client is rebuilt, so in-flight transfers keep the route
+    /// they started on and the next request uses the new one.
+    pub async fn set_proxy(&self, proxy: Option<String>) -> Result<(), String> {
+        let sanitized = settings::SavedSettings {
+            proxy,
+            ..Default::default()
+        }
+        .sanitized()
+        .proxy;
+        let client = build_http_client(sanitized.as_deref())?;
+        *self.client.write().await = client;
+        *self.proxy.write().await = sanitized;
+        self.persist_settings().await
+    }
+
+    pub async fn proxy(&self) -> Option<String> {
+        self.proxy.read().await.clone()
+    }
+
     pub async fn set_queue_held(&self, held: bool) -> Result<(), String> {
         self.queue_held.store(held, Ordering::Relaxed);
         let saved = self.persist_settings().await;
@@ -656,11 +706,13 @@ impl DownloadEngine {
     }
 
     pub async fn probe(&self, url: &str) -> Result<UrlProbeResult, String> {
-        probe_url(&self.client, url, &HashMap::new()).await
+        let client = self.http().await;
+        probe_url(&client, url, &HashMap::new()).await
     }
 
     pub async fn probe_stream(&self, url: &str) -> Result<StreamProbeResult, String> {
-        probe_stream(url).await
+        let proxy = self.proxy().await;
+        probe_stream(url, proxy.as_deref()).await
     }
 
     pub fn sidecar_status(&self) -> SidecarStatus {
@@ -704,6 +756,7 @@ impl DownloadEngine {
             queue: self.queue_config.read().await.clone(),
             auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
             queue_held: self.queue_held.load(Ordering::Relaxed),
+            proxy: self.proxy.read().await.clone(),
         };
         settings::save(path, &current)
             .map_err(|e| format!("Applied, but it will reset when KestremDM restarts: {e}"))
@@ -838,6 +891,7 @@ impl DownloadEngine {
             speed_limit_bps: self.limiter.limit_bps(),
             settings_error: self.settings_error.clone(),
             queue_held: self.queue_held.load(Ordering::Relaxed),
+            proxy: self.proxy.read().await.clone(),
             user_speed_limit_bps: self.user_speed_limit(),
             call_mode: self.call_mode.load(Ordering::Relaxed),
             auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
@@ -1028,7 +1082,7 @@ impl DownloadEngine {
             // together keeps the sidecar probe off the critical path, so a slow or
             // absent ".sha256" cannot delay the first byte of the download.
             let sidecar_url = req.url.clone();
-            let sidecar_client = self.client.clone();
+            let sidecar_client = self.http().await;
             let sidecar = tokio::spawn(async move {
                 probe_auto_sha256(&sidecar_client, &sidecar_url).await
             });
@@ -1036,12 +1090,13 @@ impl DownloadEngine {
             // reachable. If a mirror answers, the file is still downloadable, so
             // probe the primary first and then fall back rather than failing on
             // the one URL that happens to be dead.
-            let probe = match probe_url(&self.client, &req.url, &req.headers).await {
+            let client = self.http().await;
+            let probe = match probe_url(&client, &req.url, &req.headers).await {
                 Ok(p) => p,
                 Err(primary_err) => {
                     let mut found = None;
                     for mirror in req.mirrors.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
-                        match probe_url(&self.client, mirror, &req.headers).await {
+                        match probe_url(&client, mirror, &req.headers).await {
                             Ok(p) => {
                                 found = Some(p);
                                 break;
@@ -1463,8 +1518,10 @@ impl DownloadEngine {
         let tasks_ref = self.tasks.clone();
         let task_id = task.id.clone();
 
+        let proxy = self.proxy().await;
         let res = download_stream(
             &task.url,
+            proxy.as_deref(),
             &task.destination,
             task.format_id.as_deref(),
             &task.headers,
@@ -1640,11 +1697,14 @@ impl DownloadEngine {
         // depending on how the server meters bandwidth — so it gets measured.
         let pool = if task.protocol.as_deref() == Some("h2") && task.segments.len() > 1 {
             let wanted = task.segments.len().min(16);
-            let mut clients = vec![self.client.clone()];
+            // Extra sockets must travel the same way as the first one, or half the
+            // segments would try to reach the origin directly.
+            let proxy_hint = self.proxy.read().await.clone();
+            let mut clients = vec![self.http().await];
             for _ in 1..wanted {
                 // reqwest pools connections per Client, so a second Client is a
                 // second socket and never a shared one.
-                match build_http_client() {
+                match build_http_client(proxy_hint.as_deref()) {
                     Ok(c) => clients.push(c),
                     Err(e) => {
                         tracing::warn!("extra connection unavailable: {e}");
@@ -1691,7 +1751,7 @@ impl DownloadEngine {
         // patience for that is a property of the transfer, not of a segment.
         let silence = std::sync::Arc::new(SilenceWatch::default());
         for i in 0..task.segments.len() {
-            let client = self.client.clone();
+            let client = self.http().await;
             let urls = url_pool.clone();
             let budget = budget.clone();
             let dest = task.destination.clone();

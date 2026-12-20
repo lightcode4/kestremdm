@@ -293,6 +293,10 @@ pub struct TelemetrySnapshot {
     pub settings_error: Option<String>,
     /// Queued downloads wait until the user releases the queue.
     pub queue_held: bool,
+    /// The proxy in force: `None`/`"system"` means system settings, otherwise the
+    /// proxy URL. Shown in the UI so a silent corporate proxy is never a mystery.
+    #[serde(default)]
+    pub proxy: Option<String>,
     pub bridge_token: String,
     pub sidecars: SidecarStatus,
     pub queue_config: QueueConfig,

@@ -200,6 +200,11 @@ async fn set_speed_limit(state: State<'_, AppState>, bps: Option<u64>) -> Result
 }
 
 #[tauri::command]
+async fn set_proxy(state: State<'_, AppState>, proxy: Option<String>) -> Result<(), String> {
+    state.engine.set_proxy(proxy).await
+}
+
+#[tauri::command]
 async fn set_auto_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.engine.set_auto_call_mode(enabled).await
 }
@@ -443,6 +448,7 @@ pub fn run() {
             pause_all,
             set_call_mode,
             set_auto_call_mode,
+            set_proxy,
             set_queue_held,
             set_speed_limit,
             check_duplicate,

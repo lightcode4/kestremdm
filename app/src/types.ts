@@ -203,6 +203,8 @@ export interface TelemetrySnapshot {
   settingsError?: string | null;
   /** Stop Queue: queued downloads wait until released. Running ones carry on. */
   queueHeld?: boolean;
+  /** null/"system" = follow the OS; otherwise the proxy URL every request uses. */
+  proxy?: string | null;
   bridgeToken: string;
   sidecars: SidecarStatus;
   queueConfig: QueueConfig;

@@ -25,7 +25,7 @@ const USAGE: &str = "\
 kestrem — segmented download manager (the KestremDM engine, headless)
 
 USAGE
-    kestrem <url> [segments] [output_dir] [--mirror <url>]... [--json]
+    kestrem <url> [segments] [output_dir] [--mirror <url>]... [--proxy <url>] [--json]
     kestrem --daemon [--port 9421] [--bind 0.0.0.0] [--json]
     kestrem --register-native-host
     kestrem --help | --version
@@ -36,6 +36,8 @@ ARGS
     [output_dir]    where to save it (default: engine default folder)
 
 OPTIONS
+    --proxy <url>   route through a proxy: http://, https://, socks5://,
+                    socks5h://, or 'system'. Without it the saved setting is used
     --mirror <url>  another URL for the same file; repeatable, and workers fall
                     back to a healthy one instead of failing on a dead host
     --json          emit newline-delimited JSON events instead of a live line
@@ -124,6 +126,7 @@ async fn main() {
     let mut bind = "0.0.0.0".to_string();
     let mut positional: Vec<String> = Vec::new();
     let mut mirrors: Vec<String> = Vec::new();
+    let mut proxy: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -169,6 +172,16 @@ async fn main() {
                     die_usage("--bind needs an address");
                 };
                 bind = v.clone();
+                i += 2;
+            }
+            // One-shot only: the daemon keeps whatever the app has saved, because
+            // a proxy set in the GUI must not be silently overridden by a flag
+            // somebody typed weeks ago in a script.
+            "--proxy" => {
+                let Some(v) = args.get(i + 1) else {
+                    die_usage("--proxy needs a URL (http://, https://, socks5://, socks5h://, or 'system')");
+                };
+                proxy = Some(v.clone());
                 i += 2;
             }
             other if other.starts_with('-') => {
@@ -277,6 +290,21 @@ async fn main() {
             std::process::exit(EXIT_FAILED);
         }
     };
+
+    if let Some(p) = proxy.clone() {
+        if let Err(e) = engine.set_proxy(Some(p.clone())).await {
+            errln!("kestrem: {e}");
+            std::process::exit(EXIT_USAGE);
+        }
+        // The engine drops a value it cannot use and falls back to the system
+        // setting. On the command line that would look like the flag worked, so
+        // say so instead of quietly downloading direct.
+        if engine.proxy().await.is_none() {
+            die_usage(&format!(
+                "--proxy {p} is not a URL the engine can use (http://, https://, socks5://, socks5h://, or 'system')"
+            ));
+        }
+    }
 
     if !json_out {
         errln!("Probing {url}...");
