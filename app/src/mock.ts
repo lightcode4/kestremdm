@@ -69,6 +69,7 @@ const tasks: DownloadTask[] = [
     segments: httpSegs,
     formatId: null,
     matchedRuleId: 'r1 · Images',
+    proxy: 'socks5h://127.0.0.1:1080',
     pipelineNote: null,
     peers: null,
     sha256: null,

@@ -121,6 +121,8 @@ export interface QueueConfig {
 }
 
 export interface DownloadTask {
+  /** This download's own route: absent = Settings, "direct" = no proxy at all. */
+  proxy?: string | null;
   id: string;
   url: string;
   mirrors: string[];

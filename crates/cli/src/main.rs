@@ -36,6 +36,7 @@ ARGS
     [output_dir]    where to save it (default: engine default folder)
 
 OPTIONS
+    --route <url>   route this download only (http://, socks5h://, or 'direct')
     --proxy <url>   route through a proxy: http://, https://, socks5://,
                     socks5h://, or 'system'. Without it the saved setting is used
     --mirror <url>  another URL for the same file; repeatable, and workers fall
@@ -127,6 +128,7 @@ async fn main() {
     let mut positional: Vec<String> = Vec::new();
     let mut mirrors: Vec<String> = Vec::new();
     let mut proxy: Option<String> = None;
+    let mut route: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -182,6 +184,15 @@ async fn main() {
                     die_usage("--proxy needs a URL (http://, https://, socks5://, socks5h://, or 'system')");
                 };
                 proxy = Some(v.clone());
+                i += 2;
+            }
+            // This download only, independent of the saved setting: `direct` forces
+            // no proxy even when Settings has one.
+            "--route" => {
+                let Some(v) = args.get(i + 1) else {
+                    die_usage("--route needs a URL (or 'direct')");
+                };
+                route = Some(v.clone());
                 i += 2;
             }
             other if other.starts_with('-') => {
@@ -306,18 +317,35 @@ async fn main() {
         }
     }
 
+    // A per-download route wins over the setting, so say that instead of printing
+    // the setting and leaving the reader to wonder which one is in force.
+    if !json_out {
+        if let Some(r) = route.as_deref() {
+            let shown = if r.eq_ignore_ascii_case("direct") {
+                "direct (no proxy), for this download only".to_string()
+            } else {
+                format!("{r}, for this download only")
+            };
+            errln!("Route: {shown}");
+        }
+    }
+
     // Say what "system" resolved to. Without this the flag looks like it worked
     // whether or not the machine had anything configured.
     if !json_out {
-        let route = kestrem_engine::sysproxy::detect();
-        match (engine.proxy().await.as_deref(), route.url.as_deref()) {
+        let detected = kestrem_engine::sysproxy::detect();
+        if route.is_some() {
+            // Already reported above.
+        } else {
+        match (engine.proxy().await.as_deref(), detected.url.as_deref()) {
             (Some(explicit), _) if explicit != "system" => {}
-            (_, Some(url)) => errln!("Route: {url} ({})", route.source),
-            (_, None) if route.pac.is_some() => errln!(
+            (_, Some(url)) => errln!("Route: {url} ({})", detected.source),
+            (_, None) if detected.pac.is_some() => errln!(
                 "Route: direct — a proxy auto-config file is set ({}) and cannot be executed",
-                route.pac.as_deref().unwrap_or_default()
+                detected.pac.as_deref().unwrap_or_default()
             ),
             _ => errln!("Route: direct — no proxy in the system settings or environment"),
+        }
         }
     }
 
@@ -335,6 +363,7 @@ async fn main() {
             expected_sha256: None,
             headers: HashMap::new(),
             format_id: None,
+            proxy: route.clone(),
             stream: false,
         })
         .await

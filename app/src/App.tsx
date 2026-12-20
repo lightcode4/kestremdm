@@ -196,6 +196,9 @@ export default function App() {
       new URLSearchParams(window.location.search).get('add') === '1'
   );
   const [addMode, setAddMode] = useState<'single' | 'batch' | 'grabber'>('single');
+  /** This download's route: the saved setting, forced direct, or its own URL. */
+  const [taskRoute, setTaskRoute] = useState<'settings' | 'direct' | 'custom'>('settings');
+  const [taskProxyUrl, setTaskProxyUrl] = useState('');
   const [newUrl, setNewUrl] = useState('');
   const [mirrorsText, setMirrorsText] = useState('');
   const [duplicateTask, setDuplicateTask] = useState<DownloadTask | null>(null);
@@ -714,10 +717,18 @@ export default function App() {
             expectedSha256: fileLink && expectedHash.trim() ? expectedHash.trim().toLowerCase() : null,
             stream: false,
             headers: {},
+            proxy:
+              taskRoute === 'direct'
+                ? 'direct'
+                : taskRoute === 'custom' && taskProxyUrl.trim()
+                  ? taskProxyUrl.trim()
+                  : null,
           },
         });
         setSelectedId(task.id);
         setNewUrl('');
+        setTaskRoute('settings');
+        setTaskProxyUrl('');
         setMirrorsText('');
         setExpectedHash('');
         setPreflight(null);
@@ -2202,7 +2213,7 @@ export default function App() {
                   {fileLink && (
                   <details className="dl-more" open={moreOpen} onToggle={(e) => setMoreOpen(e.currentTarget.open)}>
                     <summary>
-                      Mirrors and checksum
+                      Mirrors, checksum, route
                       <span className="dl-sub">
                         {[
                           mirrorCount > 0 && `${mirrorCount} mirror${mirrorCount === 1 ? '' : 's'}`,
@@ -2240,6 +2251,33 @@ export default function App() {
                           <span className="dl-err">
                             A SHA-256 is exactly 64 hex characters; this has {expectedHash.trim().length}.
                           </span>
+                        )}
+                      </label>
+                      <label className="dl-field">
+                        <span className="dl-label">
+                          Route
+                          <span className="dl-sub">
+                            Settings uses whatever you saved; Direct ignores it even when one is set
+                          </span>
+                        </span>
+                        <Segmented
+                          size="sm"
+                          label="Route for this download"
+                          value={taskRoute}
+                          onChange={setTaskRoute}
+                          options={[
+                            { id: 'settings', label: 'Settings' },
+                            { id: 'direct', label: 'Direct' },
+                            { id: 'custom', label: 'Custom' },
+                          ]}
+                        />
+                        {taskRoute === 'custom' && (
+                          <input
+                            value={taskProxyUrl}
+                            onChange={(e) => setTaskProxyUrl(e.target.value)}
+                            placeholder="socks5h://host:1080"
+                            spellCheck={false}
+                          />
                         )}
                       </label>
                     </div>

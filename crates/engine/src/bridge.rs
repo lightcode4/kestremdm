@@ -255,6 +255,7 @@ async fn handle_connection(mut stream: TcpStream, engine: DownloadEngine, expect
                             headers,
                             format_id: None,
                             stream: payload.stream,
+                            proxy: None,
                         })
                         .await;
 

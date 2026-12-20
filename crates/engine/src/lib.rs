@@ -61,6 +61,9 @@ const CALL_MODE_CAP_BPS: u64 = 15 * 1024 * 1024; // 15 MB/s
 pub struct DownloadEngine {
     /// Rebuilt when the proxy changes, hence the lock: every caller takes a clone.
     client: Arc<RwLock<Client>>,
+    /// One client per explicit per-task proxy, built on first use. Keyed by the
+    /// proxy string, so two downloads on the same route share a connection pool.
+    task_clients: Arc<RwLock<HashMap<String, Client>>>,
     store: DownloadStore,
     tasks: Arc<RwLock<HashMap<String, DownloadTask>>>,
     tokens: Arc<RwLock<HashMap<String, CancellationToken>>>,
@@ -117,6 +120,26 @@ pub struct DownloadEngine {
     /// against another. Those keys are held out of persistence until a transfer
     /// on that host actually serves bytes itself.
     unattributable: Arc<RwLock<HashSet<String>>>,
+}
+
+/// A per-task route, normalized once at the door: a value the engine cannot use
+/// becomes "follow Settings" rather than a client that fails on every request.
+/// `direct` is kept as a word because it means something the other values do not —
+/// no proxy at all, even when Settings has one.
+pub fn normalize_task_proxy(raw: Option<&str>) -> Option<String> {
+    let t = raw?.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if matches!(t.to_ascii_lowercase().as_str(), "direct" | "none" | "off") {
+        return Some("direct".to_string());
+    }
+    settings::SavedSettings {
+        proxy: Some(t.to_string()),
+        ..Default::default()
+    }
+    .sanitized()
+    .proxy
 }
 
 /// What a configured value actually resolves to. An explicit proxy is taken as
@@ -500,6 +523,7 @@ impl DownloadEngine {
 
         let engine = Self {
             client: Arc::new(RwLock::new(client)),
+            task_clients: Arc::new(RwLock::new(HashMap::new())),
             store,
             tasks: Arc::new(RwLock::new(map)),
             tokens: Arc::new(RwLock::new(HashMap::new())),
@@ -603,6 +627,7 @@ impl DownloadEngine {
                             headers: HashMap::new(),
                             format_id: None,
                             stream: false,
+                            proxy: None,
                         })
                         .await
                         .is_ok()
@@ -668,6 +693,51 @@ impl DownloadEngine {
     /// client's configuration, so they need this rather than the raw setting.
     pub async fn effective_proxy(&self) -> Option<String> {
         effective_route(self.proxy.read().await.as_deref()).url
+    }
+
+    /// The route a subprocess should be told about. `direct` means "no proxy",
+    /// which for a subprocess is the absence of the flag.
+    async fn route_for_task(&self, task: &DownloadTask) -> Option<String> {
+        match task.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) if p.eq_ignore_ascii_case("direct") => None,
+            Some(p) => Some(p.to_string()),
+            None => self.effective_proxy().await,
+        }
+    }
+
+    /// The client a task should use: the global one when it has no route of its
+    /// own, otherwise one built for that route and cached. A task that says
+    /// `direct` gets a client with proxying switched off entirely — not merely one
+    /// with no proxy set, which reqwest would fill in from the environment.
+    async fn client_for_task(&self, task_proxy: Option<&str>) -> Result<Client, String> {
+        let Some(raw) = task_proxy.map(str::trim).filter(|p| !p.is_empty()) else {
+            return Ok(self.http().await);
+        };
+        if raw.eq_ignore_ascii_case("direct") {
+            if let Some(c) = self.task_clients.read().await.get("direct") {
+                return Ok(c.clone());
+            }
+            let c = Client::builder()
+                .user_agent("KestremDM/0.1 (Rust; Multi-Segment Engine)")
+                .pool_max_idle_per_host(32)
+                .no_proxy()
+                .build()
+                .map_err(|e| format!("HTTP client init failed: {e}"))?;
+            self.task_clients
+                .write()
+                .await
+                .insert("direct".to_string(), c.clone());
+            return Ok(c);
+        }
+        if let Some(c) = self.task_clients.read().await.get(raw) {
+            return Ok(c.clone());
+        }
+        let c = build_http_client(Some(raw))?;
+        self.task_clients
+            .write()
+            .await
+            .insert(raw.to_string(), c.clone());
+        Ok(c)
     }
 
     pub async fn set_queue_held(&self, held: bool) -> Result<(), String> {
@@ -813,6 +883,7 @@ impl DownloadEngine {
                     headers: HashMap::new(),
                     format_id: None,
                     stream: false,
+                    proxy: None,
                 })
                 .await;
             results.push(res);
@@ -989,6 +1060,7 @@ impl DownloadEngine {
     pub async fn add_download(&self, req: AddDownloadRequest) -> Result<DownloadTask, String> {
         let rules_snapshot = self.rules.read().await.clone();
         let now = Utc::now();
+        let task_proxy = normalize_task_proxy(req.proxy.as_deref());
 
         let task = if is_torrent_or_magnet(&req.url) {
             let (filename, total_bytes, host) = if req.url.starts_with("magnet:?") {
@@ -1018,6 +1090,7 @@ impl DownloadEngine {
                 protocol: None,
                 status: DownloadStatus::Queued,
                 kind: DownloadKind::Torrent,
+                proxy: task_proxy.clone(),
                 segments: (0..8)
                     .map(|i| SegmentState {
                         index: i,
@@ -1083,6 +1156,7 @@ impl DownloadEngine {
                 protocol: None,
                 status: DownloadStatus::Queued,
                 kind: DownloadKind::Stream,
+                proxy: task_proxy.clone(),
                 segments: vec![SegmentState {
                     index: 0,
                     start_byte: 0,
@@ -1111,7 +1185,7 @@ impl DownloadEngine {
             // together keeps the sidecar probe off the critical path, so a slow or
             // absent ".sha256" cannot delay the first byte of the download.
             let sidecar_url = req.url.clone();
-            let sidecar_client = self.http().await;
+            let sidecar_client = self.client_for_task(task_proxy.as_deref()).await?;
             let sidecar = tokio::spawn(async move {
                 probe_auto_sha256(&sidecar_client, &sidecar_url).await
             });
@@ -1119,7 +1193,7 @@ impl DownloadEngine {
             // reachable. If a mirror answers, the file is still downloadable, so
             // probe the primary first and then fall back rather than failing on
             // the one URL that happens to be dead.
-            let client = self.http().await;
+            let client = self.client_for_task(task_proxy.as_deref()).await?;
             let probe = match probe_url(&client, &req.url, &req.headers).await {
                 Ok(p) => p,
                 Err(primary_err) => {
@@ -1186,6 +1260,7 @@ impl DownloadEngine {
                 protocol: probe.protocol.clone(),
                 status: DownloadStatus::Queued,
                 kind: DownloadKind::Http,
+                proxy: task_proxy.clone(),
                 segments,
                 headers: req.headers,
                 format_id: None,
@@ -1455,7 +1530,7 @@ impl DownloadEngine {
         let tasks_ref = self.tasks.clone();
         let task_id = task.id.clone();
 
-        let proxy = self.effective_proxy().await;
+        let proxy = self.route_for_task(&task).await;
         let res = download_torrent(&task.url, &task.destination, proxy.as_deref(), cancel.clone(), |p| {
             if let Ok(mut guard) = tasks_ref.try_write() {
                 if let Some(t) = guard.get_mut(&task_id) {
@@ -1548,7 +1623,7 @@ impl DownloadEngine {
         let tasks_ref = self.tasks.clone();
         let task_id = task.id.clone();
 
-        let proxy = self.effective_proxy().await;
+        let proxy = self.route_for_task(&task).await;
         let res = download_stream(
             &task.url,
             proxy.as_deref(),
@@ -1595,6 +1670,19 @@ impl DownloadEngine {
                     }
                 }
             }
+            t.updated_at = Utc::now();
+            let _ = self.store.upsert(t);
+        }
+    }
+
+    /// Mark a task failed and persist it. Used where an error is knowable before
+    /// any bytes move and returning `?` is not available.
+    async fn fail_task(&self, task_id: &str, msg: String) {
+        let mut guard = self.tasks.write().await;
+        if let Some(t) = guard.get_mut(task_id) {
+            t.status = DownloadStatus::Failed;
+            t.error = Some(msg);
+            t.speed_bps = 0;
             t.updated_at = Utc::now();
             let _ = self.store.upsert(t);
         }
@@ -1729,8 +1817,21 @@ impl DownloadEngine {
             let wanted = task.segments.len().min(16);
             // Extra sockets must travel the same way as the first one, or half the
             // segments would try to reach the origin directly.
-            let proxy_hint = self.proxy.read().await.clone();
-            let mut clients = vec![self.http().await];
+            // A task with its own route uses that route for every socket, including
+            // the extra ones; `None` falls back to the global setting.
+            let proxy_hint = match task.proxy.as_deref() {
+                Some(p) if !p.is_empty() => Some(p.to_string()),
+                _ => self.proxy.read().await.clone(),
+            };
+            let first = match self.client_for_task(task.proxy.as_deref()).await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.fail_task(&task.id, format!("Proxy for this download failed: {e}"))
+                        .await;
+                    return;
+                }
+            };
+            let mut clients = vec![first];
             for _ in 1..wanted {
                 // reqwest pools connections per Client, so a second Client is a
                 // second socket and never a shared one.
@@ -1780,8 +1881,17 @@ impl DownloadEngine {
         // Shared by every worker: sixteen sockets go quiet together, and the
         // patience for that is a property of the transfer, not of a segment.
         let silence = std::sync::Arc::new(SilenceWatch::default());
+        // Resolved once: every worker on this task talks the task's own route.
+        let task_client = match self.client_for_task(task.proxy.as_deref()).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.fail_task(&task.id, format!("Proxy for this download failed: {e}"))
+                    .await;
+                return;
+            }
+        };
         for i in 0..task.segments.len() {
-            let client = self.http().await;
+            let client = task_client.clone();
             let urls = url_pool.clone();
             let budget = budget.clone();
             let dest = task.destination.clone();
@@ -2062,6 +2172,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_task_route_is_the_three_things_it_can_be() {
+        // Unset and blank both mean "whatever Settings says", not "no proxy".
+        assert_eq!(normalize_task_proxy(None), None);
+        assert_eq!(normalize_task_proxy(Some("   ")), None);
+        // Direct is a word, not a URL: it has to survive as itself so the client
+        // can switch proxying off entirely instead of inheriting the environment.
+        assert_eq!(normalize_task_proxy(Some("Direct")), Some("direct".into()));
+        assert_eq!(
+            normalize_task_proxy(Some("http://proxy.corp:3128")),
+            Some("http://proxy.corp:3128".into())
+        );
+        // A typo loses the route, not the download: it falls back to Settings
+        // rather than building a client that fails on every request.
+        assert_eq!(normalize_task_proxy(Some("proxy.corp:3128")), None);
+        assert_eq!(normalize_task_proxy(Some("ftp://nope")), None);
+    }
+
+    #[test]
     fn human_bytes_reads_like_a_person_wrote_it() {
         assert_eq!(human_bytes(0), "0 B");
         assert_eq!(human_bytes(999), "999 B");
@@ -2215,6 +2343,7 @@ mod tests {
                 expected_sha256: None,
                 headers,
                 format_id: None,
+                proxy: None,
                 stream: true,
             })
             .await
@@ -2415,6 +2544,7 @@ mod tests {
             error: None,
             created_at: Utc::now() + chrono::Duration::milliseconds(offset),
             updated_at: Utc::now(),
+            proxy: None,
         };
 
         let a = make("movie.mp4", &videos, 0);
@@ -2494,6 +2624,7 @@ mod tests {
             error: None,
             created_at: Utc::now() + chrono::Duration::milliseconds(offset),
             updated_at: Utc::now(),
+            proxy: None,
         };
         let first = make("first.bin", 0);
         let second = make("second.bin", 10);
@@ -2550,6 +2681,7 @@ mod tests {
                 expected_sha256: None,
                 headers: HashMap::new(),
                 format_id: None,
+                proxy: None,
                 stream: true,
             })
             .await
@@ -2688,6 +2820,7 @@ mod tests {
             matched_rule_id: None,
             output_name: None,
             pipeline_note: None,
+            proxy: None,
         }
     }
 

@@ -567,6 +567,15 @@ function metaLine(d: DownloadTask): string {
   } else if (d.downloadedBytes > 0) {
     parts.push(formatBytes(d.downloadedBytes));
   }
+  // A download with its own route is the exception, so say which way it went —
+  // otherwise "why is this one slower" has no answer in the list.
+  if (d.proxy) {
+    if (d.proxy === 'direct') parts.push('direct');
+    else {
+      const m = d.proxy.match(/^[a-z0-9]+:\/\/(?:[^@]*@)?([^/:]+)/i);
+      parts.push(m ? `via ${m[1]}` : 'via proxy');
+    }
+  }
   if ((d.status === 'failed' || d.status === 'queued') && d.error) {
     // The status column already says "Waiting for space"; the meta line is for
     // the numbers, not the phrase twice.

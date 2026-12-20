@@ -135,6 +135,10 @@ pub struct DownloadTask {
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// This download's own route, kept so a resumed task does not silently change
+    /// networks halfway through.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +158,10 @@ pub struct AddDownloadRequest {
     /// (e.g. a page with an embedded player detected by the browser extension).
     #[serde(default)]
     pub stream: bool,
+    /// Route for this download only: `None` follows Settings, `"direct"` forces no
+    /// proxy even when Settings has one, and a URL routes just this task.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
