@@ -5,7 +5,7 @@ use crate::throttle::BandwidthLimiter;
 use futures_util::StreamExt;
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION,
-    CONTENT_LENGTH, CONTENT_TYPE, RANGE,
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
 use reqwest::Client;
 use sha2::{Digest, Sha256};
@@ -370,8 +370,19 @@ async fn probe_with_retries(
     Err(last)
 }
 
-pub async fn probe_url(
-    client: &Client,
+/// The total size out of `Content-Range: bytes 0-0/1048576`, or `bytes */1234`.
+/// The range part is deliberately ignored: this is only ever asked for the
+/// number after the slash.
+fn parse_content_range_total(value: &str) -> Option<u64> {
+    let (_, total) = value.rsplit_once('/')?;
+    let total = total.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok()
+}
+
+pub async fn probe_url(client: &Client,
     raw_url: &str,
     extra_headers: &HashMap<String, String>,
 ) -> Result<UrlProbeResult, String> {
@@ -385,10 +396,24 @@ pub async fn probe_url(
     let resp = probe_with_retries(client, raw_url, &hmap).await?;
 
     let headers = resp.headers();
+    // Content-Range first, Content-Length second. When the probe fell back to a
+    // ranged GET, Content-Length describes the range it asked for ("bytes=0-0"),
+    // not the file: reading it as the size made an origin that refuses HEAD hand
+    // back "1 byte". The engine then finished a 256 MiB transfer as a 1-byte file
+    // and printed Done. Only Content-Range carries the total in that response.
+    // A size of zero is never a file worth downloading either, so it counts as
+    // unknown rather than as an empty file.
     let total_bytes = headers
-        .get(CONTENT_LENGTH)
+        .get(CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
+        .and_then(parse_content_range_total)
+        .or_else(|| {
+            headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .filter(|n| *n > 0);
 
     let accept_ranges = headers
         .get(ACCEPT_RANGES)
@@ -1161,6 +1186,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_ranged_probe_reads_the_size_from_content_range() {
+        // The bug this exists for: an origin that answers the ranged probe but
+        // refuses HEAD. Its Content-Length is 1 - the length of the range we
+        // asked for - and reading that as the file size ended a 256 MiB
+        // download as a 1-byte file, reported as Done.
+        assert_eq!(parse_content_range_total("bytes 0-0/268435456"), Some(268435456));
+        assert_eq!(parse_content_range_total("bytes 0-0/1"), Some(1));
+        // An unsatisfiable range still states the size.
+        assert_eq!(parse_content_range_total("bytes */268435456"), Some(268435456));
+        // "unknown" is not zero.
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_total("garbage"), None);
+    }
 
     fn seg(start: u64, end: u64, downloaded: u64, speed: u64) -> SegmentState {
         SegmentState {
