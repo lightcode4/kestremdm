@@ -402,6 +402,30 @@ export function installMockBridge() {
         if (t && (t.status === 'paused' || t.status === 'failed')) t.status = 'active';
         return null;
       }
+      if (cmd === 'test_route') {
+        const proxy = (args?.proxy as string | null) ?? null;
+        await new Promise((r) => setTimeout(r, 420));
+        // `?routefail=1` makes the mock show the failure state, so both can be
+        // reviewed without a proxy that actually refuses connections.
+        if (new URLSearchParams(window.location.search).get('routefail') === '1') {
+          return {
+            via: proxy ?? 'direct',
+            target: 'http://cp.cloudflare.com/generate_204',
+            ok: false,
+            status: null,
+            ms: 0,
+            error: 'client error (Connect): tcp connect error: Connection refused (os error 61)',
+          };
+        }
+        return {
+          via: proxy ?? 'direct',
+          target: 'http://cp.cloudflare.com/generate_204',
+          ok: true,
+          status: 204,
+          ms: 312,
+          error: null,
+        };
+      }
       if (cmd === 'set_task_route') {
         const t = byId(args?.id);
         if (t) t.proxy = (args?.proxy as string | null) ?? null;

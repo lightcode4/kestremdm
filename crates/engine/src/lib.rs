@@ -198,6 +198,57 @@ fn build_http_client(proxy: Option<&str>) -> Result<Client, String> {
         .map_err(|e| format!("HTTP client init failed: {e}"))
 }
 
+/// reqwest's `Display` stops at "error sending request"; the part that says
+/// *why* — connection refused, DNS failure, TLS — is in the source chain.
+fn describe_reqwest(err: &reqwest::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !parts.iter().any(|p| p == &text) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    // reqwest's own Display is "error sending request for url (…)" and nothing
+    // else — the URL is already reported beside this message, so when a real
+    // cause follows, start there: "Connection refused" is the answer, not the
+    // sentence around it.
+    if parts.len() > 1 {
+        parts.remove(0);
+    }
+    parts.join(": ")
+}
+
+/// The outcome of one route test. `ok` means "the route carried a request",
+/// not "the internet is fine": a 407 from the proxy is a working route that
+/// wants credentials, and says so in `status`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteTest {
+    /// What the route resolved to — `system` has already been read from the OS.
+    pub via: String,
+    /// The host that was actually contacted.
+    pub target: String,
+    pub ok: bool,
+    pub status: Option<u16>,
+    pub ms: u64,
+    pub error: Option<String>,
+}
+
+impl RouteTest {
+    fn failed(via: String, target: &str, ms: u64, error: String) -> Self {
+        Self {
+            via,
+            target: target.to_string(),
+            ok: false,
+            status: None,
+            ms,
+            error: Some(error),
+        }
+    }
+}
+
 impl DownloadEngine {
     /// The client in force. Cheap: reqwest's `Client` is an `Arc` inside, so this
     /// is a handle copy, not a connection pool rebuild.
@@ -682,6 +733,95 @@ impl DownloadEngine {
         *self.client.write().await = client;
         *self.proxy.write().await = sanitized;
         self.persist_settings().await
+    }
+
+    /// Make one real request through a route and say what happened.
+    ///
+    /// Without this the only feedback on a wrong proxy is a download that dies
+    /// twenty seconds in, which says nothing about *which* half is wrong. A
+    /// 204 from a host that answers with no body is the smallest honest test;
+    /// the host is reported back so nobody has to guess who just saw them.
+    pub async fn test_route(&self, proxy: Option<&str>) -> RouteTest {
+        const TARGETS: [&str; 2] = [
+            "http://cp.cloudflare.com/generate_204",
+            "http://connectivitycheck.gstatic.com/generate_204",
+        ];
+        let normalized = normalize_task_proxy(proxy);
+        // A diagnostic must not answer a question the user did not ask: a typo'd
+        // scheme used to fall through to "follow Settings" and report the *default*
+        // route as healthy, which reads as "your ftp:// proxy works".
+        if normalized.is_none() {
+            if let Some(raw) = proxy.map(str::trim).filter(|r| !r.is_empty()) {
+                if !raw.eq_ignore_ascii_case("system") {
+                    return RouteTest::failed(
+                        raw.to_string(),
+                        "—",
+                        0,
+                        format!(
+                            "not a route this build can use: {raw} (http://, https://, socks5://, socks5h://, or direct)"
+                        ),
+                    );
+                }
+            }
+        }
+        let direct = normalized.as_deref() == Some("direct");
+        let resolved = if direct {
+            None
+        } else {
+            effective_route(normalized.as_deref()).url
+        };
+        let via = match (direct, resolved.as_deref()) {
+            (true, _) => "direct".to_string(),
+            (_, Some(url)) => url.to_string(),
+            _ => "direct (nothing configured)".to_string(),
+        };
+
+        let client = if direct {
+            match Client::builder().no_proxy().build() {
+                Ok(c) => c,
+                Err(e) => return RouteTest::failed(via, TARGETS[0], 0, format!("client init: {e}")),
+            }
+        } else {
+            match build_http_client(normalized.as_deref()) {
+                Ok(c) => c,
+                Err(e) => return RouteTest::failed(via, TARGETS[0], 0, e),
+            }
+        };
+
+        let mut first_error: Option<(String, String, u64)> = None;
+        for target in TARGETS {
+            let started = std::time::Instant::now();
+            match client
+                .get(target)
+                .timeout(std::time::Duration::from_secs(8))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    let status = resp.status().as_u16();
+                    // Any answer means the route carried the request. A proxy
+                    // that answers 407 is working and asking for credentials,
+                    // which is a different problem from "cannot connect".
+                    return RouteTest {
+                        via,
+                        target: target.to_string(),
+                        ok: true,
+                        status: Some(status),
+                        ms,
+                        error: None,
+                    };
+                }
+                Err(e) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    if first_error.is_none() {
+                        first_error = Some((describe_reqwest(&e), target.to_string(), ms));
+                    }
+                }
+            }
+        }
+        let (error, target, ms) = first_error.unwrap_or_default();
+        RouteTest::failed(via, &target, ms, error)
     }
 
     pub async fn proxy(&self) -> Option<String> {
@@ -2473,6 +2613,20 @@ mod tests {
     /// Re-routing is a change for the next attempt, and the refusals matter more
     /// than the success: a task mid-transfer, an unknown id, and a value that is
     /// not a route must all come back as errors rather than silently doing nothing.
+    /// A route test has to fail *honestly*: the address it tried, how long it
+    /// waited, and the reason. `127.0.0.1:1` refuses instantly, so this asserts
+    /// the shape without touching the network.
+    #[tokio::test]
+    async fn route_test_names_the_proxy_that_failed() {
+        let engine = DownloadEngine::new(None, None).expect("engine init");
+        let r = engine.test_route(Some("http://127.0.0.1:1")).await;
+        assert!(!r.ok);
+        assert_eq!(r.via, "http://127.0.0.1:1");
+        assert!(r.status.is_none());
+        assert!(r.error.is_some(), "a failure without a reason is useless");
+        assert!(r.target.starts_with("http://"), "the test says who it contacted: {}", r.target);
+    }
+
     #[tokio::test]
     async fn reroute_changes_the_next_attempt_only() {
         let engine = DownloadEngine::new(None, None).expect("engine init");

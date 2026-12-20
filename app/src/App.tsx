@@ -26,6 +26,7 @@ import type {
   QueueConfig,
   RoutingRule,
   RssFeed,
+  RouteTest,
   StreamFormat,
   Bottleneck,
   StreamProbeResult,
@@ -281,6 +282,10 @@ export default function App() {
   const [editProxy, setEditProxy] = useState('');
   /** What "system" resolves to on this machine, read when Settings opens. */
   const [detectedProxy, setDetectedProxy] = useState<DetectedProxy | null>(null);
+  // The last route test, and whether one is running. Cleared whenever the field
+  // changes: a stale "HTTP 204" under a different address is a lie.
+  const [routeTest, setRouteTest] = useState<RouteTest | null>(null);
+  const [routeTesting, setRouteTesting] = useState(false);
   const [newFeedUrl, setNewFeedUrl] = useState('');
   const [newFeedFilter, setNewFeedFilter] = useState('');
 
@@ -822,6 +827,20 @@ export default function App() {
       JSON.stringify(editFeeds) !== JSON.stringify(snapshot.rssFeeds ?? []) ||
       editSpeedCap !== (snapshot.userSpeedLimitBps ? String(+(snapshot.userSpeedLimitBps / MIB).toFixed(2)) : '') ||
       editProxy.trim() !== (snapshot.proxy ?? ''));
+
+  async function handleTestRoute() {
+    setRouteTesting(true);
+    try {
+      const result = await invoke<RouteTest>('test_route', {
+        proxy: editProxy.trim() === '' ? null : editProxy.trim(),
+      });
+      setRouteTest(result);
+    } catch (e) {
+      fail('Testing the route', e);
+    } finally {
+      setRouteTesting(false);
+    }
+  }
 
   async function handleSaveSettings() {
     if (speedCapInvalid || proxyInvalid || scheduleInvalid || invalidRules.length > 0) {
@@ -2570,16 +2589,30 @@ export default function App() {
                       http://, https://, socks5:// or socks5h://host:port
                     </div>
                   </div>
-                  <div className="st-cap st-proxy" data-invalid={proxyInvalid || undefined}>
-                    <input
-                      id="st-proxy-input"
-                      value={editProxy}
-                      onChange={(e) => setEditProxy(e.target.value)}
-                      placeholder="system"
-                      spellCheck={false}
-                      autoComplete="off"
-                      aria-invalid={proxyInvalid || undefined}
-                    />
+                  <div className="st-proxy-row">
+                    <div className="st-cap st-proxy" data-invalid={proxyInvalid || undefined}>
+                      <input
+                        id="st-proxy-input"
+                        value={editProxy}
+                        onChange={(e) => {
+                          setEditProxy(e.target.value);
+                          setRouteTest(null);
+                        }}
+                        placeholder="system"
+                        spellCheck={false}
+                        autoComplete="off"
+                        aria-invalid={proxyInvalid || undefined}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="st-route-test"
+                      onClick={handleTestRoute}
+                      disabled={routeTesting || proxyInvalid}
+                      title="Send one real request through this route and report what happened"
+                    >
+                      {routeTesting ? 'Testing…' : 'Test'}
+                    </button>
                   </div>
                 </div>
                 {proxyInvalid && (
@@ -2587,6 +2620,24 @@ export default function App() {
                     Use system, or a full URL such as http://proxy.corp:8080 — anything else
                     would be ignored by the engine.
                   </span>
+                )}
+                {routeTest && (
+                  <div className="st-route-result" data-ok={routeTest.ok || undefined} role="status">
+                    {routeTest.ok ? (
+                      <>
+                        <b>Works</b> — HTTP {routeTest.status ?? '200'} in {routeTest.ms} ms
+                        <span className="st-route-where">
+                          {' '}
+                          from {routeTest.via}, through {routeTest.target.replace(/^https?:\/\//, '')}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <b>Failed</b> after {routeTest.ms} ms
+                        <span className="st-route-where"> — {routeTest.error}</span>
+                      </>
+                    )}
+                  </div>
                 )}
                 <div className="dl-sub st-proxy-note">
                   {torrentProxyNote(editProxy, detectedProxy)}

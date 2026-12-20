@@ -41,6 +41,8 @@ OPTIONS
                     socks5h://, or 'system'. Without it the saved setting is used
     --mirror <url>  another URL for the same file; repeatable, and workers fall
                     back to a healthy one instead of failing on a dead host
+    --check-route   test the route with one real request and exit; says which
+                    proxy, which host, how long, and why it failed
     --json          emit newline-delimited JSON events instead of a live line
     --daemon        run the headless server + remote web console
     --port <n>      daemon port (default 9421)
@@ -129,6 +131,7 @@ async fn main() {
     let mut mirrors: Vec<String> = Vec::new();
     let mut proxy: Option<String> = None;
     let mut route: Option<String> = None;
+    let mut check_route = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -185,6 +188,10 @@ async fn main() {
                 };
                 proxy = Some(v.clone());
                 i += 2;
+            }
+            "--check-route" => {
+                check_route = true;
+                i += 1;
             }
             // This download only, independent of the saved setting: `direct` forces
             // no proxy even when Settings has one.
@@ -276,6 +283,43 @@ async fn main() {
             outln!("\nShutting down KestremDM daemon...");
         }
         return;
+    }
+
+    // One request, then exit: the answer to "is my proxy actually working"
+    // without starting a download that fails twenty seconds later.
+    if check_route {
+        let engine = match DownloadEngine::with_saved_settings(
+            default_db_path().unwrap_or_else(|| std::path::PathBuf::from("kestremdm.sqlite")),
+            None,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                errln!("kestrem: failed to initialize the engine: {e}");
+                std::process::exit(EXIT_FAILED);
+            }
+        };
+        // `--route` wins over `--proxy`, and both win over the saved setting.
+        let wanted = route.as_deref().or(proxy.as_deref());
+        let result = engine.test_route(wanted).await;
+        if json_out {
+            outln!("{}", serde_json::to_string(&result).unwrap_or_default());
+        } else {
+            outln!("Route: {}", result.via);
+            match (result.ok, result.status) {
+                (true, Some(code)) => outln!(
+                    "Test: HTTP {code} in {} ms via {}",
+                    result.ms,
+                    result.target
+                ),
+                (true, None) => outln!("Test: answered in {} ms via {}", result.ms, result.target),
+                (false, _) => errln!(
+                    "Test: FAILED after {} ms — {}",
+                    result.ms,
+                    result.error.as_deref().unwrap_or("no reason given")
+                ),
+            }
+        }
+        std::process::exit(if result.ok { EXIT_OK } else { EXIT_FAILED });
     }
 
     if positional.is_empty() {

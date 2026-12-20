@@ -228,3 +228,15 @@ export interface TelemetrySnapshot {
   diagnoses: Record<string, Diagnosis>;
   hostBudgets?: Record<string, HostBudgetView>;
 }
+
+/** Result of one real request through a route (`test_route`). */
+export interface RouteTest {
+  /** What the route resolved to; `system` has already been read from the OS. */
+  via: string;
+  /** The host that was contacted, so it is clear who saw the request. */
+  target: string;
+  ok: boolean;
+  status: number | null;
+  ms: number;
+  error: string | null;
+}

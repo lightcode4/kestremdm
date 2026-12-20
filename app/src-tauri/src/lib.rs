@@ -92,6 +92,16 @@ async fn resume_download(state: State<'_, AppState>, id: String) -> Result<(), S
     state.engine.resume(&id).await
 }
 
+/// One real request through a route: the answer to "is this proxy working"
+/// without starting a download that fails later.
+#[tauri::command]
+async fn test_route(
+    state: State<'_, AppState>,
+    proxy: Option<String>,
+) -> Result<kestrem_engine::RouteTest, String> {
+    Ok(state.engine.test_route(proxy.as_deref()).await)
+}
+
 /// Change a download's route. Refused while it is transferring: the segments in
 /// flight already hold a client for the old route.
 #[tauri::command]
@@ -469,6 +479,7 @@ pub fn run() {
             set_proxy,
             detect_system_proxy,
             set_task_route,
+            test_route,
             set_queue_held,
             set_speed_limit,
             check_duplicate,
