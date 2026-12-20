@@ -50,9 +50,12 @@ Per-task pre-flight never saw the real failure: four tasks that each fit alone
 start together, all four pass their own check, and the volume runs out under all
 of them at once.
 
-`dispatch_queued` now keeps a reservation per destination folder — the owed bytes
-of every running task are subtracted from that folder's free space before a
-queued task is allowed to start. A task that does not fit stays **Queued** with
+`dispatch_queued` now keeps a reservation **per volume** — the owed bytes of
+every running task are subtracted from that volume's free space before a queued
+task is allowed to start. Volume identity is the filesystem device (`st_dev` on
+Unix, drive prefix on Windows), not the folder: `~/Downloads` and
+`/Volumes/USB/Downloads` are one pool each, `~/Downloads` and `~/Downloads/Videos`
+are the same pool. A task that does not fit stays **Queued** with
 `Waiting for space: 2.9 GB needed, 1.1 GB free after what is already running`,
 visible in the row as a red "Waiting for space" status. Because the scheduler
 re-plans every 500 ms, it starts by itself the moment space appears.
@@ -64,13 +67,16 @@ still go ahead, since nothing can be promised about them.
 
 ## 5. Tests
 
-`cargo test --release -p kestrem-engine --lib`: 109 passed, 0 failed (1
+`cargo test --release -p kestrem-engine --lib`: 110 passed, 0 failed (1
 pre-existing ignored). New: `human_bytes` formatting, `available_at` on a real
 directory, `available_at` walking up to an existing ancestor for a folder that
-does not exist yet, and `queue_reserves_space_across_tasks` for the reservation.
+does not exist yet, `queue_reserves_space_across_tasks` for the reservation, and
+`queue_reserves_space_across_folders_on_one_volume` for the volume key.
 
 ## Caveats, stated plainly
 
+- Folder-level thinking was the earlier version's bug: two rules pointing at
+  different folders on one disk bought the same free space twice.
 - The reservation covers queued tasks the scheduler starts. A task started by
   hand (resume, or a one-shot CLI download) bypasses the reservation and is
   covered only by its own pre-flight and the mid-flight stop.

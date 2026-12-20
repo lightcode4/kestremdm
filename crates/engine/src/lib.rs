@@ -298,6 +298,40 @@ fn resume_from(mut prev: DownloadTask, fresh: &DownloadTask) -> Option<DownloadT
 /// Answers "how many bytes are free on the volume this path is on".
 pub type SpaceProbe = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
+/// Which volume a folder actually lives on.
+///
+/// Rules can point at many folders (`~/Downloads`, an external disk, a NAS
+/// mount), and two folders on one disk share one pool of free space. Reserving
+/// per folder would let four tasks pass a check that the disk fails, which is the
+/// same bug the reservation exists to prevent — one level up.
+fn volume_key(path: &Path) -> String {
+    let mut probe = path.to_path_buf();
+    loop {
+        if probe.exists() {
+            break;
+        }
+        match probe.parent() {
+            Some(parent) => probe = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(&probe) {
+            return format!("dev:{}", meta.dev());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        if let Some(Component::Prefix(prefix)) = probe.components().next() {
+            return format!("vol:{}", prefix.as_os_str().to_string_lossy());
+        }
+    }
+    format!("path:{}", probe.to_string_lossy())
+}
+
 /// Free bytes on the volume a path lives on. Walks up to the nearest existing
 /// ancestor because a routing rule can name a folder that does not exist yet.
 fn available_at(path: &Path) -> Option<u64> {
@@ -1210,15 +1244,18 @@ impl DownloadEngine {
             // Bytes already promised to running tasks, per destination folder. A
             // per-task pre-flight is not enough: four tasks that each fit alone can
             // still exceed the volume together, and then all four fail mid-write.
-            let mut reserved: HashMap<PathBuf, u64> = HashMap::new();
-            let mut free: HashMap<PathBuf, Option<u64>> = HashMap::new();
+            // Keyed by volume, not by folder: two folders on one disk share one
+            // pool of free space. The free figure is still read from a real path
+            // on that volume, which is why the map holds the path too.
+            let mut reserved: HashMap<String, u64> = HashMap::new();
+            let mut free: HashMap<String, Option<u64>> = HashMap::new();
             for t in guard.values() {
                 if t.status == DownloadStatus::Active {
                     active_total += 1;
                     *active_per_host.entry(t.host.clone()).or_insert(0) += 1;
                     if let (Some(total), Some(dir)) = (t.total_bytes, t.destination.parent()) {
                         let owed = total.saturating_sub(t.downloaded_bytes);
-                        *reserved.entry(dir.to_path_buf()).or_insert(0) += owed;
+                        *reserved.entry(volume_key(dir)).or_insert(0) += owed;
                     }
                 }
             }
@@ -1245,11 +1282,12 @@ impl DownloadEngine {
                 if let (Some(total), Some(dir)) = (t.total_bytes, t.destination.parent()) {
                     let dir = dir.to_path_buf();
                     let owed = total.saturating_sub(t.downloaded_bytes);
+                    let key = volume_key(&dir);
                     let free_here = *free
-                        .entry(dir.clone())
+                        .entry(key.clone())
                         .or_insert_with(|| (self.space_probe)(&dir));
                     if let Some(free_here) = free_here {
-                        let spoken = reserved.get(&dir).copied().unwrap_or(0);
+                        let spoken = reserved.get(&key).copied().unwrap_or(0);
                         if owed > free_here.saturating_sub(spoken) {
                             holds.push((
                                 t.id.clone(),
@@ -1263,7 +1301,7 @@ impl DownloadEngine {
                             continue;
                         }
                     }
-                    *reserved.entry(dir).or_insert(0) += owed;
+                    *reserved.entry(key).or_insert(0) += owed;
                 }
 
                 active_total += 1;
@@ -2231,6 +2269,94 @@ mod tests {
     /// Two tasks that each fit alone must not both start. Without the
     /// reservation both go Active, both pass their own pre-flight, and both die
     /// mid-write — the case a per-task check cannot see.
+    /// Two folders on one disk share one pool of free space. Reserving per
+    /// folder would pass both checks and fail the disk — the same bug one level up.
+    #[tokio::test]
+    async fn queue_reserves_space_across_folders_on_one_volume() {
+        let root = std::env::temp_dir().join(format!("kestrem-vol-{}", Uuid::new_v4().simple()));
+        let videos = root.join("Videos");
+        let archives = root.join("Archives");
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::create_dir_all(&archives).unwrap();
+        assert_eq!(
+            volume_key(&videos),
+            volume_key(&archives),
+            "both folders are on the temp volume"
+        );
+
+        let mut engine = DownloadEngine::new(None, Some(root.clone())).expect("engine init");
+        engine
+            .set_queue_config(QueueConfig {
+                max_concurrent_downloads: 4,
+                max_per_host: 4,
+                schedule_start_hour: None,
+                schedule_end_hour: None,
+            })
+            .await
+            .unwrap();
+        let free = Arc::new(AtomicU64::new(100 * 1024 * 1024));
+        let seen = free.clone();
+        engine.space_probe = Arc::new(move |_| Some(seen.load(Ordering::Relaxed)));
+
+        let make = |name: &str, dir: &std::path::Path, offset: i64| DownloadTask {
+            id: Uuid::new_v4().simple().to_string(),
+            url: "http://127.0.0.1:9/never".into(),
+            mirrors: Vec::new(),
+            filename: name.into(),
+            host: "127.0.0.1".into(),
+            destination: dir.join(name),
+            file_exists: false,
+            total_bytes: Some(60 * 1024 * 1024),
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            resumable: true,
+            protocol: None,
+            status: DownloadStatus::Queued,
+            kind: DownloadKind::Http,
+            segments: Vec::new(),
+            headers: HashMap::new(),
+            format_id: None,
+            output_name: None,
+            matched_rule_id: None,
+            pipeline_note: None,
+            peers: None,
+            sha256: None,
+            expected_sha256: None,
+            error: None,
+            created_at: Utc::now() + chrono::Duration::milliseconds(offset),
+            updated_at: Utc::now(),
+        };
+
+        let a = make("movie.mp4", &videos, 0);
+        let b = make("dataset.zip", &archives, 10);
+        {
+            let mut guard = engine.tasks.write().await;
+            guard.insert(a.id.clone(), a.clone());
+            guard.insert(b.id.clone(), b.clone());
+        }
+        engine.store.upsert(&a).unwrap();
+        engine.store.upsert(&b).unwrap();
+
+        engine.dispatch_queued().await;
+        let got = {
+            let guard = engine.tasks.read().await;
+            (
+                guard.get(&a.id).map(|t| t.status),
+                guard.get(&b.id).map(|t| (t.status, t.error.clone())),
+            )
+        };
+        assert_eq!(got.0, Some(DownloadStatus::Active));
+        let (bs, berr) = got.1.unwrap();
+        assert_eq!(
+            bs,
+            DownloadStatus::Queued,
+            "a different folder on the same disk must not buy extra space"
+        );
+        assert!(berr.unwrap_or_default().starts_with("Waiting for space:"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn queue_reserves_space_across_tasks() {
         let dir = std::env::temp_dir().join(format!("kestrem-space-{}", Uuid::new_v4().simple()));
