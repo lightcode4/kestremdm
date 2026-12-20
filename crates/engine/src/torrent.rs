@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -354,6 +354,11 @@ where
 
     let (tx, mut rx) = mpsc::channel::<TorrentProgress>(32);
     let rpc_seen = Arc::new(AtomicBool::new(false));
+    // Every piece is verified and on disk, but aria2 stays "active" as long as it
+    // is still trying to reach the tracker — a dead tracker therefore leaves a
+    // finished download sitting in the list forever. Two consecutive polls at
+    // 100% are enough to call it done and stop the backend ourselves.
+    let complete_polls = Arc::new(AtomicUsize::new(0));
     let stop = CancellationToken::new();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
@@ -363,6 +368,7 @@ where
     let poller = {
         let stop = stop.clone();
         let rpc_seen = rpc_seen.clone();
+        let complete_polls = complete_polls.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
             loop {
@@ -382,6 +388,11 @@ where
                     if progress.pieces.is_some() {
                         rpc_seen.store(true, Ordering::Relaxed);
                     }
+                    if all_pieces_verified(&progress) {
+                        complete_polls.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        complete_polls.store(0, Ordering::Relaxed);
+                    }
                     if tx.send(progress).await.is_err() {
                         break;
                     }
@@ -390,6 +401,7 @@ where
         })
     };
 
+    let mut finished_early = false;
     let result: Result<(), String> = loop {
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -398,7 +410,14 @@ where
             }
             maybe = rx.recv() => {
                 match maybe {
-                    Some(p) => on_progress(p),
+                    Some(p) => {
+                        on_progress(p);
+                        if complete_polls.load(Ordering::Relaxed) >= 2 {
+                            finished_early = true;
+                            let _ = child.kill().await;
+                            break Ok(());
+                        }
+                    }
                     None => break Ok(()),
                 }
             }
@@ -425,10 +444,17 @@ where
         .await
         .map_err(|e| format!("aria2c wait failed: {e}"))?;
     result?;
-    if !status.success() {
+    // A child we stopped ourselves cannot be judged by its exit status.
+    if !finished_early && !status.success() {
         return Err(format!("aria2c exited with status {status}"));
     }
     Ok(())
+}
+
+/// Every piece is verified and on disk. aria2 reports `completedLength` only for
+/// pieces it has hashed, so this is "the file is finished", not "nearly there".
+fn all_pieces_verified(p: &TorrentProgress) -> bool {
+    p.total_bytes.is_some_and(|t| t > 0 && p.downloaded_bytes >= t)
 }
 
 /// rqbit path: no RPC bitfield we rely on, so progress stays at totals. rqbit's
@@ -559,6 +585,27 @@ fn parse_human_bytes(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+
+    /// A finished torrent must be recognised as finished even while the backend
+    /// is still chasing a tracker: that is what stops a dead tracker leaving the
+    /// download at 100% forever. Unknown size is not "done".
+    #[test]
+    fn finished_means_every_piece_and_a_known_size() {
+        let with = |downloaded: u64, total: Option<u64>| TorrentProgress {
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            speed_bps: 0,
+            peers: 0,
+            pieces: None,
+            state: Some("active".into()),
+        };
+        assert!(all_pieces_verified(&with(2 << 20, Some(2 << 20))));
+        assert!(!all_pieces_verified(&with((2 << 20) - 1, Some(2 << 20))));
+        // A magnet whose metadata has not arrived has no size at all; calling
+        // that finished would mark an empty download complete.
+        assert!(!all_pieces_verified(&with(0, None)));
+        assert!(!all_pieces_verified(&with(0, Some(0))));
+    }
 
     #[test]
     fn no_proxy_and_system_mean_direct() {
