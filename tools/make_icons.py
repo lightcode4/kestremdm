@@ -103,38 +103,45 @@ def load_mark(path: Path) -> Image.Image:
     return mark.crop((left, top, right + 1, bottom + 1))
 
 
-def rounded_tile(size: int) -> Image.Image:
+def rounded_tile(size: int, rim: bool = True) -> Image.Image:
     tile = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(tile)
     radius = int(size * RADIUS)
     draw.rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=TILE)
     # Inset rim, drawn only where the tile already is, so the corners stay clean.
-    inset = max(1, round(size * 0.004))
-    draw.rounded_rectangle(
-        [inset, inset, size - 1 - inset, size - 1 - inset],
-        radius=radius - inset,
-        outline=RIM,
-        width=max(1, round(size * 0.004)),
-    )
+    # Below 24px a 1px rim is a sixteenth of the icon and just reads as a light
+    # line around the edge, so small sizes go without it.
+    if rim:
+        inset = max(1, round(size * 0.004))
+        draw.rounded_rectangle(
+            [inset, inset, size - 1 - inset, size - 1 - inset],
+            radius=radius - inset,
+            outline=RIM,
+            width=max(1, round(size * 0.004)),
+        )
     return tile
 
 
 def compose(mark: Image.Image, size: int = 1024, ratio: float = MARK) -> Image.Image:
-    canvas = rounded_tile(size)
+    # Rendered larger and scaled down: a rounded corner drawn straight at 16px
+    # has no room for antialiasing, so its curve comes out as a staircase.
+    ss = 4 if size <= 256 else 2
+    big = size * ss
+    canvas = rounded_tile(big, rim=size >= 24)
 
     # Fit the mark inside MARK of the canvas, keeping its proportions, then place
     # it slightly above centre: the chevron at the bottom reads as part of the
     # arrow, and centring the bounding box would push the wing's tip into the rim.
-    target = int(size * ratio)
+    target = int(big * ratio)
     scale = min(target / mark.width, target / mark.height)
     fitted = mark.resize(
         (max(1, round(mark.width * scale)), max(1, round(mark.height * scale))),
         Image.LANCZOS,
     )
-    x = (size - fitted.width) // 2
-    y = (size - fitted.height) // 2 - int(size * 0.01)
+    x = (big - fitted.width) // 2
+    y = (big - fitted.height) // 2 - int(big * 0.01)
     canvas.alpha_composite(fitted, (x, y))
-    return canvas
+    return canvas if big == size else canvas.resize((size, size), Image.LANCZOS)
 
 
 def save_ico(master: Image.Image, out: Path) -> None:
