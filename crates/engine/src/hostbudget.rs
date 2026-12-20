@@ -883,6 +883,19 @@ impl HostBudget {
     }
 
     pub fn on_rejection(&self) {
+        // A reset that arrives before this host has delivered a single byte is
+        // the accept queue, not a meter. Opening sixteen sockets into a listen
+        // backlog of five is refused by the kernel long before any per-address
+        // policy is consulted, and answering that with a shrunken pool costs the
+        // whole ramp back: measured on a shaped 80 ms origin, sixteen segments
+        // took 28.17 s while halving itself to eight and 23.73 s once the
+        // refusals stopped being read as a ceiling. A host that refuses while
+        // bytes have never flowed is retried by the segment loop on its own
+        // budget, which is bounded and gives up with an error.
+        if self.bytes.load(Ordering::Relaxed) == 0 {
+            trace(|| "rejection with no bytes yet: cold start, ceiling untouched".to_string());
+            return;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let new_burst = state
@@ -1031,9 +1044,28 @@ mod tests {
     #[tokio::test]
     async fn a_lone_reset_costs_one_connection() {
         let budget = Arc::new(HostBudget::with_limits(16, 64));
+        // The host has been delivering; this refusal is about the pool.
+        budget.note_bytes(MIB);
         budget.on_rejection();
         // Sixteen open, one refused: the host tolerated fifteen.
         assert_eq!(budget.limit(), 15);
+    }
+
+    /// A reset before a single byte has arrived is the accept queue, not the
+    /// host measuring us: sixteen sockets into a listen backlog of five are
+    /// refused by the kernel. Halving the pool for that costs the entire ramp
+    /// back, so this refusal must leave the ceiling where it was.
+    #[tokio::test]
+    async fn a_refusal_before_any_bytes_does_not_shrink_the_pool() {
+        let budget = Arc::new(HostBudget::with_limits(16, 64));
+        for _ in 0..8 {
+            budget.on_rejection();
+        }
+        assert_eq!(budget.limit(), 16, "cold-start resets are not a ceiling");
+        // Once bytes flow, the same refusal means what it always meant.
+        budget.note_bytes(MIB);
+        budget.on_rejection();
+        assert!(budget.limit() < 16, "a real refusal still shrinks");
     }
 
     /// The behaviour that matters: a burst of refusals must land on the ceiling
@@ -1045,6 +1077,7 @@ mod tests {
         for _ in 0..16 {
             held.push(budget.acquire().await);
         }
+        budget.note_bytes(8 * MIB);
         // Eight of the sixteen were refused; eight were served.
         for _ in 0..8 {
             budget.on_rejection();
@@ -1056,6 +1089,7 @@ mod tests {
     #[tokio::test]
     async fn a_later_burst_is_measured_from_its_own_start() {
         let budget = Arc::new(HostBudget::with_limits(8, 64));
+        budget.note_bytes(MIB);
         budget.on_rejection();
         assert_eq!(budget.limit(), 7);
         // Past the window, the next refusal starts a fresh burst rather than
@@ -1068,6 +1102,7 @@ mod tests {
     #[tokio::test]
     async fn the_budget_does_not_grow_back_while_holding() {
         let budget = Arc::new(HostBudget::with_limits(2, 8));
+        budget.note_bytes(MIB);
         budget.on_rejection(); // 2 -> 1, hold starts
         let _held = budget.acquire().await;
         // At the limit, but the reset just happened: a waiter must block rather
@@ -1088,6 +1123,7 @@ mod tests {
             held.push(budget.acquire().await);
         }
         assert_eq!(budget.in_flight(), 8);
+        budget.note_bytes(MIB);
         budget.on_rejection(); // limit 7, eight still held
                                // The held permits keep working and stay counted; nothing new is admitted
                                // until the number in flight drops below the new limit.

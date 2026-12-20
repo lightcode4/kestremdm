@@ -534,6 +534,36 @@ that a probe costs a window of transfer, so it is only spent when the remaining
 bytes are worth several — a host that throttles for the last kilobyte of a large
 file is still not measured.
 
+### The WAN shaper
+
+`bench/origin.py` shapes a *CDN*: low latency, rate per connection. A download
+manager's hardest case is further away than that, and the difference is not
+throughput but round trips per range. `bench/wan_server.py` is a second origin
+for that case, with every property as a flag so a benchmark can document its own
+network instead of inheriting one:
+
+| flag | meaning |
+| --- | --- |
+| `--latency` | one-way delay before headers and before every write, in ms |
+| `--jitter` | uniform ± applied to that delay, so a scheduler cannot assume it |
+| `--rate` | MiB/s per connection |
+| `--loss` | fraction of writes that pay a retransmit timeout instead of arriving on time |
+| `--rto` | that timeout, ms |
+| `--chunk` | write size, and therefore how many round trips a range costs |
+| `--backlog` | listen backlog; small values emulate an origin that refuses bursts |
+
+```bash
+python3 bench/wan_server.py 8780 --latency 80 --jitter 20 --rate 2 --loss 0.005
+./target/release/kestrem http://127.0.0.1:8780/source.bin 32 /tmp/out
+aria2c -x16 -s16 -k1M -d /tmp/out http://127.0.0.1:8780/source.bin
+```
+
+The default backlog matters more than it looks. Python's `ThreadingMixIn` listens
+with a queue of five, so sixteen simultaneous connects are refused by the
+harness itself; the first version of this table measured that refusal, not the
+client, and cost kestrem 19% before anyone noticed. See
+`results/20261220-harsh-wan-vs-aria2c.md`.
+
 ## What it costs to run
 
 Throughput is half the story; the other half is what the thing costs when it is
