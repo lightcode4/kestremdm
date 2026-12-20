@@ -77,6 +77,24 @@ async function postDownload(cfg, payload) {
   }
 }
 
+/**
+ * The route this browser sends downloads on. `null` means "whatever KestremDM's
+ * Settings say", which is the default and the only value that follows the app's
+ * own configuration — the other two override it for everything sent from here.
+ */
+async function routeForDownloads() {
+  const { routeMode, routeUrl } = await chrome.storage.local.get({
+    routeMode: 'settings',
+    routeUrl: '',
+  });
+  if (routeMode === 'direct') return 'direct';
+  if (routeMode === 'custom') {
+    const url = String(routeUrl || '').trim();
+    return url || null;
+  }
+  return null;
+}
+
 async function sendToKestrem({ url, filename, referer, stream }) {
   let cfg = await ensurePaired();
   const payload = {
@@ -87,6 +105,7 @@ async function sendToKestrem({ url, filename, referer, stream }) {
     referer: referer || undefined,
     segments: cfg.segments,
     stream: Boolean(stream),
+    proxy: (await routeForDownloads()) || undefined,
   };
   let resp = await postDownload(cfg, payload);
 

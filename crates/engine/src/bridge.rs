@@ -22,6 +22,11 @@ struct BridgeDownloadPayload {
     /// Send through the yt-dlp stream pipeline (video pages, HLS/DASH manifests).
     #[serde(default)]
     stream: bool,
+    /// Route for this download only: an explicit proxy URL, or `direct`. Absent
+    /// means "whatever the app's Settings say", which is what the extension sends
+    /// unless the user picked something in its popup.
+    #[serde(default)]
+    proxy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,7 +260,7 @@ async fn handle_connection(mut stream: TcpStream, engine: DownloadEngine, expect
                             headers,
                             format_id: None,
                             stream: payload.stream,
-                            proxy: None,
+                            proxy: payload.proxy,
                         })
                         .await;
 
@@ -464,6 +469,26 @@ mod tests {
         );
         client.write_all(head.as_bytes()).await.unwrap();
         assert!(matches!(read_http_request(&mut server).await, ReadOutcome::TooLarge));
+    }
+
+    /// The extension sends `proxy` only when the user picked a route in its
+    /// popup; anything else must mean "follow the app's Settings", so an absent
+    /// field cannot turn into an empty string that the engine then has to guess at.
+    #[test]
+    fn route_is_optional_and_kept_verbatim() {
+        let bare: BridgeDownloadPayload =
+            serde_json::from_str(r#"{"url":"https://example.com/a.bin"}"#).unwrap();
+        assert_eq!(bare.proxy, None);
+
+        for (json, want) in [
+            (r#""direct""#, Some("direct")),
+            (r#""socks5h://127.0.0.1:1080""#, Some("socks5h://127.0.0.1:1080")),
+            (r#""""#, Some("")),
+        ] {
+            let body = format!(r#"{{"url":"https://example.com/a.bin","proxy":{json}}}"#);
+            let p: BridgeDownloadPayload = serde_json::from_str(&body).unwrap();
+            assert_eq!(p.proxy.as_deref(), want, "for {json}");
+        }
     }
 
     #[test]

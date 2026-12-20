@@ -67,6 +67,18 @@
       .media button { flex: none; padding: 5px 9px; }
       .empty { color: #71717a; font-size: 11px; padding: 6px 0; }
       hr { border: none; border-top: 1px solid #27272a; margin: 10px 0; }
+      select {
+        width: 100%;
+        box-sizing: border-box;
+        background: #18181b;
+        border: 1px solid #27272a;
+        border-radius: 4px;
+        color: #f4f4f5;
+        padding: 6px;
+        font-family: inherit;
+        font-size: 11px;
+        margin: 6px 0 4px;
+      }
     </style>
   </head>
   <body>
@@ -94,6 +106,19 @@
       <label for="interceptToggle">Auto-intercept downloads</label>
       <input id="interceptToggle" type="checkbox" checked />
     </div>
+
+    <div class="section">
+      <div class="section-title">ROUTE FOR THESE DOWNLOADS</div>
+      <select id="routeMode" aria-label="Route for downloads sent from this browser">
+        <option value="settings">Use KestremDM's setting</option>
+        <option value="direct">Direct — no proxy</option>
+        <option value="custom">Through a proxy…</option>
+      </select>
+      <input id="routeUrl" type="text" placeholder="socks5h://host:1080" style="display: none;" />
+      <div class="muted" id="routeHint"></div>
+    </div>
+
+    <hr />
 
     <div class="row">
       <span>Pairing</span>
