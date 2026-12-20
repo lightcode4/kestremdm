@@ -19,6 +19,8 @@ Requires Pillow. Everything it writes is committed, so this only has to run when
 the artwork changes.
 """
 
+import io
+import struct
 import subprocess
 import sys
 import tempfile
@@ -141,12 +143,83 @@ def compose(mark: Image.Image, size: int = 1024, ratio: float = MARK) -> Image.I
     x = (big - fitted.width) // 2
     y = (big - fitted.height) // 2 - int(big * 0.01)
     canvas.alpha_composite(fitted, (x, y))
-    return canvas if big == size else canvas.resize((size, size), Image.LANCZOS)
+    if big == size:
+        return canvas
+    small = canvas.resize((size, size), Image.LANCZOS)
+    # LANCZOS leaves a percent or two of alpha in the pixels just outside a
+    # rounded corner. Invisible on screen, but it is a faint square halo on white,
+    # so anything under 4/255 becomes nothing.
+    alpha = small.getchannel("A").point(lambda v: 0 if v < 4 else v)
+    small.putalpha(alpha)
+    return small
+
+
+def _dib_frame(image: Image.Image) -> bytes:
+    """One frame as a 32-bit DIB, the format Explorer has always understood.
+
+    Height is doubled because a DIB icon stores two bitmaps: the colour one and
+    a 1-bit AND mask. Windows 11 ignores the mask when the colour bitmap has an
+    alpha channel, but older shells and a number of installers still read it, and
+    a wrong mask shows up as a black box around the icon.
+    """
+    w, h = image.size
+    pixels = image.convert("RGBA").load()
+    rows = []
+    for y in range(h - 1, -1, -1):  # DIBs are bottom-up
+        row = bytearray()
+        for x in range(w):
+            r, g, b, a = pixels[x, y]
+            row += bytes((b, g, r, a))
+        rows.append(bytes(row))
+    colour = b"".join(rows)
+
+    # AND mask: 1 means "transparent", padded to a 4-byte boundary per row.
+    stride = ((w + 31) // 32) * 4
+    mask = bytearray()
+    for y in range(h - 1, -1, -1):
+        bits = bytearray(stride)
+        for x in range(w):
+            if pixels[x, y][3] < 128:
+                bits[x // 8] |= 0x80 >> (x % 8)
+        mask += bits
+
+    header = struct.pack(
+        "<IiiHHIIiiII",
+        40,          # biSize
+        w,           # biWidth
+        h * 2,       # biHeight: colour bitmap + mask
+        1,           # biPlanes
+        32,          # biBitCount
+        0,           # biCompression: BI_RGB
+        len(colour) + len(mask),
+        0, 0, 0, 0,
+    )
+    return header + colour + bytes(mask)
 
 
 def save_ico(master: Image.Image, out: Path) -> None:
-    sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-    master.save(out, format="ICO", sizes=sizes)
+    """Windows wants two different things at two different sizes.
+
+    A 256px frame must be PNG - a DIB that size is a quarter of a megabyte. Below
+    that, a 32-bit DIB is the safer frame: it is what every shell and installer
+    since Windows 95 reads, while PNG in a small frame is only guaranteed from
+    Vista onward and still trips some packaging tools.
+    """
+    entries, blobs = [], []
+    offset = 6 + 16 * 7
+    for px in (16, 24, 32, 48, 64, 128, 256):
+        frame = compose(master, px, SMALL_MARK if px <= 48 else MARK)
+        if px >= 256:
+            buf = io.BytesIO()
+            frame.save(buf, format="PNG", optimize=True)
+            data = buf.getvalue()
+        else:
+            data = _dib_frame(frame)
+        entries.append(struct.pack("<BBBBHHII", px % 256, px % 256, 0, 0, 1, 32, len(data), offset))
+        blobs.append(data)
+        offset += len(data)
+
+    out.write_bytes(struct.pack("<HHH", 0, 1, len(entries)) + b"".join(entries) + b"".join(blobs))
 
 
 def save_icns(master: Image.Image, out: Path) -> None:
