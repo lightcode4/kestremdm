@@ -44,18 +44,36 @@ volume reports the space as gone.
 `kestrem http://127.0.0.1:8911/big.bin 8 /tmp/dlout` → `Completed`, 200 MB,
 SHA-256 `72abf2ca…32889da`. Guard is silent when there is room.
 
-## 4. Tests
+## 4. Queue-wide reservation
 
-`cargo test --workspace`: 105 passed, 0 failed (1 pre-existing ignored).
-New: `human_bytes` formatting, `available_at` on a real directory, and
-`available_at` walking up to an existing ancestor for a folder that does not
-exist yet.
+Per-task pre-flight never saw the real failure: four tasks that each fit alone
+start together, all four pass their own check, and the volume runs out under all
+of them at once.
+
+`dispatch_queued` now keeps a reservation per destination folder — the owed bytes
+of every running task are subtracted from that folder's free space before a
+queued task is allowed to start. A task that does not fit stays **Queued** with
+`Waiting for space: 2.9 GB needed, 1.1 GB free after what is already running`,
+visible in the row as a red "Waiting for space" status. Because the scheduler
+re-plans every 500 ms, it starts by itself the moment space appears.
+
+Test: `queue_reserves_space_across_tasks` — 100 MB free, two 60 MB tasks. The
+first starts, the second is held with the message, and when free space rises to
+200 MB the second starts and the note clears. `partial` and unknown-length tasks
+still go ahead, since nothing can be promised about them.
+
+## 5. Tests
+
+`cargo test --release -p kestrem-engine --lib`: 109 passed, 0 failed (1
+pre-existing ignored). New: `human_bytes` formatting, `available_at` on a real
+directory, `available_at` walking up to an existing ancestor for a folder that
+does not exist yet, and `queue_reserves_space_across_tasks` for the reservation.
 
 ## Caveats, stated plainly
 
-- The pre-flight check is per task. Four tasks that each fit alone can still
-  exceed the volume together; that case lands on the mid-flight stop, not on a
-  queue-wide budget. A shared reservation is not implemented.
+- The reservation covers queued tasks the scheduler starts. A task started by
+  hand (resume, or a one-shot CLI download) bypasses the reservation and is
+  covered only by its own pre-flight and the mid-flight stop.
 - `ENOSPC` error classification checks `errno` 28 (POSIX) and 112 (Windows)
   directly rather than `io::ErrorKind::StorageFull`, which is newer than the
   minimum Rust this project builds with.

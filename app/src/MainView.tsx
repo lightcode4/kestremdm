@@ -540,7 +540,11 @@ function statusLine(d: DownloadTask, line?: string): { text: string; tone?: 'acc
     case 'verifying':
       return { text: 'Verifying', tone: 'acc' };
     case 'queued':
-      return { text: line ?? 'Queued', tone: 'muted' };
+      // The engine can hold a queued task on purpose: it does not fit alongside
+      // what is already running. Saying "Queued" there would look like a bug.
+      return d.error?.startsWith('Waiting for space')
+        ? { text: 'Waiting for space', tone: 'bad' }
+        : { text: line ?? 'Queued', tone: 'muted' };
     case 'paused':
       return { text: 'Paused', tone: 'muted' };
     case 'completed':
@@ -563,7 +567,11 @@ function metaLine(d: DownloadTask): string {
   } else if (d.downloadedBytes > 0) {
     parts.push(formatBytes(d.downloadedBytes));
   }
-  if (d.status === 'failed' && d.error) parts.push(d.error);
+  if ((d.status === 'failed' || d.status === 'queued') && d.error) {
+    // The status column already says "Waiting for space"; the meta line is for
+    // the numbers, not the phrase twice.
+    parts.push(d.error.replace(/^Waiting for space: /, ''));
+  }
   return parts.join(' · ');
 }
 

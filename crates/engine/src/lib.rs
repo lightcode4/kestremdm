@@ -89,6 +89,9 @@ pub struct DownloadEngine {
     bridge_token: String,
     bridge_status: Arc<std::sync::RwLock<BridgeStatus>>,
     sidecars: SidecarStatus,
+    /// Where "how much is free" comes from. A field rather than a free function so
+    /// the queue-wide reservation can be tested without filling a real volume.
+    space_probe: SpaceProbe,
     schedule_notify: Arc<Notify>,
     telemetry_tx: broadcast::Sender<TelemetrySnapshot>,
     /// One connection budget per host, shared by every task downloading from it.
@@ -292,6 +295,9 @@ fn resume_from(mut prev: DownloadTask, fresh: &DownloadTask) -> Option<DownloadT
     Some(prev)
 }
 
+/// Answers "how many bytes are free on the volume this path is on".
+pub type SpaceProbe = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+
 /// Free bytes on the volume a path lives on. Walks up to the nearest existing
 /// ancestor because a routing rule can name a folder that does not exist yet.
 fn available_at(path: &Path) -> Option<u64> {
@@ -435,6 +441,7 @@ impl DownloadEngine {
             bridge_token,
             bridge_status: Arc::new(std::sync::RwLock::new(BridgeStatus::NotStarted)),
             sidecars: detect_sidecars(),
+            space_probe: Arc::new(available_at),
             schedule_notify: Arc::new(Notify::new()),
             telemetry_tx,
             host_budgets: Arc::new(RwLock::new(HashMap::new())),
@@ -1196,14 +1203,23 @@ impl DownloadEngine {
             return;
         }
 
-        let to_start: Vec<String> = {
+        let (to_start, space_holds): (Vec<String>, Vec<(String, String)>) = {
             let guard = self.tasks.read().await;
             let mut active_total = 0usize;
             let mut active_per_host: HashMap<String, usize> = HashMap::new();
+            // Bytes already promised to running tasks, per destination folder. A
+            // per-task pre-flight is not enough: four tasks that each fit alone can
+            // still exceed the volume together, and then all four fail mid-write.
+            let mut reserved: HashMap<PathBuf, u64> = HashMap::new();
+            let mut free: HashMap<PathBuf, Option<u64>> = HashMap::new();
             for t in guard.values() {
                 if t.status == DownloadStatus::Active {
                     active_total += 1;
                     *active_per_host.entry(t.host.clone()).or_insert(0) += 1;
+                    if let (Some(total), Some(dir)) = (t.total_bytes, t.destination.parent()) {
+                        let owed = total.saturating_sub(t.downloaded_bytes);
+                        *reserved.entry(dir.to_path_buf()).or_insert(0) += owed;
+                    }
                 }
             }
 
@@ -1214,6 +1230,7 @@ impl DownloadEngine {
             queued.sort_by(|a, b| a.created_at.cmp(&b.created_at));
 
             let mut ids = Vec::new();
+            let mut holds = Vec::new();
             for t in queued {
                 if active_total >= cfg.max_concurrent_downloads.max(1) {
                     break;
@@ -1222,15 +1239,61 @@ impl DownloadEngine {
                 if host_count >= cfg.max_per_host.max(1) {
                     continue;
                 }
+
+                // Only a known size can be promised. An unknown one goes ahead and
+                // meets the volume when it gets there.
+                if let (Some(total), Some(dir)) = (t.total_bytes, t.destination.parent()) {
+                    let dir = dir.to_path_buf();
+                    let owed = total.saturating_sub(t.downloaded_bytes);
+                    let free_here = *free
+                        .entry(dir.clone())
+                        .or_insert_with(|| (self.space_probe)(&dir));
+                    if let Some(free_here) = free_here {
+                        let spoken = reserved.get(&dir).copied().unwrap_or(0);
+                        if owed > free_here.saturating_sub(spoken) {
+                            holds.push((
+                                t.id.clone(),
+                                format!(
+                                    "Waiting for space: {} needed, {} free after what is already running",
+                                    human_bytes(owed),
+                                    human_bytes(free_here.saturating_sub(spoken))
+                                ),
+                            ));
+                            // Do not consume a slot: another task may still fit.
+                            continue;
+                        }
+                    }
+                    *reserved.entry(dir).or_insert(0) += owed;
+                }
+
                 active_total += 1;
                 *active_per_host.entry(t.host.clone()).or_insert(0) += 1;
                 ids.push(t.id.clone());
             }
-            ids
+            (ids, holds)
         };
 
         for id in to_start {
             let _ = self.start_task(&id).await;
+        }
+
+        if !space_holds.is_empty() {
+            // The scheduler re-plans every 500 ms, so only write when the message
+            // actually changed rather than touching the database twice a second.
+            let mut guard = self.tasks.write().await;
+            let mut touched: Vec<DownloadTask> = Vec::new();
+            for (id, msg) in space_holds {
+                if let Some(t) = guard.get_mut(&id) {
+                    if t.error.as_deref() != Some(msg.as_str()) {
+                        t.error = Some(msg);
+                        t.updated_at = Utc::now();
+                        touched.push(t.clone());
+                    }
+                }
+            }
+            for t in &touched {
+                let _ = self.store.upsert(t);
+            }
         }
     }
 
@@ -1419,7 +1482,7 @@ impl DownloadEngine {
         if let Some(total) = task.total_bytes {
             let owed = total.saturating_sub(task.downloaded_bytes);
             if owed > 0 {
-                if let Some(free) = available_at(&task.destination) {
+                if let Some(free) = (self.space_probe)(&task.destination) {
                     if owed > free {
                         let msg = format!(
                             "Not enough disk space: {} still to download, {} free where this file goes",
@@ -1464,6 +1527,7 @@ impl DownloadEngine {
             let trip = space_trip.clone();
             let tok = cancel.clone();
             let dest = task.destination.clone();
+            let probe = self.space_probe.clone();
             Some(tokio::spawn(async move {
                 let mut ticker = interval(Duration::from_secs(2));
                 ticker.tick().await;
@@ -1477,7 +1541,7 @@ impl DownloadEngine {
                     if remaining == 0 {
                         continue;
                     }
-                    if let Some(free) = available_at(&dest) {
+                    if let Some(free) = probe(&dest) {
                         if remaining > free {
                             *trip.write().await = Some(format!(
                                 "Disk filled while downloading: {} still to fetch, {} free",
@@ -2160,6 +2224,94 @@ mod tests {
         assert_eq!(snap.queue_config, QueueConfig::default());
         assert!(!snap.auto_call_mode);
         assert!(!snap.queue_held);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two tasks that each fit alone must not both start. Without the
+    /// reservation both go Active, both pass their own pre-flight, and both die
+    /// mid-write — the case a per-task check cannot see.
+    #[tokio::test]
+    async fn queue_reserves_space_across_tasks() {
+        let dir = std::env::temp_dir().join(format!("kestrem-space-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut engine = DownloadEngine::new(None, Some(dir.clone())).expect("engine init");
+        engine
+            .set_queue_config(QueueConfig {
+                max_concurrent_downloads: 4,
+                max_per_host: 4,
+                schedule_start_hour: None,
+                schedule_end_hour: None,
+            })
+            .await
+            .unwrap();
+
+        // 100 MB free, both tasks 60 MB, both landing in the same folder.
+        let free = Arc::new(AtomicU64::new(100 * 1024 * 1024));
+        let seen = free.clone();
+        engine.space_probe = Arc::new(move |_| Some(seen.load(Ordering::Relaxed)));
+
+        let make = |name: &str, offset: i64| DownloadTask {
+            id: Uuid::new_v4().simple().to_string(),
+            url: "http://127.0.0.1:9/never".into(),
+            mirrors: Vec::new(),
+            filename: name.into(),
+            host: "127.0.0.1".into(),
+            destination: dir.join(name),
+            file_exists: false,
+            total_bytes: Some(60 * 1024 * 1024),
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            resumable: true,
+            protocol: None,
+            status: DownloadStatus::Queued,
+            kind: DownloadKind::Http,
+            segments: Vec::new(),
+            headers: HashMap::new(),
+            format_id: None,
+            output_name: None,
+            matched_rule_id: None,
+            pipeline_note: None,
+            peers: None,
+            sha256: None,
+            expected_sha256: None,
+            error: None,
+            created_at: Utc::now() + chrono::Duration::milliseconds(offset),
+            updated_at: Utc::now(),
+        };
+        let first = make("first.bin", 0);
+        let second = make("second.bin", 10);
+        {
+            let mut guard = engine.tasks.write().await;
+            guard.insert(first.id.clone(), first.clone());
+            guard.insert(second.id.clone(), second.clone());
+        }
+        engine.store.upsert(&first).unwrap();
+        engine.store.upsert(&second).unwrap();
+
+        engine.dispatch_queued().await;
+        let status_of = |engine: &DownloadEngine, id: String| {
+            let (e, id) = (engine.clone(), id);
+            async move { e.tasks.read().await.get(&id).map(|t| (t.status, t.error.clone())) }
+        };
+        let (a, _) = status_of(&engine, first.id.clone()).await.unwrap();
+        assert_eq!(a, DownloadStatus::Active, "the first task fits and starts");
+        let (b, err) = status_of(&engine, second.id.clone()).await.unwrap();
+        assert_eq!(b, DownloadStatus::Queued, "the second must wait, not start and die");
+        let err = err.expect("a held task says why");
+        assert!(err.starts_with("Waiting for space:"), "{err}");
+
+        // Room arrives (the first task is gone, or the user deleted something):
+        // the next plan lets it through and clears the note.
+        free.store(200 * 1024 * 1024, Ordering::Relaxed);
+        {
+            let mut guard = engine.tasks.write().await;
+            guard.remove(&first.id);
+        }
+        engine.dispatch_queued().await;
+        let (b, err) = status_of(&engine, second.id.clone()).await.unwrap();
+        assert_eq!(b, DownloadStatus::Active, "held task starts once there is room");
+        assert!(err.is_none(), "the waiting note clears when it starts");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

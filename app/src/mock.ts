@@ -165,6 +165,7 @@ const library: [string, number, number, DownloadTask['status']][] = [
   ['Interstellar.Trailer.2160p.mp4', 880, 52, 'completed'],
   ['IMG_2041.heic', 4.1, 75, 'completed'],
   ['debian-12.8.0-amd64-netinst.iso', 631, 0.3, 'queued'],
+  ['ubuntu-25.10-live-server.iso', 2900, 0.0, 'queued'],
   ['blender-4.3-macos-arm64.dmg', 402, 0.2, 'queued'],
   ['lecture-07-distributed-systems.mp4', 1240, 0.1, 'queued'],
 ];
@@ -185,6 +186,13 @@ for (const [i, [filename, mib, hours, status]] of library.entries()) {
     expectedSha256: null,
     createdAt: ago(hours),
     updatedAt: ago(Math.max(0, hours - 0.2)),
+    // One seed row demonstrates the engine holding a task for space, so the
+    // design has a case to look at instead of a state only reachable by filling
+    // a volume by hand.
+    error:
+      filename === 'ubuntu-25.10-live-server.iso'
+        ? 'Waiting for space: 2.9 GB needed, 1.1 GB free after what is already running'
+        : null,
   });
 }
 
