@@ -12,4 +12,5 @@ path = "src/main.rs"
 kestrem-engine = { path = "../engine" }
 tokio.workspace = true
 dirs.workspace = true
+fs2 = "0.4"
 serde_json.workspace = true

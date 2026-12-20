@@ -116,6 +116,24 @@ kestrem --help                                   # usage, options, exit codes
 kestrem --version
 kestrem https://host/file.iso 16 --json | jq -r '.percent // empty'
 kestrem https://host/file.iso 16 ~/Downloads     # url, segments, destination
+kestrem --doctor                                 # what a bug report never says
+```
+
+`--doctor` checks the things that actually explain a failed download and prints
+one table: a real request through the route (and why it failed, if it did), what
+the OS says about the proxy, whether the store and the download folder accept
+writes, free space, which sidecars are present, and the settings that make a
+transfer slow — speed cap, queue limits, a held queue. `--json` gives the same
+as objects, and the exit code is `1` if anything failed, so it can gate an
+install check:
+
+```
+  PASS  route     direct (nothing configured) — HTTP 204 in 330 ms via http://cp.cloudflare.com/generate_204
+  INFO  system    no proxy set in the OS or the environment
+  PASS  store     1 download · ~/Library/Application Support/kestremdm/kestremdm.sqlite · settings readable
+  INFO  tools     yt-dlp no · ffmpeg yes · torrent aria2c
+  PASS  disk      225.2 GB free of 494.4 GB at ~/Downloads
+  PASS  write     can create and remove files in ~/Downloads
 ```
 
 A finished transfer prints the file path and its SHA-256 on the `completed`

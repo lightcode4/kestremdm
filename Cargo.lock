@@ -1937,6 +1937,7 @@ name = "kestrem-cli"
 version = "0.4.0"
 dependencies = [
  "dirs 5.0.1",
+ "fs2",
  "kestrem-engine",
  "serde_json",
  "tokio",
