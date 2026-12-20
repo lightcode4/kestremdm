@@ -38,34 +38,69 @@ SMALL_MARK = 0.74       # the same, at 16-48 px, where a wide margin is wasted
 
 
 def load_mark(path: Path) -> Image.Image:
-    """The wing and the bolt, with everything else removed."""
+    """The wing and the bolt, with everything else removed.
+
+    The artwork is painted on black, so its own antialiased edges are already
+    blended toward black: a 70%-covered edge pixel is 70% cyan and 30% nothing.
+    Copying those pixels behind a new alpha leaves a dark rim — on the dark tile
+    nobody notices, but in the header on a light bar the mark looks dirty and
+    smaller than it is.
+
+    So coverage is recovered rather than guessed: alpha is the pixel's brightest
+    channel over that colour's own peak channel, and the colour is divided back
+    out of it. Per colour, not globally: the bolt is brighter than the wing, and
+    one shared peak would leave the whole wing slightly transparent and washed
+    out. The peak is the most common interior value, not the brightest pixel,
+    because a stray light pixel would otherwise pull every solid area down.
+    """
     src = Image.open(path).convert("RGB")
     pixels = src.load()
     w, h = src.size
 
-    mask = Image.new("L", (w, h), 0)
-    out = mask.load()
+    # Saturation, not brightness: the tile and the background are grey, the mark
+    # is cyan and orange, and the watermark in the corner is neither.
+    samples: dict[bool, list[int]] = {True: [], False: []}
+    for y in range(0, h, 2):
+        for x in range(0, w, 2):
+            r, g, b = pixels[x, y]
+            if max(r, g, b) - min(r, g, b) > 40 and max(r, g, b) > 60:
+                samples[b >= r].append(max(r, g, b))
+    if not samples[True] and not samples[False]:
+        raise SystemExit(f"no mark found in {path}: is the artwork still coloured?")
+
+    def peak_of(values: list[int]) -> int:
+        if not values:
+            return 255
+        counts: dict[int, int] = {}
+        for v in values:
+            counts[v // 4] = counts.get(v // 4, 0) + 1
+        return max(counts, key=lambda k: counts[k]) * 4 + 2
+
+    peak = {cls: peak_of(values) for cls, values in samples.items()}
+
+    mark = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    out = mark.load()
     left, top, right, bottom = w, h, 0, 0
     for y in range(h):
         for x in range(w):
             r, g, b = pixels[x, y]
-            # Saturation, not brightness: the tile and the background are grey,
-            # the mark is cyan and orange. A watermark in the corner is neither.
-            if max(r, g, b) - min(r, g, b) > 40 and max(r, g, b) > 60:
-                out[x, y] = 255
-                left, top = min(left, x), min(top, y)
-                right, bottom = max(right, x), max(bottom, y)
+            # Hue, not brightness: the mark's own edge pixels are dark but still
+            # strongly coloured, while the tile's rim is merely a slightly bluish
+            # grey. Ratio, not difference, is what separates them.
+            span = max(r, g, b) - min(r, g, b)
+            if max(r, g, b) < 25 or span < 0.35 * max(r, g, b):
+                continue  # background, tile, shadow, watermark: nothing to keep
+            coverage = min(1.0, max(r, g, b) / peak[b >= r])
+            if coverage <= 0.02:
+                continue
+            nr, ng, nb = (min(255, round(c / coverage)) for c in (r, g, b))
+            out[x, y] = (nr, ng, nb, round(coverage * 255))
+            left, top = min(left, x), min(top, y)
+            right, bottom = max(right, x), max(bottom, y)
 
     if right <= left:
         raise SystemExit(f"no mark found in {path}: is the artwork still coloured?")
-
-    # Feather by a pixel: a hard cut-out of an antialiased drawing leaves a
-    # stair-step edge that shows up badly at 512.
-    mask = mask.filter(ImageFilter.GaussianBlur(0.7))
-
-    rgba = src.convert("RGBA")
-    rgba.putalpha(mask)
-    return rgba.crop((left, top, right + 1, bottom + 1))
+    return mark.crop((left, top, right + 1, bottom + 1))
 
 
 def rounded_tile(size: int) -> Image.Image:
