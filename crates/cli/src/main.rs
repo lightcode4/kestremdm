@@ -306,6 +306,21 @@ async fn main() {
         }
     }
 
+    // Say what "system" resolved to. Without this the flag looks like it worked
+    // whether or not the machine had anything configured.
+    if !json_out {
+        let route = kestrem_engine::sysproxy::detect();
+        match (engine.proxy().await.as_deref(), route.url.as_deref()) {
+            (Some(explicit), _) if explicit != "system" => {}
+            (_, Some(url)) => errln!("Route: {url} ({})", route.source),
+            (_, None) if route.pac.is_some() => errln!(
+                "Route: direct — a proxy auto-config file is set ({}) and cannot be executed",
+                route.pac.as_deref().unwrap_or_default()
+            ),
+            _ => errln!("Route: direct — no proxy in the system settings or environment"),
+        }
+    }
+
     if !json_out {
         errln!("Probing {url}...");
     }

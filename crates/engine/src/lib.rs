@@ -15,6 +15,7 @@ pub mod segment;
 pub mod settings;
 pub mod store;
 pub mod stream;
+pub mod sysproxy;
 pub mod throttle;
 /// How many cells a torrent's piece map is squeezed into for display. A torrent
 /// can have thousands of pieces and the row has room for this many.
@@ -118,24 +119,45 @@ pub struct DownloadEngine {
     unattributable: Arc<RwLock<HashSet<String>>>,
 }
 
-/// Where the desktop app and the daemon keep their database. A one-shot CLI
-/// download has to use the same file, otherwise an interrupted transfer has
-/// nowhere to record its progress and cannot be resumed.
+/// What a configured value actually resolves to. An explicit proxy is taken as
+/// written; empty and `system` mean "ask the machine".
+pub fn effective_route(proxy: Option<&str>) -> sysproxy::SystemProxy {
+    match proxy.map(str::trim).filter(|p| !p.is_empty() && *p != "system") {
+        Some(url) => sysproxy::SystemProxy {
+            url: Some(url.to_string()),
+            bypass: None,
+            pac: None,
+            source: "set in Settings".to_string(),
+        },
+        None => sysproxy::detect(),
+    }
+}
+
 /// The one place a `Client` is configured. Two calls produce two independent
 /// connection pools, which is how HTTP/2 gets more than one socket.
+///
+/// "system" is resolved here, not left to reqwest: reqwest only reads environment
+/// variables, and a GUI app launched from Finder inherits none of them however
+/// the network is configured in System Settings.
 fn build_http_client(proxy: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent("KestremDM/0.1 (Rust; Multi-Segment Engine)")
         .pool_max_idle_per_host(32);
-    // `None` and "system" both mean "whatever the OS and environment say", which
-    // is reqwest's default. Anything else is one explicit proxy for every
-    // request: a corporate gateway does not care which host the task asked for.
-    match proxy.map(str::trim).filter(|p| !p.is_empty() && *p != "system") {
-        Some(url) => {
-            let p = reqwest::Proxy::all(url).map_err(|e| format!("Proxy rejected: {e}"))?;
-            builder = builder.proxy(p);
+    let route = effective_route(proxy);
+    if let Some(url) = route.url.as_deref() {
+        let mut p = reqwest::Proxy::all(url).map_err(|e| format!("Proxy rejected: {e}"))?;
+        // The OS's own exception list, finally honoured: a corporate proxy
+        // usually comes with intranet hosts that must not go through it.
+        if let Some(bypass) = route.bypass.as_deref() {
+            p = p.no_proxy(reqwest::NoProxy::from_string(bypass));
         }
-        None => {}
+        builder = builder.proxy(p);
+    } else if route.pac.is_some() {
+        tracing::warn!(
+            "A proxy auto-config file is set ({}), which this engine cannot execute; \
+             requests will go direct. Set an explicit proxy to route them.",
+            route.pac.as_deref().unwrap_or_default()
+        );
     }
     // A self-signed or corporate-proxy origin is not a reason to turn
     // verification off; trusting one extra root is.
@@ -641,6 +663,13 @@ impl DownloadEngine {
         self.proxy.read().await.clone()
     }
 
+    /// The proxy that will actually be used, after `system` is resolved against
+    /// the machine. Subprocesses (yt-dlp, aria2, rqbit) cannot inherit the reqwest
+    /// client's configuration, so they need this rather than the raw setting.
+    pub async fn effective_proxy(&self) -> Option<String> {
+        effective_route(self.proxy.read().await.as_deref()).url
+    }
+
     pub async fn set_queue_held(&self, held: bool) -> Result<(), String> {
         self.queue_held.store(held, Ordering::Relaxed);
         let saved = self.persist_settings().await;
@@ -711,7 +740,7 @@ impl DownloadEngine {
     }
 
     pub async fn probe_stream(&self, url: &str) -> Result<StreamProbeResult, String> {
-        let proxy = self.proxy().await;
+        let proxy = self.effective_proxy().await;
         probe_stream(url, proxy.as_deref()).await
     }
 
@@ -1426,7 +1455,7 @@ impl DownloadEngine {
         let tasks_ref = self.tasks.clone();
         let task_id = task.id.clone();
 
-        let proxy = self.proxy().await;
+        let proxy = self.effective_proxy().await;
         let res = download_torrent(&task.url, &task.destination, proxy.as_deref(), cancel.clone(), |p| {
             if let Ok(mut guard) = tasks_ref.try_write() {
                 if let Some(t) = guard.get_mut(&task_id) {
@@ -1519,7 +1548,7 @@ impl DownloadEngine {
         let tasks_ref = self.tasks.clone();
         let task_id = task.id.clone();
 
-        let proxy = self.proxy().await;
+        let proxy = self.effective_proxy().await;
         let res = download_stream(
             &task.url,
             proxy.as_deref(),

@@ -204,6 +204,13 @@ async fn set_proxy(state: State<'_, AppState>, proxy: Option<String>) -> Result<
     state.engine.set_proxy(proxy).await
 }
 
+/// What "system" currently resolves to. Read-only: Settings shows this so the
+/// word stops being a promise with no answer behind it.
+#[tauri::command]
+async fn detect_system_proxy() -> kestrem_engine::sysproxy::SystemProxy {
+    kestrem_engine::sysproxy::detect()
+}
+
 #[tauri::command]
 async fn set_auto_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.engine.set_auto_call_mode(enabled).await
@@ -449,6 +456,7 @@ pub fn run() {
             set_call_mode,
             set_auto_call_mode,
             set_proxy,
+            detect_system_proxy,
             set_queue_held,
             set_speed_limit,
             check_duplicate,

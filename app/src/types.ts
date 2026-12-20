@@ -92,6 +92,18 @@ export interface UpdateCheckResult {
   releaseUrl: string;
 }
 
+/**
+ * What "system" resolved to. Read from the OS when Settings opens: `url` is what
+ * will be used, `pac` is a setting we can see but cannot execute.
+ */
+export interface DetectedProxy {
+  url: string | null;
+  bypass: string | null;
+  pac: string | null;
+  /** Where the answer came from, e.g. "macOS network settings". */
+  source: string;
+}
+
 export interface DiskUsage {
   /** Bytes the volume will still accept. */
   free: number;

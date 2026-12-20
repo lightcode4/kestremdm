@@ -18,6 +18,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  DetectedProxy,
   DiskUsage,
   DownloadStatus,
   DownloadTask,
@@ -115,25 +116,43 @@ const BOTTLENECK_STYLE: Record<Bottleneck, { label: string; tone: string }> = {
 };
 
 /**
- * Torrents are the one transfer an HTTP proxy cannot carry in full, and the
- * backends each speak a different one. Saying so here is cheaper than letting a
- * user discover it from a failed magnet.
+ * What the current value actually does, in one line.
+ *
+ * Two things were over-promising before this: "system" only read environment
+ * variables, and torrents ignored the proxy entirely. Both now resolve against
+ * the machine, so the note reports the machine's answer rather than the word.
  */
-function torrentProxyNote(proxy: string): string {
+function torrentProxyNote(proxy: string, detected: DetectedProxy | null): string {
   const p = proxy.trim().toLowerCase();
-  if (p === '' || p === 'system' || p === 'auto') {
-    return 'Torrents go direct: "system" does not cover peer connections.';
+  const explicit = p !== '' && p !== 'system' && p !== 'auto';
+
+  if (explicit) {
+    if (p.startsWith('socks5')) {
+      return 'Torrents use rqbit over SOCKS, peer connections included. With only aria2 installed a torrent is refused rather than sent direct.';
+    }
+    if (p.startsWith('http://')) {
+      return 'Torrents use aria2: the .torrent fetch, HTTP trackers and webseeds go through the proxy. Peer connections cannot.';
+    }
+    if (p.startsWith('https://')) {
+      return 'Torrents are refused with an https:// proxy — aria2 only speaks plain http:// ones.';
+    }
+    return '';
   }
-  if (p.startsWith('socks5')) {
-    return 'Torrents need rqbit for SOCKS and carry peer traffic too; with only aria2 installed a torrent is refused rather than sent direct.';
+
+  // "system": report what was found, or say plainly that nothing was.
+  if (!detected) return 'Reading this machine’s network settings…';
+  const route = detected.url ? `Using ${detected.url} (${detected.source}).` : '';
+  if (detected.pac && !detected.url) {
+    return `A proxy auto-config file is set (${detected.pac}), which this app cannot run — downloads go direct. Set the proxy explicitly to route them.`;
   }
-  if (p.startsWith('http://')) {
-    return 'Torrents use aria2: the .torrent fetch, HTTP trackers and webseeds go through the proxy. Peer connections cannot.';
+  if (!detected.url) {
+    return 'This machine has no proxy configured, and no proxy in the environment — downloads go direct.';
   }
-  if (p.startsWith('https://')) {
-    return 'Torrents are refused with an https:// proxy — aria2 only speaks plain http:// ones.';
-  }
-  return '';
+  const torrent =
+    detected.url.startsWith('socks')
+      ? ' Torrents go through it too, peers included (rqbit).'
+      : ' Torrents use it for the .torrent fetch, trackers and webseeds; peer connections cannot.';
+  return route + torrent;
 }
 
 function segmentColor(s: { completed: boolean; stolen: boolean; retries: number }): string {
@@ -257,6 +276,8 @@ export default function App() {
   const [editFeeds, setEditFeeds] = useState<RssFeed[]>([]);
   const [editSpeedCap, setEditSpeedCap] = useState('');
   const [editProxy, setEditProxy] = useState('');
+  /** What "system" resolves to on this machine, read when Settings opens. */
+  const [detectedProxy, setDetectedProxy] = useState<DetectedProxy | null>(null);
   const [newFeedUrl, setNewFeedUrl] = useState('');
   const [newFeedFilter, setNewFeedFilter] = useState('');
 
@@ -764,6 +785,11 @@ export default function App() {
       snapshot.userSpeedLimitBps ? String(+(snapshot.userSpeedLimitBps / MIB).toFixed(2)) : ''
     );
     setEditProxy(snapshot.proxy ?? '');
+    // Read-only: what the machine's own settings say, so the field can show the
+    // answer instead of asking the user to trust the word "system".
+    invoke<DetectedProxy>('detect_system_proxy')
+      .then(setDetectedProxy)
+      .catch(() => setDetectedProxy(null));
     setShowSettings(true);
   }
 
@@ -2508,7 +2534,7 @@ export default function App() {
                   </span>
                 )}
                 <div className="dl-sub st-proxy-note">
-                  {torrentProxyNote(editProxy)}
+                  {torrentProxyNote(editProxy, detectedProxy)}
                 </div>
               </section>
 

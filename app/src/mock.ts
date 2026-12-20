@@ -324,6 +324,19 @@ export function installMockBridge() {
         return { free: 512 * GiB - 178 * GiB, total: 512 * GiB, path: '/Users/you/Downloads' };
       }
       if (cmd === 'set_proxy') return null;
+      if (cmd === 'detect_system_proxy') {
+        // `?sysproxy=1` shows the branch where the machine does have one; the
+        // default is a machine with nothing configured.
+        if (new URLSearchParams(window.location.search).has('sysproxy')) {
+          return {
+            url: 'http://proxy.corp.example:3128',
+            bypass: '*.local,169.254/16',
+            pac: null,
+            source: 'macOS network settings',
+          };
+        }
+        return { url: null, bypass: '*.local,169.254/16', pac: null, source: 'macOS network settings' };
+      }
       if (cmd === 'check_update') return { currentVersion: '0.3.0', latestVersion: '0.3.0', updateAvailable: false, releaseUrl: '' };
       if (cmd === 'check_duplicate') return null;
       if (cmd === 'probe_url')
