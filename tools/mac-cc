@@ -1,0 +1,42 @@
+#!/bin/sh
+# clang, with the SDK that xcrun would have picked.
+#
+# On a healthy machine nobody needs this: rustc asks xcrun for the SDK and gets
+# it. But `xcrun` (and every shim that goes through it - /usr/bin/cc, git,
+# python3) refuses to run while the Xcode licence is unaccepted, and the build
+# then dies inside some C dependency rather than where the problem is:
+#
+#   You have not agreed to the Xcode license agreements.
+#
+# So tools/build-macos.sh points CC, CXX and the linker here instead. This calls
+# the toolchain binary directly and names the SDK explicitly, which is all xcrun
+# was doing anyway. It is a workaround, not a fix: `sudo xcodebuild -license`
+# and this file can go back to being unused.
+set -eu
+
+sdk="${SDKROOT:-}"
+if [ -z "$sdk" ]; then
+  for candidate in \
+    /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
+    /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+  do
+    if [ -d "$candidate" ]; then
+      sdk="$candidate"
+      break
+    fi
+  done
+fi
+
+clang=/Library/Developer/CommandLineTools/usr/bin/clang
+if [ ! -x "$clang" ]; then
+  clang=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang
+fi
+if [ ! -x "$clang" ]; then
+  echo "mac-cc: no clang found, install the Xcode command line tools" >&2
+  exit 1
+fi
+
+if [ -n "$sdk" ]; then
+  exec "$clang" -isysroot "$sdk" "$@"
+fi
+exec "$clang" "$@"
