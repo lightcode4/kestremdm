@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type JSX, type ReactNode } from 'react';
-import type { DiskUsage, DownloadStatus, DownloadTask, TelemetrySnapshot } from './types';
+import type { DiskUsage, DownloadStatus, DownloadTask, RouteTest, TelemetrySnapshot } from './types';
 import { formatBytes, formatEta, formatSpeed, progressPct } from './format';
 import {
   KINDS,
@@ -58,6 +58,8 @@ interface Props {
   onRemove: (task: DownloadTask) => void;
   /** Re-route one download: `null` follows Settings, `direct`, or a proxy URL. */
   onReroute: (task: DownloadTask, proxy: string | null) => void;
+  /** One real request through a route, for the row menu's Test line. */
+  onTestRoute: (proxy: string | null) => Promise<RouteTest>;
   onPauseAll: () => void;
   onResumeAll: () => void;
   /** Takes finished downloads off the list (one Undo); the files stay where they are. */
@@ -511,6 +513,7 @@ export default function MainView(p: Props) {
               onReveal={() => p.onReveal(d.destination)}
               onRemove={() => p.onRemove(d)}
               onRoute={(proxy) => p.onReroute(d, proxy)}
+              onTestRoute={p.onTestRoute}
               onInspect={() => p.onOpenTelemetry(d.id)}
             />
               ))}
@@ -595,10 +598,25 @@ function RouteMenu(props: {
   current: string | null;
   busy: boolean;
   onPick: (proxy: string | null) => void;
+  onTest: (proxy: string | null) => Promise<RouteTest>;
   onClose: () => void;
 }) {
   const [custom, setCustom] = useState(props.current && props.current !== 'direct' ? props.current : '');
   const [open, setOpen] = useState(!!(props.current && props.current !== 'direct'));
+  // Testing is allowed while a transfer is running: it asks the route a
+  // question, it does not change the task.
+  // What the Test button asks about: the address in the box if you have typed
+  // one, otherwise the route the download is actually on. Testing what is on
+  // screen beats testing what is saved and leaving you to spot the difference.
+  const target = open && custom.trim() ? custom.trim() : props.current;
+  const [test, setTest] = useState<RouteTest | null>(null);
+  const [testing, setTesting] = useState(false);
+  // The menu hangs below its button, which is fine until the row is near the
+  // bottom of the list: then half of it — including this Test line, which is at
+  // the end — is clipped by the scrolling pane and cannot be reached at all.
+  // Measured against the button, not against the menu, so deciding "up" does
+  // not change the thing being measured and flip back and forth.
+  const [flip, setFlip] = useState(false);
   const box = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -616,13 +634,47 @@ function RouteMenu(props: {
     };
   }, [props]);
 
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const check = () => {
+      const wrap = el.parentElement;
+      if (!wrap) return;
+      let scroller: HTMLElement | null = wrap.parentElement;
+      while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) {
+        scroller = scroller.parentElement;
+      }
+      const limits = scroller
+        ? scroller.getBoundingClientRect()
+        : { top: 0, bottom: window.innerHeight };
+      const at = wrap.getBoundingClientRect();
+      const need = el.offsetHeight + 12;
+      setFlip(at.bottom + need > limits.bottom && at.top - need > limits.top);
+    };
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const pick = (proxy: string | null) => {
     if (props.busy) return;
     props.onPick(proxy);
   };
 
+  const runTest = async (proxy: string | null) => {
+    setTesting(true);
+    try {
+      setTest(await props.onTest(proxy));
+    } catch {
+      setTest({ via: proxy ?? 'system', target: '', ok: false, status: null, ms: 0, error: 'the app could not run the test' });
+    } finally {
+      setTesting(false);
+    }
+  };
+
   return (
-    <div className="pu-routemenu" ref={box} onClick={(e) => e.stopPropagation()} role="menu">
+    <div className="pu-routemenu" ref={box} data-flip={flip || undefined} onClick={(e) => e.stopPropagation()} role="menu">
       <div className="pu-routemenu-head">Route for this download</div>
       <button role="menuitemradio" aria-checked={props.current === null} disabled={props.busy} onClick={() => pick(null)}>
         <span>Follow Settings</span>
@@ -658,6 +710,31 @@ function RouteMenu(props: {
           </button>
         </div>
       )}
+      <div className="pu-routemenu-test">
+        <button
+          className="pu-routemenu-testbtn"
+          disabled={testing}
+          title="Send one real request through this route — the download is not touched"
+          onClick={() => runTest(target)}
+        >
+          {testing ? 'Testing…' : 'Test this route'}
+        </button>
+        {test && (
+          <div className="pu-routetest" data-ok={test.ok || undefined} role="status">
+            {test.ok ? (
+              <>
+                Works — HTTP {test.status ?? '200'} in {test.ms} ms
+                <span className="pu-routetest-where"> from {test.via}</span>
+              </>
+            ) : (
+              <>
+                Failed after {test.ms} ms
+                <span className="pu-routetest-where"> — {test.error}</span>
+              </>
+            )}
+          </div>
+        )}
+      </div>
       {props.busy && <div className="pu-routemenu-note">Pause it first — a running transfer keeps the route it started with.</div>}
     </div>
   );
@@ -676,6 +753,7 @@ function Row(props: {
   onReveal: () => void;
   onRemove: () => void;
   onRoute: (proxy: string | null) => void;
+  onTestRoute: (proxy: string | null) => Promise<RouteTest>;
   onInspect: () => void;
 }) {
   const d = props.task;
@@ -692,6 +770,10 @@ function Row(props: {
       aria-selected={props.selected}
       data-status={d.status}
       data-ribbon={ribbon || undefined}
+      /* The menu hangs below the button and therefore over the next row. Rows
+         paint in DOM order, so without this the next row — and its hairline —
+         sits on top of the open menu and swallows the clicks. */
+      data-menu={menu || undefined}
       style={{ '--k': Math.min(props.order, 14) } as CSSProperties}
       onClick={props.onSelect}
       onDoubleClick={props.onPrimary}
@@ -757,6 +839,7 @@ function Row(props: {
                 setMenu(false);
                 props.onRoute(proxy);
               }}
+              onTest={props.onTestRoute}
               onClose={() => setMenu(false)}
             />
           )}

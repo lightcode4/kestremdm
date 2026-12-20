@@ -828,6 +828,12 @@ export default function App() {
       editSpeedCap !== (snapshot.userSpeedLimitBps ? String(+(snapshot.userSpeedLimitBps / MIB).toFixed(2)) : '') ||
       editProxy.trim() !== (snapshot.proxy ?? ''));
 
+  /// The same one request, for a row's own route. `null` means "whatever
+  /// Settings resolves to", which is what the menu's "Follow Settings" means.
+  async function testAnyRoute(proxy: string | null): Promise<RouteTest> {
+    return invoke<RouteTest>('test_route', { proxy });
+  }
+
   async function handleTestRoute() {
     setRouteTesting(true);
     try {
@@ -1212,6 +1218,7 @@ export default function App() {
           onToggle={toggleTask}
           onRemove={removeTask}
           onReroute={rerouteTask}
+          onTestRoute={testAnyRoute}
           onPauseAll={pauseAll}
           onResumeAll={resumeAll}
           onClearFinished={clearFinished}

@@ -17,6 +17,12 @@
   color: var(--pu-text);
 }
 
+/* A row with its menu open has to outrank the rows below it, or the menu is
+   only painted on top while its clicks land on the next row. */
+.pu-row[data-menu] {
+  z-index: 30;
+}
+
 .pu-routemenu {
   position: absolute;
   top: calc(100% + 6px);
@@ -31,6 +37,11 @@
   text-align: left;
   /* The row itself is a click target; nothing in here may bubble to it. */
   cursor: default;
+}
+
+.pu-routemenu[data-flip] {
+  top: auto;
+  bottom: calc(100% + 6px);
 }
 
 .pu-routemenu-head {
@@ -176,4 +187,61 @@
 
 .st-route-where {
   color: var(--pu-text-3);
+}
+
+/* "Test this route" in the row menu.
+
+   It sits below a hairline, because it is a different kind of thing from the
+   three radio choices above it: they change where the download goes, this one
+   only asks whether that place answers. It stays enabled while a transfer runs
+   — a test does not touch the task, and the moment you most want an answer is
+   when something is stuck. */
+
+.pu-routemenu-test {
+  margin-top: 4px;
+  padding: 6px 2px 2px;
+  border-top: 1px solid var(--pu-line-2);
+}
+
+.pu-routemenu .pu-routemenu-testbtn {
+  display: block;
+  width: 100%;
+  height: 26px;
+  border: 1px solid var(--pu-line-2);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pu-text-2);
+  font: inherit;
+  font-size: 11.5px;
+}
+
+.pu-routemenu-testbtn:hover:not(:disabled) {
+  background: var(--pu-select);
+  color: var(--pu-text);
+}
+
+.pu-routemenu-testbtn:disabled {
+  color: var(--pu-text-3);
+  cursor: default;
+}
+
+.pu-routetest {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--pu-text-2);
+  /* Long error chains are the norm; wrapping is better than a wider menu. */
+  overflow-wrap: anywhere;
+}
+
+.pu-routetest:not([data-ok]) {
+  color: #e5534b;
+}
+
+.pu-routetest-where {
+  color: var(--pu-text-3);
+}
+
+.pu-routetest:not([data-ok]) .pu-routetest-where {
+  color: var(--pu-text-2);
 }

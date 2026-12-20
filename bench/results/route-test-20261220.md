@@ -86,6 +86,51 @@ Screenshots: `/tmp/rt_ok_light.png`, `/tmp/rt_fail_light.png`,
 `/tmp/rt_fail_dark.png` (regenerate with `node /tmp/pw2.js` against
 `python3 -m http.server 4175` in `app/dist`).
 
+## In the row menu
+
+The same test is now reachable from a download's own route menu, because the
+question "is this route broken, or is this file a problem" almost always starts
+at one row, not at Settings.
+
+- It tests the route that row is on; if you have typed an address in the
+  "Through a proxy…" box but not applied it, it tests **that** address — what is
+  on screen, not what is saved.
+- It stays enabled while the transfer is running. Every other control in the
+  menu goes dead then, but a test does not touch the task, and a stuck download
+  is exactly when you want the answer.
+- Verified in the built app: `Works — HTTP 204 in 312 ms from direct`, and with
+  a typed `socks5h://127.0.0.1:1080` the result names that address, proving the
+  button tests what the box holds.
+
+## Two UI bugs this screen found
+
+Neither is about routing; both were in the way of reaching the menu, and both
+predate this change.
+
+1. **Clicks landed on the row below.** The menu is absolutely positioned inside
+   `.pu-rowacts`, hangs *below* its button, and rows paint in DOM order — so the
+   next row (and its hairline) sat on top of the open menu.
+   `document.elementFromPoint` at the menu's own coordinates returned
+   `div.pu-name`; a click on "Direct — no proxy" closed the menu and rerouted
+   nothing. The menu had looked right in every screenshot since the reroute
+   work, because a screenshot does not click. Fixed with
+   `.pu-row[data-menu] { z-index: 30 }`; re-verified by clicking
+   "Direct — no proxy" and watching the button's title go
+   `Route: follows Settings` → `Route: direct`, menu closed.
+
+2. **The last rows could not use the menu at all.** The list scrolls
+   (`overflow: auto`) and the menu opened downward regardless, so for a row near
+   the bottom its lower half — including the new Test line, which is last — was
+   clipped out of existence. Measured on the last row: menu bottom 1015 px,
+   list bottom 868 px. The menu now measures the space below its button and
+   flips above it when there is no room. Guard against oscillation: the decision
+   is made against the *button*, not against the menu, so opening upward does
+   not change the number that decided it. Re-verified on the last row:
+   `{"flipped":true,"insideList":true,"clickable":"pu-routemenu-testbtn"}`.
+
+Both checks are in `/tmp/pw7.js` and `/tmp/pw9.js` (Playwright, headless
+Chrome-for-Testing against `python3 -m http.server` in `app/dist`).
+
 ## Tests
 
 `tests::route_test_names_the_proxy_that_failed` — a dead proxy on
