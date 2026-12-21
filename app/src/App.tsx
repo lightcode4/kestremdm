@@ -1360,7 +1360,10 @@ export default function App() {
       <section className="k-stats">
         <div className="k-stat">
           <div className="k-stat__k">Downstream</div>
-          <div className="k-stat__v" data-tone="acc">
+          <div
+            className="k-stat__v"
+            data-tone={snapshot.totalSpeedBps > 0 ? 'acc' : undefined}
+          >
             {formatSpeed(snapshot.totalSpeedBps)}
           </div>
         </div>
@@ -1372,7 +1375,10 @@ export default function App() {
         </div>
         <div className="k-stat">
           <div className="k-stat__k">Slots in use</div>
-          <div className="k-stat__v" data-tone="good">
+          <div
+            className="k-stat__v"
+            data-tone={snapshot.activeDownloads > 0 ? 'good' : undefined}
+          >
             {snapshot.activeDownloads}
             <small> / {snapshot.queueConfig.maxConcurrentDownloads}</small>
           </div>
