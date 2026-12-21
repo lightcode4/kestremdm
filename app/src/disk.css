@@ -9,11 +9,13 @@
    volume filled is worse than one that never started. */
 
 .pu-disk {
-  /* Sits directly above the queue block, which is pinned to the rail's foot. */
-  margin: auto 0 0;
+  /* Inside .pu-rail-foot, which sits at the rail's foot and carries the
+     rule. This block used to take the slack itself (margin: auto 0 0) while
+     the queue took it too, so the two split the free space and the card
+     ended up floating halfway up the column. */
+  margin: 0;
   white-space: nowrap;
-  padding: 12px 6px 2px;
-  border-top: 1px solid var(--pu-line, rgba(255, 255, 255, 0.08));
+  padding: 0 6px;
 }
 
 .pu-disk .pu-rail-label {
@@ -64,10 +66,6 @@
   font-size: 11px;
   color: var(--pu-muted, #a1a1aa);
   font-variant-numeric: tabular-nums;
-}
-
-.pu-disk[data-low] {
-  border-color: transparent;
 }
 
 .pu-disk[data-low] .pu-disk-bar i {

@@ -389,11 +389,26 @@
 }
 
 .pu-queue {
-  margin-top: auto;
-  padding: 12px 6px 0;
-  border-top: 1px solid var(--pu-line);
+  padding: 0 6px;
   font-size: 12px;
   color: var(--pu-text-2);
+}
+
+/* The rail's foot: disk, then the queue. Both used to take the rail's slack
+   with `margin-top: auto`, and two auto margins divide free space in half —
+   measured, the library's last row stopped at 229px, "Disk" started at 449
+   and "Queue" at 726, two voids of 220 and 213 with the disk card floating
+   between them and neither rule belonging to anything. Now the pair takes
+   the slack and carries the one rule; the halves sit 14 apart, the same gap
+   the rail puts between its other blocks. (Not .pu-foot: that is the app's
+   status bar at the bottom of the window.) */
+.pu-rail-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--pu-line);
 }
 .pu-queue p {
   margin: 4px 0 0;

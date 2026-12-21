@@ -358,6 +358,9 @@ export default function MainView(p: Props) {
           ))}
         </nav>
 
+        {/* Disk and the queue are one block at the rail's foot: one rule above
+            the pair, one gap, and the pair — not each half — takes the slack. */}
+        <div className="pu-rail-foot">
         {p.disk && p.disk.total > 0 && (
           <div
             className="pu-disk"
@@ -408,6 +411,7 @@ export default function MainView(p: Props) {
           <button className="pu-link" onClick={p.onOpenSettings}>
             Change
           </button>
+        </div>
         </div>
         {finished.length > 0 && (
           <button className="pu-clear" onClick={p.onClearFinished} title="Takes them off the list. The files stay on disk.">
