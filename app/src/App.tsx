@@ -1479,28 +1479,26 @@ export default function App() {
           </div>
 
           <div className="k-health">
+            {/* Window only. This row used to fold the manual hold into the
+                same value ("held" / "open") while the Hold queue row below
+                stated the same boolean the other way round ("held" / "off"),
+                so one fact read as two, in contradictory words. */}
             <div className="k-health__row" title="Queued downloads start oldest first, inside the active hours">
               <span>Scheduler</span>
-              <span
-                className="k-health__val"
-                data-tone={queueHeld || !schedule.open ? 'warn' : 'good'}
-              >
-                <span className="k-dot" />
-                {queueHeld ? 'held' : schedule.open ? 'open' : `opens ${String(schedule.start).padStart(2, '0')}:00`}
+              <span className="k-health__val" data-tone={schedule.open ? undefined : 'warn'}>
+                <span className="k-dot" style={{ opacity: schedule.open ? 1 : 0.25 }} />
+                {schedule.open
+                  ? snapshot.queueConfig.scheduleStartHour === null ||
+                    snapshot.queueConfig.scheduleEndHour === null
+                    ? 'any time'
+                    : `open · ${String(snapshot.queueConfig.scheduleStartHour).padStart(2, '0')}–${String(snapshot.queueConfig.scheduleEndHour).padStart(2, '0')}`
+                  : `opens ${String(schedule.start).padStart(2, '0')}:00`}
               </span>
             </div>
             <div className="k-health__row">
               <span>Waiting</span>
               <span className="k-health__val">
                 {waitingCount} · {snapshot.queueConfig.maxConcurrentDownloads} at once
-              </span>
-            </div>
-            <div className="k-health__row">
-              <span>Hours</span>
-              <span className="k-health__val">
-                {snapshot.queueConfig.scheduleStartHour === null || snapshot.queueConfig.scheduleEndHour === null
-                  ? 'any time'
-                  : `${String(snapshot.queueConfig.scheduleStartHour).padStart(2, '0')}–${String(snapshot.queueConfig.scheduleEndHour).padStart(2, '0')}`}
               </span>
             </div>
             <button

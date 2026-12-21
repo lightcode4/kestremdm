@@ -444,7 +444,10 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  width: 100%;
+  /* 100% of the padding box, then widened by the horizontal padding so the
+     negative margins land the text on the same right edge as the passive
+     rows: at plain 100% the controls' values sat 10px short of them. */
+  width: calc(100% + 10px);
   padding: 3px 5px;
   margin: -3px -5px;
   border: 0;
@@ -452,7 +455,9 @@ body {
   background: transparent;
   font-family: var(--mono);
   font-size: 10px;
-  color: var(--text-3);
+  /* One step brighter than a passive row: everything else in this block is a
+     reading, these two are controls, and at one weight they read the same. */
+  color: var(--text-2);
   text-align: left;
   cursor: pointer;
   transition: background 0.12s, color 0.12s;
