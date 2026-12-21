@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "kestrem-app"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "dirs 5.0.1",
  "fs2",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "kestrem-cli"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "dirs 5.0.1",
  "fs2",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "kestrem-engine"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
