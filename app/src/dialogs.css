@@ -217,17 +217,14 @@
 .dl-btn[data-primary] {
   min-width: 124px;
   border-color: transparent;
-  background: var(--pu-acc);
-  color: var(--pu-on-acc);
+  background: var(--pu-action);
+  color: var(--pu-action-fg);
   font-weight: 600;
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 8px 22px -10px var(--pu-acc);
-}
-.pu-layer[data-theme="light"] .dl-btn[data-primary] {
-  background: var(--pu-acc-ink);
+  box-shadow: none;
 }
 .dl-btn[data-primary]:hover:not(:disabled) {
-  background: var(--pu-acc);
-  filter: brightness(1.08);
+  background: var(--pu-action);
+  filter: brightness(1.05);
 }
 .dl-btn[data-icon] {
   width: 28px;
@@ -242,7 +239,7 @@
   border: 0;
   padding: 0;
   background: none;
-  color: var(--pu-acc-ink);
+  color: var(--pu-text);
   font: 500 12px var(--sans);
   cursor: pointer;
 }
@@ -275,8 +272,9 @@
 }
 .dl-sheet :where(input:not([type="checkbox"]), textarea, select):focus {
   outline: none;
-  border-color: var(--pu-acc);
-  box-shadow: 0 0 0 3px var(--pu-acc-soft);
+  /* a large field does not need a halo; a brighter border is enough */
+  border-color: var(--pu-text-2);
+  box-shadow: none;
 }
 .dl-sheet [aria-invalid="true"] {
   border-color: var(--pu-bad) !important;
@@ -293,7 +291,7 @@
   cursor: pointer;
 }
 .dl-sheet :focus-visible {
-  outline: 1.5px solid var(--pu-acc);
+  outline: 1.5px solid var(--pu-focus);
   outline-offset: 2px;
 }
 .dl-sheet :is(input, textarea, select):focus-visible {
@@ -313,8 +311,8 @@
   transition: border-color 140ms, box-shadow 200ms;
 }
 .dl-hero:focus-within {
-  border-color: var(--pu-acc);
-  box-shadow: 0 0 0 3px var(--pu-acc-soft), 0 10px 30px -18px var(--pu-acc);
+  border-color: var(--pu-text-2);
+  box-shadow: none;
 }
 .dl-sheet .dl-hero input {
   flex: 1;
@@ -340,8 +338,8 @@
   transition: color 180ms, background 180ms;
 }
 .dl-hero:is([data-kind="link"], [data-kind="page"]) .dl-hero__kind {
-  color: var(--pu-acc-ink);
-  background: var(--pu-acc-soft);
+  color: var(--pu-text);
+  background: var(--pu-line-2);
 }
 .dl-hero[data-kind="stream"] .dl-hero__kind {
   color: var(--pu-warn);
@@ -459,9 +457,9 @@
   color: var(--pu-text);
 }
 .dl-chips button[data-on] {
-  color: var(--pu-acc-ink);
-  border-color: color-mix(in srgb, var(--pu-acc) 60%, transparent);
-  background: var(--pu-acc-soft);
+  color: var(--pu-text);
+  border-color: var(--pu-line-2);
+  background: var(--pu-line);
 }
 .dl-chips button[data-on] small {
   color: inherit;
@@ -567,7 +565,7 @@
 }
 .dl-expand__list li {
   padding-left: 9px;
-  border-left: 2px solid color-mix(in srgb, var(--pu-acc) 70%, transparent);
+  border-left: 2px solid var(--pu-line-2);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -692,7 +690,7 @@
   color: var(--pu-text);
 }
 .ui-seg button:focus-visible {
-  outline: 1.5px solid var(--pu-acc);
+  outline: 1.5px solid var(--pu-focus);
   outline-offset: -1px;
 }
 .ui-seg[data-size="sm"] button {
@@ -716,7 +714,7 @@
   min-width: 0;
   margin-right: 0;
   border-radius: 1.5px;
-  background: var(--pu-acc);
+  background: var(--pu-text-2);
   opacity: 0;
   transition:
     flex-grow 380ms var(--pu-ease),
@@ -948,8 +946,8 @@
   transition: border-color 120ms, box-shadow 120ms;
 }
 .st-cap:focus-within {
-  border-color: var(--pu-acc);
-  box-shadow: 0 0 0 3px var(--pu-acc-soft);
+  border-color: var(--pu-focus);
+  box-shadow: 0 0 0 3px var(--pu-focus-ring);
 }
 .st-cap[data-invalid] {
   border-color: var(--pu-bad);
@@ -988,9 +986,9 @@
 }
 .st-presets button[data-on],
 .st-any[aria-pressed="true"] {
-  color: var(--pu-acc-ink);
-  border-color: color-mix(in srgb, var(--pu-acc) 55%, transparent);
-  background: var(--pu-acc-soft);
+  color: var(--pu-text);
+  border-color: var(--pu-line-2);
+  background: var(--pu-line);
 }
 
 .st-hours-pick {
@@ -1057,7 +1055,7 @@
   border-color: var(--pu-line-2);
 }
 .dl-sheet .st-rule__name:focus {
-  border-color: var(--pu-acc);
+  border-color: var(--pu-focus);
   background: var(--pu-well);
 }
 .st-grid {
@@ -1154,7 +1152,7 @@
   background: var(--pu-on-acc);
 }
 .ui-switch:focus-visible {
-  outline: 1.5px solid var(--pu-acc);
+  outline: 1.5px solid var(--pu-focus);
   outline-offset: 2px;
 }
 
@@ -1210,7 +1208,7 @@
   cursor: pointer;
 }
 .pl-item[data-on] {
-  background: color-mix(in srgb, var(--pu-acc) 10%, var(--pu-line));
+  background: var(--pu-line);
 }
 .pl-item[data-on]::before {
   content: "";
@@ -1220,7 +1218,7 @@
   bottom: 9px;
   width: 2px;
   border-radius: 2px;
-  background: var(--pu-acc);
+  background: var(--pu-text);
 }
 .pl-glyph {
   display: grid;
@@ -1234,8 +1232,8 @@
   color: var(--pu-text-2);
 }
 .pl-item[data-on] .pl-glyph {
-  color: var(--pu-acc-ink);
-  background: var(--pu-acc-soft);
+  color: var(--pu-text);
+  background: var(--pu-line-2);
 }
 .pl-main {
   display: flex;
@@ -1354,8 +1352,8 @@
   height: 7px;
   margin-top: 6px;
   border-radius: 50%;
-  background: var(--pu-acc);
-  box-shadow: 0 0 0 3px var(--pu-acc-soft);
+  background: var(--pu-text);
+  box-shadow: 0 0 0 3px var(--pu-focus-ring);
 }
 .tt[data-tone="error"] {
   border-color: color-mix(in srgb, var(--pu-bad) 45%, transparent);
@@ -1375,10 +1373,10 @@
   flex: none;
   height: 24px;
   padding: 0 9px;
-  border: 1px solid color-mix(in srgb, var(--pu-acc) 55%, transparent);
+  border: 1px solid var(--pu-line-2);
   border-radius: var(--pu-r-sm);
-  background: var(--pu-acc-soft);
-  color: var(--pu-acc-ink);
+  background: var(--pu-line);
+  color: var(--pu-text);
   font: 600 12px var(--sans);
   cursor: pointer;
 }
@@ -1402,7 +1400,7 @@
   color: var(--pu-text);
 }
 .tt :focus-visible {
-  outline: 1.5px solid var(--pu-acc);
+  outline: 1.5px solid var(--pu-focus);
   outline-offset: 1px;
 }
 /* how long it stays: a line that drains along the bottom edge */
@@ -1503,9 +1501,8 @@
   content: "";
   position: absolute;
   inset: 14px;
-  border: 1.5px dashed color-mix(in srgb, var(--pu-acc) 70%, transparent);
+  border: 1.5px dashed var(--pu-line-2);
   border-radius: var(--pu-r-xl);
-  box-shadow: inset 0 0 80px -30px var(--pu-acc);
 }
 .dl-drop__card {
   display: flex;
@@ -1528,8 +1525,8 @@
   height: 38px;
   margin-bottom: 4px;
   border-radius: 50%;
-  background: var(--pu-acc-soft);
-  color: var(--pu-acc-ink);
+  background: var(--pu-line);
+  color: var(--pu-text);
   font: 600 18px var(--sans);
   animation: dl-bob 1.1s ease-in-out infinite alternate;
 }
