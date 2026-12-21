@@ -13,7 +13,7 @@
   --pu-line-2: rgba(255, 255, 255, 0.12);
   --pu-text: #ebedf0;
   --pu-text-2: #9198a3; /* 6.6:1 on bg */
-  --pu-text-3: #5d636d; /* decoration only: separators, key hints */
+  --pu-text-3: #5d636d; /* 3.2:1 — labels, status words, secondary figures */
   --pu-acc: #1fd6f2;
   --pu-acc-ink: #1fd6f2;
   --pu-acc-soft: rgba(31, 214, 242, 0.14);
@@ -47,7 +47,11 @@
   --pu-line-2: rgba(15, 18, 24, 0.14);
   --pu-text: #0e1116;
   --pu-text-2: #5a616c; /* 6.1:1 on bg */
-  --pu-text-3: #a2a8b1;
+  /* 3.24:1. It is not decoration: the rail's section labels ("Library",
+     "Disk", "Queue"), the status column and the type sizes all read in this
+     step. At #a2a8b1 it measured 2.23:1 on #f6f7f9 — a third weaker than the
+     same step in dark (3.24:1) and under the 3:1 floor for 12px text. */
+  --pu-text-3: #848a94;
   --pu-acc: #06b6d4;
   --pu-acc-ink: #0e7490; /* accent as text needs the darker step: 5.4:1 */
   --pu-acc-soft: rgba(6, 182, 212, 0.12);
@@ -501,6 +505,14 @@
 .pu-clear:hover {
   color: var(--pu-text);
   background: var(--pu-hover);
+}
+/* .pu button { color: inherit } is a class plus a type, so it outranks both
+   .pu-clear and .pu-link: "Clear 46 finished" was painting in --pu-text
+   (17.6:1 on the light rail) while the "Change" link beside it sat at 5.8.
+   Two actions in one block, two inks, neither by design. */
+.pu .pu-clear,
+.pu .pu-link {
+  color: var(--pu-text-2);
 }
 
 /* ---------- day headings ---------- */

@@ -27,19 +27,19 @@
   margin: 0;
   font-size: 13px;
   line-height: 1.25;
-  color: var(--pu-muted, #a1a1aa);
+  color: var(--pu-text-2);
   font-variant-numeric: tabular-nums;
 }
 
 .pu-disk-line b {
-  color: var(--pu-text, #e4e4e7);
+  color: var(--pu-text);
   font-weight: 600;
 }
 
 .pu-disk-total {
   margin: 1px 0 0;
   font-size: 11px;
-  color: var(--pu-muted, #a1a1aa);
+  color: var(--pu-text-3);
   font-variant-numeric: tabular-nums;
 }
 
@@ -64,7 +64,7 @@
   line-height: 1.35;
   margin: 7px 0 0;
   font-size: 11px;
-  color: var(--pu-muted, #a1a1aa);
+  color: var(--pu-text-2);
   font-variant-numeric: tabular-nums;
 }
 
