@@ -257,10 +257,12 @@ body {
 }
 
 .k-stat__v small {
-  font-size: 11px;
+  /* The denominator sat at 11px against a 21px value, so "0 / 4" collapsed
+     into "0/4" — a slashed zero with a stray slash beside it. */
+  font-size: 13px;
   font-weight: 500;
   color: var(--text-2);
-  margin-left: 3px;
+  margin-left: 5px;
 }
 
 .k-stat__v[data-tone="warn"] {
@@ -863,6 +865,10 @@ body {
 .k-insp {
   border-left: 1px solid var(--line);
   overflow-y: auto;
+  /* Third of the same bug: as a grid item the auto minimum let the column
+     size to its content, so overflow-y never engaged and the 32-connection
+     table ran off the bottom of a short window. */
+  min-height: 0;
   padding: 14px 16px 28px;
   display: flex;
   flex-direction: column;
