@@ -77,6 +77,26 @@ export default function MainView(p: Props) {
   const [kind, setKind] = useState<Kind | 'all'>('all');
   const [hotKind, setHotKind] = useState<Kind | null>(null);
   const [sort, setSort] = useState<Sort>('newest');
+  /* A range, not just a cursor. ⇧click and ⇧↑/↓ extend it, and only then does
+     the action bar appear: a permanently visible toolbar of half-disabled
+     verbs is the thing this app is trying not to be. */
+  const [sel, setSel] = useState<string[]>([]);
+  /* Whether the file-type branch is folded. Remembered across launches: a rail
+     you collapsed on purpose should stay collapsed. */
+  const [typesClosed, setTypesClosed] = useState(() => {
+    try {
+      return localStorage.getItem('pu.lib.types') === 'closed';
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('pu.lib.types', typesClosed ? 'closed' : 'open');
+    } catch {
+      /* private mode, no storage: folding just won't survive a restart */
+    }
+  }, [typesClosed]);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -114,6 +134,37 @@ export default function MainView(p: Props) {
 
   const current = rows.find((r) => r.id === p.selectedId) ?? null;
   const setCursor = p.onSelect;
+
+  /* Everything the bar can act on, in list order, so "Remove" removes them the
+     way they are read on screen. Ids that left the list (removed, filtered out)
+     simply drop. */
+  const picked = rows.filter((d) => sel.includes(d.id));
+  const pickedIds = picked.map((d) => d.id);
+  const movable = picked.filter((d) => d.status === 'active' || d.status === 'queued');
+  const resumable = picked.filter((d) => d.status === 'paused' || d.status === 'failed');
+  const showable = picked.filter((d) => d.fileExists);
+
+  function pick(d: DownloadTask, e: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }) {
+    const at = rows.indexOf(d);
+    const from = current ? rows.indexOf(current) : -1;
+    if (e.shiftKey && from >= 0 && at >= 0) {
+      const [lo, hi] = from < at ? [from, at] : [at, from];
+      setSel(rows.slice(lo, hi + 1).map((r) => r.id));
+      setCursor(d.id);
+      return;
+    }
+    if (e.metaKey || e.ctrlKey) {
+      setSel((prev) => (prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id]));
+      setCursor(d.id);
+      return;
+    }
+    setSel([]);
+    setCursor(d.id);
+  }
+
+  function runAll(list: DownloadTask[], fn: (d: DownloadTask) => void) {
+    for (const d of list) fn(d);
+  }
 
   const active = p.downloads.filter((d) => d.status === 'active');
   const paused = p.downloads.filter((d) => d.status === 'paused');
@@ -168,6 +219,13 @@ export default function MainView(p: Props) {
       const move = (d: number) => {
         e.preventDefault();
         const next = rows[Math.max(0, Math.min(rows.length - 1, i + d))];
+        // ⇧ moves and grows the range instead of replacing the cursor.
+        if (e.shiftKey) {
+          setSel((prev) => {
+            const base = prev.length > 0 ? prev : current ? [current.id] : [];
+            return base.includes(next.id) ? base : [...base, next.id];
+          });
+        }
         setCursor(next.id);
       };
       switch (e.key) {
@@ -197,7 +255,11 @@ export default function MainView(p: Props) {
           break;
         case 'Backspace':
         case 'Delete':
-          if (current) {
+          if (picked.length > 1) {
+            e.preventDefault();
+            runAll(picked, p.onRemove);
+            setSel([]);
+          } else if (current) {
             e.preventDefault();
             const next = rows[i + 1] ?? rows[i - 1] ?? null;
             p.onRemove(current);
@@ -335,12 +397,38 @@ export default function MainView(p: Props) {
               ))}
           </div>
         )}
-        <nav className="pu-kinds" aria-label="File types">
-          <button aria-pressed={kind === 'all'} onClick={() => setKind('all')}>
-            <IconStack />
-            <span>All downloads</span>
-            <em>{p.downloads.length}</em>
-          </button>
+        {/* A branch, not five equal rows. "Archives" and "Other" are parts of
+            "All downloads", and the rail never said so: the caret, the 20px
+            indent and the hairline down the caret column are the only things
+            that changed — the glyph still starts at x 26 for root and children,
+            so nothing in either column moved. */}
+        <nav className="pu-tree" aria-label="File types">
+          <div className="pu-tree-head" data-on={kind === 'all' || undefined}>
+            <button
+              className="pu-caret"
+              aria-expanded={!typesClosed}
+              aria-label={typesClosed ? 'Show file types' : 'Hide file types'}
+              title={typesClosed ? 'Show file types' : 'Hide file types'}
+              onClick={() => {
+                setTypesClosed((v) => {
+                  // A closed branch cannot be the active filter: folding the
+                  // list away while "Archives" still narrows the downloads
+                  // would leave a filter running with no visible cause.
+                  if (!v) setKind('all');
+                  return !v;
+                });
+              }}
+            >
+              <IconCaret />
+            </button>
+            <button className="pu-tree-all" aria-pressed={kind === 'all'} onClick={() => setKind('all')}>
+              <IconStack />
+              <span>All downloads</span>
+              <em>{p.downloads.length}</em>
+            </button>
+          </div>
+          {!typesClosed && (
+        <div className="pu-kinds" role="group" aria-label="Kinds">
           {library.stats.map((k) => (
             <button
               key={k.id}
@@ -356,6 +444,8 @@ export default function MainView(p: Props) {
               <em>{k.count}</em>
             </button>
           ))}
+        </div>
+          )}
         </nav>
 
         {/* Disk and the queue are one block at the rail's foot: one rule above
@@ -481,6 +571,36 @@ export default function MainView(p: Props) {
         </div>
       </div>
 
+      {/* The bar exists only while a range does. Each verb is enabled by what
+          the range can actually do, so it never shows a dead control. */}
+      {picked.length > 1 && (
+        <div className="pu-selbar" role="toolbar" aria-label={`${picked.length} downloads selected`}>
+          <b>{picked.length} selected</b>
+          <div className="pu-selbar-acts">
+            <button disabled={movable.length === 0} onClick={() => runAll(movable, p.onToggle)}>
+              Pause
+            </button>
+            <button disabled={resumable.length === 0} onClick={() => runAll(resumable, p.onToggle)}>
+              Resume
+            </button>
+            <button disabled={showable.length === 0} onClick={() => runAll(showable, (d) => p.onReveal(d.destination))}>
+              Show in folder
+            </button>
+            <button
+              onClick={() => {
+                runAll(picked, p.onRemove);
+                setSel([]);
+              }}
+            >
+              Remove
+            </button>
+          </div>
+          <button className="pu-link" onClick={() => setSel([])}>
+            Clear
+          </button>
+        </div>
+      )}
+
       <div
         className="pu-list"
         ref={listRef}
@@ -507,8 +627,8 @@ export default function MainView(p: Props) {
               order={k}
               task={d}
               line={queueLine[d.id]}
-              selected={current?.id === d.id}
-              onSelect={() => setCursor(d.id)}
+              selected={current?.id === d.id || sel.includes(d.id)}
+              onSelect={(e) => pick(d, e)}
               onPrimary={() => primaryAction(d)}
               onToggle={() => p.onToggle(d)}
               onReveal={() => p.onReveal(d.destination)}
@@ -755,7 +875,7 @@ function Row(props: {
   /** Where a queued download stands: "Next", "3rd in line", "Starts 01:00". */
   line?: string;
   selected: boolean;
-  onSelect: () => void;
+  onSelect: (e: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }) => void;
   onPrimary: () => void;
   onToggle: () => void;
   onReveal: () => void;
@@ -1030,6 +1150,7 @@ const IconFolder = () => <Svg><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 
 const IconStack = () => <Svg><path d="m12 3.5 8.5 4.5-8.5 4.5L3.5 8Z" /><path d="m3.5 12 8.5 4.5 8.5-4.5" /><path d="m3.5 16 8.5 4.5 8.5-4.5" /></Svg>;
 const IconSort = () => <Svg><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5" /><path d="M14 6h7M14 11h5M14 16h3" /></Svg>;
 const IconPlus = () => <Svg><path d="M12 5v14M5 12h14" /></Svg>;
+const IconCaret = () => <Svg><path d="m9.5 5.5 6.5 6.5-6.5 6.5" /></Svg>;
 const IconX = () => <Svg><path d="M6 6l12 12M18 6 6 18" /></Svg>;
 const IconRoute = () => <Svg><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="6" r="2.5" /><path d="M8.5 18H14a4 4 0 0 0 0-8H9.5a3.5 3.5 0 0 1 0-7H16" /></Svg>;
 

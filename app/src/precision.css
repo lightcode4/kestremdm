@@ -284,9 +284,15 @@
   grid-template-columns: 224px minmax(0, 1fr);
   min-height: 0;
 }
+/* The list and whatever bar sits above it share the leftover height. It used
+   to be an explicit two-row grid, which quietly broke the moment a third child
+   (the selection bar) existed: the bar took the 1fr row, the list fell into an
+   implicit auto row, and the two painted over each other — the bar's text
+   landed on top of "Yesterday 46 · 16.09 GB". A column that hands its slack to
+   the list cannot be surprised by a new sibling. */
 .pu-main {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   min-width: 0;
 }
@@ -339,11 +345,72 @@
   opacity: 1;
 }
 
-.pu-kinds {
+/* The file-type branch. The five rows used to sit as equals under "All
+   downloads", so the rail never said which of them the first one contained.
+   The caret, the indent and the hairline are the whole change: the root's
+   glyph and every child's glyph still start at the same x, so the labels and
+   the byte/count columns did not move. */
+.pu-tree {
   display: flex;
   flex-direction: column;
   gap: 1px;
 }
+.pu-tree-head {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: center;
+  height: 30px;
+  border-radius: var(--pu-r-sm);
+}
+.pu-tree-head:hover {
+  background: var(--pu-hover);
+}
+.pu-tree-head[data-on] {
+  background: var(--pu-select);
+}
+.pu-caret {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--pu-text-3);
+  cursor: pointer;
+}
+.pu-caret svg {
+  width: 10px;
+  height: 10px;
+  transition: transform 120ms;
+}
+.pu-caret[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.pu-tree-head:hover .pu-caret,
+.pu-caret:hover {
+  color: var(--pu-text-2);
+}
+.pu-kinds {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 20px;
+}
+/* The guide runs down the caret column and stops at the last row's middle,
+   the way a tree line should, rather than to the bottom of the block. */
+.pu-kinds::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 0;
+  bottom: 15px;
+  width: 1px;
+  background: var(--pu-line);
+}
+
+.pu-tree-all,
 .pu-kinds button {
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr) auto auto;
@@ -357,11 +424,23 @@
   color: var(--pu-text-2);
   text-align: left;
   font-size: 13px;
+  cursor: pointer;
 }
+/* The caret owns the first column, so the root's own padding carries the
+   20px indent and its glyph lands where its children's do: 26.
+   Three columns, not four: the children have a byte column the root does not,
+   and a bare four-column template leaves an empty auto column whose gap pushes
+   the root's count 8px left of theirs — measured at 389 against 404 device. */
+.pu-tree-all {
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  padding-left: 12px;
+}
+.pu-tree-all svg,
 .pu-kinds button svg {
   width: 15px;
   height: 15px;
 }
+.pu-tree-all span,
 .pu-kinds button span {
   overflow: hidden;
   white-space: nowrap;
@@ -372,6 +451,7 @@
   color: var(--pu-text-3);
   font-variant-numeric: tabular-nums;
 }
+.pu-tree-all em,
 .pu-kinds em {
   min-width: 18px;
   font-style: normal;
@@ -380,14 +460,17 @@
   color: var(--pu-text-2);
   font-variant-numeric: tabular-nums;
 }
+.pu-tree-all:hover,
 .pu-kinds button:hover {
   background: var(--pu-hover);
   color: var(--pu-text);
 }
+.pu-tree-all[aria-pressed="true"],
 .pu-kinds button[aria-pressed="true"] {
   background: var(--pu-select);
   color: var(--pu-text);
 }
+.pu-tree-all[aria-pressed="true"] svg,
 .pu-kinds button[aria-pressed="true"] svg {
   color: var(--pu-text);
 }
@@ -727,9 +810,56 @@
 /* ---------- list ---------- */
 
 .pu-list {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   padding: 0 0 16px;
   outline: none;
+}
+
+/* Shows up only for a range, and only carries verbs the range can perform.
+   Aligned to the same 20px as the summary line it appears under. */
+.pu-selbar {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 16px;
+  height: 34px;
+  padding: 0 20px;
+  border-top: 1px solid var(--pu-line);
+  border-bottom: 1px solid var(--pu-line);
+  font-size: 12px;
+  color: var(--pu-text-2);
+  background: var(--pu-hover);
+}
+.pu-selbar b {
+  font-weight: 500;
+  color: var(--pu-text);
+  font-variant-numeric: tabular-nums;
+}
+.pu-selbar-acts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.pu-selbar-acts button {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--pu-r-sm);
+  background: none;
+  color: var(--pu-text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.pu-selbar-acts button:hover:not(:disabled) {
+  background: var(--pu-select);
+  color: var(--pu-text);
+}
+.pu-selbar-acts button:disabled {
+  color: var(--pu-text-3);
+  opacity: 0.5;
+  cursor: default;
 }
 
 .pu-row {
