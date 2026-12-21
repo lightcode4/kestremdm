@@ -1198,6 +1198,11 @@ export default function App() {
   // A 60-second window with no traffic at all is an absence, not a value.
   const idleChart = !history.some((v) => v > 0.02);
 
+  // Largest first, so the library strip and the file-type rows below it read
+  // in the same order — the strip is one ink and has no other way to say which
+  // slice belongs to which type.
+  const libRanked = [...library.stats].sort((a, b) => b.bytes - a.bytes);
+
   return (
     <div
       onDragOver={(e) => {
@@ -1429,13 +1434,18 @@ export default function App() {
               <span>Library</span>
               <span>{formatBytes(library.bytes)}</span>
             </div>
+            {/* The strip is one ink, so a slice cannot be identified by colour.
+                Rendering it largest-first, in the same order as the rows below,
+                is what lets a slice be matched to a file type at all. */}
             {library.bytes > 0 && (
               <div
                 className="k-strip"
                 role="img"
-                aria-label={library.stats.map((k) => `${k.label} ${formatBytes(k.bytes)}`).join(', ')}
+                aria-label={libRanked
+                  .map((k) => `${k.label} ${formatBytes(k.bytes)}`)
+                  .join(', ')}
               >
-                {library.stats.map((k) => (
+                {libRanked.map((k) => (
                   <span
                     key={k.id}
                     data-k={k.id}
@@ -1446,8 +1456,10 @@ export default function App() {
               </div>
             )}
             <nav className="space-y-0.5" aria-label="File types">
-              {KINDS.filter((k) => library.stats.some((s) => s.id === k.id)).map((k) => {
-                const st = library.stats.find((s) => s.id === k.id)!;
+              {libRanked
+                .filter((st) => KINDS.some((x) => x.id === st.id))
+                .map((st) => {
+                const k = KINDS.find((x) => x.id === st.id)!;
                 return (
                   <button
                     key={k.id}
