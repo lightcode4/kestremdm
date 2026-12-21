@@ -12,6 +12,8 @@
   --wash-1: rgba(255, 255, 255, 0.04);
   --wash-2: rgba(255, 255, 255, 0.07);
   --track: rgba(255, 255, 255, 0.05);
+  /* input wells: a dark well on the dark canvas, a white one on the light */
+  --field: rgba(0, 0, 0, 0.4);
   --text-0: #f4f6fb;
   --text-1: #a9b2c6;
   --text-2: #6b7488;
@@ -189,6 +191,13 @@ body {
 
 .k-btn[data-tone="warn"] {
   color: var(--warn);
+  /* A recovery action is still a button; as bare amber text beside an input
+     it read as the field's label. */
+  border-color: color-mix(in oklab, var(--warn) 38%, transparent);
+}
+
+.k-btn[data-tone="warn"]:hover {
+  background: color-mix(in oklab, var(--warn) 12%, transparent);
 }
 
 .k-btn--accent {
@@ -533,8 +542,9 @@ body {
   padding-bottom: 5px;
 }
 .k-filter--kind[data-active="true"] {
+  /* Same treatment as the queue filters above: fill only, no inset bar —
+     the kind rows kept a 2px bracket the queue rows had dropped. */
   background: var(--wash-2);
-  box-shadow: inset 2px 0 0 var(--text-0);
 }
 .k-filter__size {
   font-family: var(--mono);
@@ -1003,6 +1013,16 @@ body {
   background: var(--text-2);
 }
 
+/* A finished piece is 100% of itself, so its bar said nothing and the
+   32 of them stacked into what read as table rules down the widest column
+   in the panel. The word "done" in the col before it already carries the
+   state; the bar is kept for pieces still in flight, where its length is
+   progress and its colour is the exception. Hidden rather than removed so
+   the row's grid columns do not shift between states. */
+.k-segrow[data-done="true"] .k-segrow__bar {
+  visibility: hidden;
+}
+
 .k-segmap {
   position: relative;
   width: 8px;
@@ -1019,6 +1039,7 @@ body {
 }
 
 .k-app[data-theme="light"] {
+  --field: #ffffff;
   --ink-0: #f6f7f9;
   --ink-1: #ffffff;
   --ink-2: #f1f3f6;
@@ -1136,7 +1157,7 @@ body {
   padding: 8px 11px;
   border-radius: var(--r-md);
   border: 1px solid var(--line);
-  background: rgba(0, 0, 0, 0.4);
+  background: var(--field);
   color: var(--text-0);
   font-family: var(--sans);
   font-size: 13px;
@@ -1158,6 +1179,36 @@ body {
   letter-spacing: 0;
   color: var(--text-3);
 }
+
+/* ---------- the app's own colour names ---------- */
+
+/* Tailwind's palette used to stop at this file's edge: the inspector was
+   written with zinc- and emerald- literals, which are a different grey ramp
+   from the tokens above and, worse, do not follow the theme — zinc-100 body
+   text on the light theme's #f6f7f9 is invisible, and border-white/10 draws
+   nothing on white. These map those names onto the tokens so one palette
+   drives both themes. */
+
+.tc-0 { color: var(--text-0); }
+.tc-1 { color: var(--text-1); }
+.tc-2 { color: var(--text-2); }
+.tc-3 { color: var(--text-3); }
+.tc-good { color: var(--good); }
+.tc-bad { color: var(--bad); }
+.tc-warn { color: var(--warn); }
+.tc-acc { color: var(--acc); }
+
+.bg-t2 { background: var(--text-2); }
+.bg-bad { background: var(--bad); }
+.bg-warn { background: var(--warn); }
+.bg-acc { background: var(--acc); }
+.bg-wash1 { background: var(--wash-1); }
+
+.bd-line { border-color: var(--line); }
+.bd-strong { border-color: var(--line-strong); }
+.bd-good { border-color: color-mix(in oklab, var(--good) 50%, transparent); }
+.bd-bad { border-color: color-mix(in oklab, var(--bad) 50%, transparent); }
+.bd-warn { border-color: color-mix(in oklab, var(--warn) 50%, transparent); }
 
 /* scrollbars */
 ::-webkit-scrollbar {

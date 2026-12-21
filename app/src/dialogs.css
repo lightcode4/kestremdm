@@ -1221,18 +1221,11 @@
   border-radius: var(--pu-r-md);
   cursor: pointer;
 }
+/* The 2px bar this row used to draw is gone for the same reason as the rail's:
+   the fill already says "selected", and the bar was the loudest mark in the
+   sheet. The fill moves up one step (select, not line) so nothing is lost. */
 .pl-item[data-on] {
-  background: var(--pu-line);
-}
-.pl-item[data-on]::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 9px;
-  bottom: 9px;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--pu-text);
+  background: var(--pu-select);
 }
 .pl-glyph {
   display: grid;

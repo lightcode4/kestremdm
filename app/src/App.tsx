@@ -105,15 +105,15 @@ const EMPTY_SNAPSHOT: TelemetrySnapshot = {
 // Cause → colour: amber for limits you chose or can work around, rose for problems,
 // emerald when nothing on this side is holding the download back.
 const BOTTLENECK_STYLE: Record<Bottleneck, { label: string; tone: string }> = {
-  speedCap: { label: 'Your speed cap', tone: 'text-amber-400 border-amber-400/50' },
-  callMode: { label: 'Call Mode', tone: 'text-amber-400 border-amber-400/50' },
-  disk: { label: 'Disk', tone: 'text-rose-400 border-rose-400/50' },
-  serverPushback: { label: 'Server errors', tone: 'text-rose-400 border-rose-400/50' },
-  singleConnection: { label: 'No range support', tone: 'text-amber-400 border-amber-400/50' },
-  perConnectionCap: { label: 'Per-connection cap', tone: 'text-amber-400 border-amber-400/50' },
-  slowServer: { label: 'Slow server', tone: 'text-amber-400 border-amber-400/50' },
-  network: { label: 'Your connection', tone: 'text-emerald-400 border-emerald-400/50' },
-  measuring: { label: 'Measuring', tone: 'text-zinc-400 border-zinc-700' },
+  speedCap: { label: 'Your speed cap', tone: 'tc-warn bd-warn' },
+  callMode: { label: 'Call Mode', tone: 'tc-warn bd-warn' },
+  disk: { label: 'Disk', tone: 'tc-bad bd-bad' },
+  serverPushback: { label: 'Server errors', tone: 'tc-bad bd-bad' },
+  singleConnection: { label: 'No range support', tone: 'tc-warn bd-warn' },
+  perConnectionCap: { label: 'Per-connection cap', tone: 'tc-warn bd-warn' },
+  slowServer: { label: 'Slow server', tone: 'tc-warn bd-warn' },
+  network: { label: 'Your connection', tone: 'tc-good bd-good' },
+  measuring: { label: 'Measuring', tone: 'tc-1 bd-strong' },
 };
 
 /**
@@ -158,10 +158,10 @@ function torrentProxyNote(proxy: string, detected: DetectedProxy | null): string
 
 function segmentColor(s: { completed: boolean; stolen: boolean; retries: number }): string {
   // A finished piece is normal, so it is quiet; colour marks the exception.
-  if (s.completed) return 'bg-neutral-500';
-  if (s.retries > 0) return 'bg-rose-400';
-  if (s.stolen) return 'bg-amber-400';
-  return 'bg-cyan-400';
+  if (s.completed) return 'bg-t2';
+  if (s.retries > 0) return 'bg-bad';
+  if (s.stolen) return 'bg-warn';
+  return 'bg-acc';
 }
 
 type View = 'main' | 'telemetry';
@@ -613,7 +613,10 @@ export default function App() {
   const tGroups = useMemo(() => groupByDay(filteredDownloads, tSort), [filteredDownloads, tSort]);
 
   // Dialogs follow the chosen theme in the main view; over telemetry they stay dark.
-  const dialogTheme: Theme = view === 'main' ? theme : 'dark';
+  // Dialogs follow the app's theme everywhere. They used to be forced dark
+  // while the telemetry view was up, so with the light theme chosen the
+  // palette and the Add sheet opened as black slabs over a white page.
+  const dialogTheme: Theme = theme;
 
   const visibleDownloads = useMemo(
     () => snapshot.downloads.filter((d) => !(d.id in pendingRemovals)),
@@ -1275,7 +1278,7 @@ export default function App() {
             fill="none"
             stroke="currentColor"
             strokeWidth="2.4"
-            className="shrink-0 text-zinc-500"
+            className="shrink-0 tc-2"
             aria-hidden="true"
           >
             <circle cx="11" cy="11" r="7" />
@@ -1702,7 +1705,16 @@ export default function App() {
                           aria-label={d.status === 'active' ? `Pause ${d.filename}` : `Resume ${d.filename}`}
                           className="k-iconbtn"
                         >
-                          {d.status === 'active' ? '❚❚' : '▶'}
+                          {d.status === 'active' ? (
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                              <rect x="7" y="5" width="3.6" height="14" rx="1" />
+                              <rect x="13.4" y="5" width="3.6" height="14" rx="1" />
+                            </svg>
+                          ) : (
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                              <path d="M8 5.2v13.6L19 12z" />
+                            </svg>
+                          )}
                         </button>
                       ) : (
                         <button
@@ -1715,7 +1727,12 @@ export default function App() {
                           className="k-iconbtn"
                           data-tone="good"
                         >
-                          ⌕
+                          {/* Was "⌕" — the telephone-recorder glyph, which has
+                              nothing to do with opening a folder and collapsed
+                              into a loop with a tail at 10px. */}
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.2l2 2.6h7.8A1.5 1.5 0 0 1 20 10.1v7.4a1.5 1.5 0 0 1-1.5 1.5h-14A1.5 1.5 0 0 1 3 17.5z" />
+                          </svg>
                         </button>
                       )}
                       <button
@@ -1841,7 +1858,7 @@ export default function App() {
                         {budget.inFlight} / {budget.limit} sockets
                       </span>
                       {pushedBack && (
-                        <span className="text-[10.5px] text-zinc-500">
+                        <span className="text-[10.5px] tc-2">
                           host resets above {budget.limit}
                         </span>
                       )}
@@ -1869,13 +1886,13 @@ export default function App() {
                     <div className="flex items-center justify-between gap-2">
                       <span className="k-eyebrow">Sockets to this host</span>
                       <span
-                        className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-white/10 text-zinc-300"
+                        className="text-[10px] font-mono px-1.5 py-0.5 rounded border bd-line tc-1"
                         title={phase.hint}
                       >
                         {phase.label}
                       </span>
                     </div>
-                    <p className="text-[12.5px] leading-snug text-zinc-100 select-text">
+                    <p className="text-[12.5px] leading-snug tc-0 select-text">
                       {cap} of {probe.max} sockets
                       {probe.probes > 0 && ` · ${probe.probes} probe${probe.probes === 1 ? '' : 's'}`}
                       {probe.bwBps > 0 && ` · ${formatSpeed(probe.bwBps)} per host`}
@@ -1885,23 +1902,23 @@ export default function App() {
                         {probe.history.map((e, i) => (
                           <li
                             key={i}
-                            className="flex items-center gap-2 text-[10.5px] font-mono text-zinc-400"
+                            className="flex items-center gap-2 text-[10.5px] font-mono tc-1"
                           >
                             <span
                               className={
                                 e.kind === 'keep'
-                                  ? 'text-emerald-400'
+                                  ? 'tc-good'
                                   : e.kind === 'revert'
-                                    ? 'text-rose-400'
-                                    : 'text-cyan-400'
+                                    ? 'tc-bad'
+                                    : 'tc-acc'
                               }
                             >
                               {e.kind}
                             </span>
-                            <span className="text-zinc-300">
+                            <span className="tc-1">
                               {e.from} → {e.to}
                             </span>
-                            {e.bwBps > 0 && <span className="text-zinc-600">{formatSpeed(e.bwBps)}</span>}
+                            {e.bwBps > 0 && <span className="tc-3">{formatSpeed(e.bwBps)}</span>}
                           </li>
                         ))}
                       </ol>
@@ -1915,7 +1932,7 @@ export default function App() {
                 if (selected.status !== 'active') return null;
                 if (!dx) {
                   return selected.kind !== 'http' ? (
-                    <div className="text-[11px] font-mono text-zinc-500">
+                    <div className="text-[11px] font-mono tc-2">
                       Speed diagnosis covers direct downloads.{' '}
                       {selected.kind === 'stream' ? 'Streams' : 'Torrents'} are fetched by{' '}
                       {selected.kind === 'stream' ? 'yt-dlp' : 'the torrent backend'}.
@@ -1931,32 +1948,32 @@ export default function App() {
                         {style.label}
                       </span>
                     </div>
-                    <p className="text-[12.5px] leading-snug text-zinc-100 select-text">{dx.headline}</p>
+                    <p className="text-[12.5px] leading-snug tc-0 select-text">{dx.headline}</p>
                     {dx.facts.length > 0 && (
-                      <p className="text-[10.5px] font-mono text-zinc-500 select-text">
+                      <p className="text-[10.5px] font-mono tc-2 select-text">
                         {dx.facts.join(' · ')}
                       </p>
                     )}
                     {dx.networkPct + dx.diskPct + dx.throttlePct > 0 && (
                       <div className="space-y-1.5">
                         <div
-                          className="flex h-1 rounded-full overflow-hidden bg-white/5"
+                          className="flex h-1 rounded-full overflow-hidden bg-wash1"
                           role="img"
                           aria-label={`Time spent: network ${dx.networkPct}%, disk ${dx.diskPct}%, waiting on cap ${dx.throttlePct}%`}
                         >
-                          <div className="bg-cyan-400" style={{ width: `${dx.networkPct}%` }} />
-                          <div className="bg-rose-400" style={{ width: `${dx.diskPct}%` }} />
-                          <div className="bg-amber-400" style={{ width: `${dx.throttlePct}%` }} />
+                          <div className="bg-acc" style={{ width: `${dx.networkPct}%` }} />
+                          <div className="bg-bad" style={{ width: `${dx.diskPct}%` }} />
+                          <div className="bg-warn" style={{ width: `${dx.throttlePct}%` }} />
                         </div>
-                        <div className="flex gap-3 text-[10px] font-mono text-zinc-500">
+                        <div className="flex gap-3 text-[10px] font-mono tc-2">
                           <span>
-                            <span className="text-cyan-400">■</span> network {dx.networkPct}%
+                            <span className="tc-acc">■</span> network {dx.networkPct}%
                           </span>
                           <span>
-                            <span className="text-rose-400">■</span> disk {dx.diskPct}%
+                            <span className="tc-bad">■</span> disk {dx.diskPct}%
                           </span>
                           <span>
-                            <span className="text-amber-400">■</span> cap wait {dx.throttlePct}%
+                            <span className="tc-warn">■</span> cap wait {dx.throttlePct}%
                           </span>
                         </div>
                       </div>
@@ -1970,7 +1987,7 @@ export default function App() {
                   <span className="k-eyebrow">
                     {selected.kind === 'torrent' ? 'Pieces' : 'Connections'} · {selected.segments.length}
                   </span>
-                  <span className="flex gap-3 text-[9.5px] font-mono text-zinc-500">
+                  <span className="flex gap-3 text-[9.5px] font-mono tc-2">
                     <span>
                       <span style={{ color: 'var(--text-3)' }}>■</span> done
                     </span>
@@ -2038,18 +2055,18 @@ export default function App() {
                           data-done={s.completed}
                           title={s.lastError ? `Last retry: ${s.lastError}` : undefined}
                         >
-                          <span className="text-zinc-600">{String(s.index + 1).padStart(2, '0')}</span>
+                          <span className="tc-3">{String(s.index + 1).padStart(2, '0')}</span>
                           <span>{s.completed ? 'done' : formatSpeed(s.speedBps)}</span>
                           <span className="k-segrow__bar">
                             <i className={segmentColor(s)} style={{ width: `${sp}%` }} />
                           </span>
                           <span
-                            className={`text-right ${(s.ttfbMs ?? 0) >= 1000 ? 'text-amber-400' : 'text-zinc-500'}`}
+                            className={`text-right ${(s.ttfbMs ?? 0) >= 1000 ? 'tc-warn' : 'tc-2'}`}
                           >
                             {s.ttfbMs != null ? `${s.ttfbMs}ms` : '—'}
                           </span>
                           <span
-                            className={`text-right ${s.retries > 0 ? 'text-rose-400' : 'text-zinc-600'}`}
+                            className={`text-right ${s.retries > 0 ? 'tc-bad' : 'tc-3'}`}
                             title={
                               !s.completed && win > 0 && s.throttleMs * 2 > win
                                 ? 'Mostly waiting on a speed cap'
@@ -2095,10 +2112,10 @@ export default function App() {
                   <dd
                     className={
                       !selected.sha256
-                        ? 'text-zinc-500'
+                        ? 'tc-2'
                         : selected.expectedSha256 && selected.sha256 !== selected.expectedSha256
-                          ? 'text-rose-400'
-                          : 'text-emerald-400'
+                          ? 'tc-bad'
+                          : 'tc-good'
                     }
                   >
                     {selected.sha256
@@ -2114,7 +2131,7 @@ export default function App() {
                   {selected.expectedSha256 && !selected.sha256 && (
                     <>
                       <dt>Expected</dt>
-                      <dd className="text-zinc-500">{selected.expectedSha256.slice(0, 24)}…</dd>
+                      <dd className="tc-2">{selected.expectedSha256.slice(0, 24)}…</dd>
                     </>
                   )}
                   <dt>Resume</dt>
@@ -2147,8 +2164,8 @@ export default function App() {
 
                 {(selected.status === 'failed' || selected.status === 'paused') && (
                   <div className="mt-3 pt-3 space-y-2" style={{ borderTop: '1px solid var(--line)' }}>
-                    <div className="text-[10px] font-mono text-amber-400">
-                      EXPIRED LINK? PASTE A FRESH URL TO RESUME
+                    <div className="text-[11px] tc-warn" style={{ letterSpacing: 0 }}>
+                      Link expired — paste a fresh URL to resume.
                     </div>
                     <div className="flex gap-1.5">
                       <input

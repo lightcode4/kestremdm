@@ -1079,6 +1079,9 @@
   --pu-action-fg: #0b0c0f;
   --pu-sheet: #131418;
   --pu-well: #0d0e11;
+  /* Sheets had no selection step: the palette fell back to --pu-line, and
+     anything naming --pu-select here resolved to nothing. */
+  --pu-select: rgba(255, 255, 255, 0.06);
   --pu-line: rgba(255, 255, 255, 0.08);
   --pu-line-2: rgba(255, 255, 255, 0.14);
   --pu-text: #ebedf0;
@@ -1102,6 +1105,7 @@
   --pu-action-fg: #ffffff;
   --pu-sheet: #ffffff;
   --pu-well: #f6f7f9;
+  --pu-select: rgba(15, 18, 24, 0.055);
   --pu-line: rgba(15, 18, 24, 0.09);
   --pu-line-2: rgba(15, 18, 24, 0.16);
   --pu-text: #0e1116;
