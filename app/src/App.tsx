@@ -1471,22 +1471,26 @@ export default function App() {
             </div>
             <button
               onClick={() => setQueueHeld(!queueHeld)}
-              className="k-btn w-full justify-center"
+              className="k-health__act"
               data-tone={queueHeld ? 'warn' : undefined}
               role="switch"
               aria-checked={queueHeld}
               title={queueHeld ? 'Release the queue: waiting downloads start (H)' : 'Hold the queue: nothing new starts; running downloads carry on (H)'}
             >
-              <span className="k-dot" style={{ opacity: queueHeld ? 1 : 0.25 }} />
-              {queueHeld ? 'Queue held · release' : 'Hold queue'}
+              <span>Hold queue</span>
+              <span className="k-health__val">
+                <span className="k-dot" style={{ opacity: queueHeld ? 1 : 0.25 }} />
+                {queueHeld ? 'held' : 'off'}
+              </span>
             </button>
             {finishedCount > 0 && (
               <button
                 onClick={clearFinished}
-                className="k-btn k-btn--dashed w-full justify-center"
+                className="k-health__act"
                 title="Takes them off the list. The files stay on disk."
               >
-                Clear {finishedCount} finished
+                <span>Clear finished</span>
+                <span className="k-health__val">{finishedCount}</span>
               </button>
             )}
             <div className="k-health__sep" />
@@ -1551,15 +1555,20 @@ export default function App() {
             )}
             <button
               onClick={() => setWatchClipboard((v) => !v)}
-              className="k-btn mt-1 w-full justify-center"
+              className="k-health__act"
               data-on={watchClipboard}
+              title="Queue a download when you copy a link (⇧⌘V)"
             >
-              <span className="k-dot" style={{ opacity: watchClipboard ? 1 : 0.25 }} />
-              Clip watch: {watchClipboard ? 'on' : 'off'}
+              <span>Clip watch</span>
+              <span className="k-health__val">
+                <span className="k-dot" style={{ opacity: watchClipboard ? 1 : 0.25 }} />
+                {watchClipboard ? 'on' : 'off'}
+              </span>
             </button>
             {snapshot.bridgeToken && (
-              <button onClick={copyBridgeToken} className="k-btn w-full justify-center">
-                {copiedToken ? '✓ Token copied' : 'Copy ext token'}
+              <button onClick={copyBridgeToken} className="k-health__act" title="Copy the token the browser extension needs">
+                <span>Ext token</span>
+                <span className="k-health__val">{copiedToken ? 'copied ✓' : 'copy'}</span>
               </button>
             )}
           </div>

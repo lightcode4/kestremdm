@@ -50,7 +50,13 @@ body {
 
 .k-app {
   position: relative;
+  /* The main view is a 100vh grid that scrolls its own panes; this one was a
+     min-height page, so on a short window the pointer wheel scrolled the whole
+     document and carried the header and the KPI strip off the top instead of
+     scrolling the queue. */
+  height: 100vh;
   min-height: 100vh;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: var(--ink-0);
@@ -309,6 +315,10 @@ body {
   justify-content: space-between;
   gap: 16px;
   overflow-y: auto;
+  /* A grid item is min-height: auto, so it grew to its content and the rail
+     never scrolled: on a short window the scheduler, sidecar and extension
+     controls sat below the fold with no way to reach them. */
+  min-height: 0;
 }
 
 .k-side__label {
@@ -336,6 +346,12 @@ body {
   transition: color 0.15s, background 0.15s;
 }
 
+.k-filter:focus {
+  /* Mouse/JS focus inherited the UA ring, which in dark mode paints a black
+     rounded box on a dark row — it read as a notch, not a selection. */
+  outline: none;
+}
+
 .k-filter:focus-visible {
   outline: 1px solid var(--line-strong);
   outline-offset: -1px;
@@ -349,7 +365,14 @@ body {
 .k-filter[data-active="true"] {
   color: var(--text-0);
   background: var(--wash-2);
-  box-shadow: inset 2px 0 0 var(--text-0);
+}
+
+/* The 2px white inset bar made the selected row read as a bracket ("["),
+   because the rail's own background is near-black and the bar was the only
+   high-contrast edge in the column. The persistent fill already carries
+   selection; hovering must not brighten it further. */
+.k-filter[data-active="true"]:hover {
+  background: var(--wash-2);
 }
 
 .k-filter[data-active="true"] .k-filter__count {
@@ -395,6 +418,42 @@ body {
   align-items: center;
   gap: 5px;
   color: var(--text-1);
+}
+
+/* The rail had four full-width bordered buttons stacked under nine plain
+   text rows — a control panel bolted onto a status list. Anything you can
+   click is now the same row, with the wash only on hover. */
+.k-health__act {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 5px;
+  margin: -3px -5px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-3);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.k-health__act:hover {
+  background: var(--wash-1);
+  color: var(--text-0);
+}
+
+.k-health__act:focus-visible {
+  outline: 1px solid var(--line-strong);
+  outline-offset: -1px;
+}
+
+.k-health__act[data-tone="warn"] .k-health__val {
+  color: var(--warn);
 }
 
 .k-health__val[data-tone="bad"] {
@@ -464,14 +523,6 @@ body {
   white-space: nowrap;
 }
 
-.k-btn--dashed {
-  border-style: dashed;
-  border-color: var(--line-strong);
-  background: transparent;
-}
-.k-btn--dashed:hover {
-  border-style: solid;
-}
 .k-health__sep {
   height: 1px;
   margin: 4px 0 2px;
