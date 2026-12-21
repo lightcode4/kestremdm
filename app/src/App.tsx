@@ -1030,6 +1030,12 @@ export default function App() {
     return removeMany([task], `Removed ${task.filename} from the queue`);
   }
 
+  /* A range removes as one act: one undo window, one toast. Looping removeTask
+     gave four timers and four Undo buttons for one keystroke. */
+  function removeTasks(list: DownloadTask[]) {
+    return removeMany(list, `Removed ${list.length} downloads from the queue`);
+  }
+
   function clearFinished() {
     const done = visibleDownloads.filter((d) => d.status === 'completed');
     return removeMany(
@@ -1249,6 +1255,7 @@ export default function App() {
           onCycleCallMode={cycleCallMode}
           onToggle={toggleTask}
           onRemove={removeTask}
+          onRemoveMany={removeTasks}
           onReroute={rerouteTask}
           onTestRoute={testAnyRoute}
           onPauseAll={pauseAll}

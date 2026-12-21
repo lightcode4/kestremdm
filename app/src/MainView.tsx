@@ -56,6 +56,8 @@ interface Props {
   onCycleCallMode: () => void;
   onToggle: (task: DownloadTask) => void;
   onRemove: (task: DownloadTask) => void;
+  /** One act, one undo window: the whole range goes at once. */
+  onRemoveMany: (tasks: DownloadTask[]) => void;
   /** Re-route one download: `null` follows Settings, `direct`, or a proxy URL. */
   onReroute: (task: DownloadTask, proxy: string | null) => void;
   /** One real request through a route, for the row menu's Test line. */
@@ -257,7 +259,7 @@ export default function MainView(p: Props) {
         case 'Delete':
           if (picked.length > 1) {
             e.preventDefault();
-            runAll(picked, p.onRemove);
+            p.onRemoveMany(picked);
             setSel([]);
           } else if (current) {
             e.preventDefault();
@@ -588,7 +590,7 @@ export default function MainView(p: Props) {
             </button>
             <button
               onClick={() => {
-                runAll(picked, p.onRemove);
+                p.onRemoveMany(picked);
                 setSel([]);
               }}
             >
