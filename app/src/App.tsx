@@ -492,15 +492,19 @@ export default function App() {
         ? light ? '#0b8fa8' : '#38e1d0'
         : light ? 'rgba(16,19,26,0.25)' : 'rgba(255,255,255,0.2)';
 
-    // Baseline grid: four hairlines, no labels — enough to read the shape of a burst.
+    // An idle window draws a floor and nothing else. The grid and the zero
+    // polyline together read as a chart that failed to plot; one hairline at
+    // the value zero is honest about the value and about the missing data.
     ctx.strokeStyle = light ? 'rgba(16,19,26,0.08)' : 'rgba(255,255,255,0.05)';
     ctx.lineWidth = 1;
-    for (let i = 1; i < 3; i += 1) {
-      const y = Math.round(top + ((h - top - bottom) / 3) * i) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
+    if (live) {
+      for (let i = 1; i < 3; i += 1) {
+        const y = Math.round(top + ((h - top - bottom) / 3) * i) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
     }
 
     const point = (v: number, i: number): [number, number] => [
@@ -524,17 +528,25 @@ export default function App() {
       ctx.fill();
     }
 
-    // The line itself.
-    ctx.beginPath();
-    history.forEach((v, i) => {
-      const [x, y] = point(v, i);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = stroke;
-    ctx.lineWidth = 1.4;
-    ctx.lineJoin = 'round';
-    ctx.stroke();
+    // The line itself — only when something actually moved.
+    if (live) {
+      ctx.beginPath();
+      history.forEach((v, i) => {
+        const [x, y] = point(v, i);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 1.4;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      const y = Math.round(h - bottom) + 0.5;
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
 
     // Leading edge: a dot on the newest sample, only while data is moving.
     if (live) {
@@ -1183,6 +1195,9 @@ export default function App() {
     }
   }
 
+  // A 60-second window with no traffic at all is an absence, not a value.
+  const idleChart = !history.some((v) => v > 0.02);
+
   return (
     <div
       onDragOver={(e) => {
@@ -1362,8 +1377,9 @@ export default function App() {
             <small> / {snapshot.queueConfig.maxConcurrentDownloads}</small>
           </div>
         </div>
-        <div className="k-chart">
+        <div className="k-chart" data-idle={idleChart}>
           <span className="k-chart__tag">Downstream · last 60 s</span>
+          {idleChart && <span className="k-chart__idle">idle</span>}
           <canvas ref={canvasRef} />
         </div>
       </section>

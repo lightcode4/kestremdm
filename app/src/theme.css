@@ -286,6 +286,20 @@ body {
   height: 100%;
 }
 
+/* With no sample in the window the canvas keeps only its floor hairline, so
+   the word goes inside the plot instead of leaving an unexplained void. */
+.k-chart__idle {
+  position: absolute;
+  /* Second line of the same caption block; at the plot floor it read as a
+     fourth KPI value on the strip's number baseline. */
+  top: 31px;
+  right: 18px;
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+
 .k-chart__tag {
   position: absolute;
   /* Sits on the same line as the KPI labels beside it (measured 7px low/short
