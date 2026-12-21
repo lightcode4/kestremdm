@@ -481,14 +481,19 @@ export default function App() {
     // zero sample still sits on the baseline instead of the edge.
     const top = 20;
     const bottom = 6;
+    const light = theme === 'light';
     const maxVal = Math.max(1, ...history) * 1.08;
     const step = w / (history.length - 1);
     // No traffic means no colour: an idle screen should not glow at zero.
     const live = Math.max(0, ...history) > 0.02;
-    const stroke = snapshot.callMode ? '#f5b14c' : live ? '#38e1d0' : 'rgba(255,255,255,0.2)';
+    const stroke = snapshot.callMode
+      ? light ? '#9a6200' : '#f5b14c'
+      : live
+        ? light ? '#0b8fa8' : '#38e1d0'
+        : light ? 'rgba(16,19,26,0.25)' : 'rgba(255,255,255,0.2)';
 
     // Baseline grid: four hairlines, no labels — enough to read the shape of a burst.
-    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.strokeStyle = light ? 'rgba(16,19,26,0.08)' : 'rgba(255,255,255,0.05)';
     ctx.lineWidth = 1;
     for (let i = 1; i < 3; i += 1) {
       const y = Math.round(top + ((h - top - bottom) / 3) * i) + 0.5;
@@ -513,7 +518,9 @@ export default function App() {
       });
       ctx.lineTo(w, h);
       ctx.closePath();
-      ctx.fillStyle = snapshot.callMode ? 'rgba(245,177,76,0.1)' : 'rgba(56,225,208,0.09)';
+      ctx.fillStyle = snapshot.callMode
+        ? light ? 'rgba(154,98,0,0.10)' : 'rgba(245,177,76,0.1)'
+        : light ? 'rgba(11,143,168,0.09)' : 'rgba(56,225,208,0.09)';
       ctx.fill();
     }
 
@@ -537,7 +544,7 @@ export default function App() {
       ctx.fillStyle = stroke;
       ctx.fill();
     }
-  }, [history, snapshot.callMode]);
+  }, [history, snapshot.callMode, theme]);
 
   function notify(
     tone: 'error' | 'info',
@@ -1185,6 +1192,7 @@ export default function App() {
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
       className="k-app"
+      data-theme={theme}
     >
       {dragging && (
         <div className="pu-layer" data-theme={dialogTheme}>
@@ -1301,7 +1309,7 @@ export default function App() {
               className="k-dot"
               style={{ opacity: callModeLabel === 'OFF' ? 0.35 : 1 }}
             />
-            Call · {callModeLabel}
+            Call · {callModeLabel === 'AUTO' ? 'Auto' : callModeLabel === 'FORCE' ? 'Force' : 'Off'}
             {snapshot.detectedCallApp ? ` (${snapshot.detectedCallApp})` : ''}
           </button>
           {anyActive || !anyPaused ? (

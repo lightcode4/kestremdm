@@ -455,14 +455,14 @@
   gap: 7px;
   height: 28px;
   padding: 0 8px;
-  border: 1px dashed var(--pu-line-2);
+  margin-left: -8px;
+  border: 1px solid transparent;
   border-radius: var(--pu-r-sm);
   background: transparent;
   color: var(--pu-text-2);
   font-size: 12px;
 }
 .pu-clear:hover {
-  border-style: solid;
   color: var(--pu-text);
   background: var(--pu-hover);
 }
@@ -609,8 +609,12 @@
 .pu-hover:not([data-live]) .pu-hover-line {
   stroke: var(--pu-text-3);
 }
-.pu-hover:not([data-live]) path[fill] {
-  opacity: 0.3;
+.pu-hover-area {
+  color: var(--pu-acc);
+}
+
+.pu-hover:not([data-live]) .pu-hover-area {
+  color: var(--pu-text-3);
 }
 .pu-hover-cap {
   stroke: var(--pu-text-3);

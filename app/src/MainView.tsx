@@ -951,18 +951,16 @@ function HoverLine({ snapshot, live }: { snapshot: TelemetrySnapshot; live: bool
   const line = pts.length > 1 ? `M${pts.join(' L')}` : '';
   const area = line ? `${line} L${W},${H} L${x(trace[0].t).toFixed(1)},${H} Z` : '';
   const last = trace[trace.length - 1];
+  // An empty chart is not a chart: with nothing moving there is no line to read,
+  // and the band would only be a stray "cap" label on a dashed rule.
+  const maxSeen = trace.reduce((m, s) => (s.v > m ? s.v : m), 0);
+  if (maxSeen <= 1) return null;
   return (
     <div className="pu-hover" data-live={live || undefined} aria-hidden="true">
       <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
-        <defs>
-          <linearGradient id="pu-hover-fill" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0" stopColor="var(--pu-acc)" stopOpacity="0.22" />
-            <stop offset="1" stopColor="var(--pu-acc)" stopOpacity="0" />
-          </linearGradient>
-        </defs>
         <line className="pu-hover-base" x1="0" x2={W} y1={H - 0.5} y2={H - 0.5} />
         {cap !== null && <line className="pu-hover-cap" x1="0" x2={W} y1={y(cap)} y2={y(cap)} />}
-        {area && <path d={area} fill="url(#pu-hover-fill)" />}
+        {area && <path d={area} fill="currentColor" fillOpacity="0.07" className="pu-hover-area" />}
         {line && <path className="pu-hover-line" d={line} />}
       </svg>
       {cap !== null && (

@@ -8,6 +8,10 @@
   --ink-3: #161a23;
   --line: rgba(255, 255, 255, 0.07);
   --line-strong: rgba(255, 255, 255, 0.13);
+  /* washes: hover, selected, empty track */
+  --wash-1: rgba(255, 255, 255, 0.04);
+  --wash-2: rgba(255, 255, 255, 0.07);
+  --track: rgba(255, 255, 255, 0.05);
   --text-0: #f4f6fb;
   --text-1: #a9b2c6;
   --text-2: #6b7488;
@@ -51,6 +55,13 @@ body {
   display: flex;
   flex-direction: column;
   background: var(--ink-0);
+  /* Every child inherits this; without it the light theme came out white on white. */
+  color: var(--text-0);
+  color-scheme: dark;
+}
+
+.k-app[data-theme="light"] {
+  color-scheme: light;
 }
 
 .k-top {
@@ -104,7 +115,7 @@ body {
   height: 30px;
   border-radius: var(--r-md);
   border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--wash-1);
   transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
 
@@ -133,7 +144,7 @@ body {
   font-size: 10px;
   color: var(--text-2);
   border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--wash-1);
   border-radius: var(--r-sm);
   padding: 1px 5px;
 }
@@ -158,7 +169,7 @@ body {
 
 .k-btn:hover {
   color: var(--text-0);
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--wash-2);
 }
 
 .k-btn:active {
@@ -167,7 +178,7 @@ body {
 
 .k-btn[data-on="true"] {
   color: var(--text-0);
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--wash-2);
 }
 
 .k-btn[data-tone="warn"] {
@@ -330,12 +341,12 @@ body {
 
 .k-filter:hover {
   color: var(--text-0);
-  background: rgba(255, 255, 255, 0.045);
+  background: var(--wash-1);
 }
 
 .k-filter[data-active="true"] {
   color: var(--text-0);
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--wash-2);
   box-shadow: inset 2px 0 0 var(--text-0);
 }
 
@@ -345,18 +356,17 @@ body {
 
 .k-filter__name {
   flex: 1;
-  letter-spacing: 0.01em;
+  letter-spacing: 0;
 }
 
 .k-filter__count {
+  /* A count is a number, not a badge: the padded outline made every filter
+     row read as a pill. */
   font-family: var(--mono);
   font-size: 10px;
   color: var(--text-2);
-  min-width: 20px;
-  text-align: center;
-  border: 1px solid transparent;
-  border-radius: 20px;
-  padding: 0 5px;
+  min-width: 18px;
+  text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
@@ -438,7 +448,7 @@ body {
   padding-bottom: 5px;
 }
 .k-filter--kind[data-active="true"] {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--wash-2);
   box-shadow: inset 2px 0 0 var(--text-0);
 }
 .k-filter__size {
@@ -507,7 +517,7 @@ body {
   padding: 0 6px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--wash-1);
   color: var(--text-1);
   font: 500 12px var(--sans);
   letter-spacing: 0.01em;
@@ -567,11 +577,11 @@ body {
 }
 
 .k-row:hover {
-  background: rgba(255, 255, 255, 0.035);
+  background: var(--wash-1);
 }
 
 .k-row[data-sel="true"] {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--wash-2);
 }
 
 .k-row[data-failed="true"] {
@@ -659,7 +669,7 @@ body {
 .k-iconbtn:hover {
   color: var(--text-0);
   border-color: var(--line-strong);
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--wash-2);
 }
 
 .k-iconbtn[data-tone="bad"]:hover {
@@ -688,7 +698,7 @@ body {
   flex: 1;
   min-width: 1px;
   border-radius: 0;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--track);
   overflow: hidden;
 }
 
@@ -823,24 +833,27 @@ body {
 }
 
 .k-pill {
+  /* Same call as the badges: state is a colour, not a lozenge. */
   font-family: var(--sans);
   font-size: 10.5px;
+  font-weight: 600;
   letter-spacing: 0;
-  padding: 3px 7px;
-  border-radius: 20px;
-  border: 1px solid var(--line-strong);
-  color: var(--text-1);
+  padding: 0;
+  border: 0;
+  color: var(--text-2);
   white-space: nowrap;
 }
 
 .k-pill[data-tone="warn"] {
   color: var(--warn);
-  border-color: rgba(245, 177, 76, 0.3);
 }
 
 .k-pill[data-tone="bad"] {
   color: var(--bad);
-  border-color: rgba(255, 107, 129, 0.3);
+}
+
+.k-pill[data-tone="good"] {
+  color: var(--good);
 }
 
 .k-kv {
@@ -890,7 +903,7 @@ body {
 .k-segrow__bar {
   height: 3px;
   border-radius: 3px;
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--wash-2);
   overflow: hidden;
 }
 
@@ -905,7 +918,7 @@ body {
   position: relative;
   width: 8px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--wash-2);
   overflow: hidden;
   flex: none;
 }
@@ -914,6 +927,39 @@ body {
   position: absolute;
   left: 0;
   right: 0;
+}
+
+.k-app[data-theme="light"] {
+  --ink-0: #f6f7f9;
+  --ink-1: #ffffff;
+  --ink-2: #f1f3f6;
+  --ink-3: #e8eaee;
+  --line: rgba(16, 19, 26, 0.09);
+  --line-strong: rgba(16, 19, 26, 0.17);
+  --text-0: #10131a;
+  --text-1: #3c4350;
+  --text-2: #666d7a;
+  --text-3: #7b8290;
+  --acc: #0b8fa8;
+  --acc-2: #2f6bdc;
+  --warn: #9a6200;
+  --bad: #c22a3a;
+  --good: #137a46;
+  --wash-1: rgba(16, 19, 26, 0.035);
+  --wash-2: rgba(16, 19, 26, 0.06);
+  --track: rgba(16, 19, 26, 0.07);
+}
+
+.k-app[data-theme="light"] [data-k="music"] {
+  --k: #6d4fd0;
+}
+
+.k-app[data-theme="light"] .k-scrim {
+  background: rgba(240, 242, 246, 0.72);
+}
+
+.k-app[data-theme="light"] .k-sheet {
+  box-shadow: 0 24px 60px rgba(16, 19, 26, 0.18);
 }
 
 /* ---------- overlays ---------- */
@@ -992,7 +1038,7 @@ body {
 
 .k-tab[data-on="true"] {
   color: var(--text-0);
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--wash-2);
   font-weight: 600;
 }
 
@@ -1035,14 +1081,14 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--line-strong);
   border-radius: 9px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.26);
   background-clip: padding-box;
 }
 
