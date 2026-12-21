@@ -415,7 +415,6 @@ export default function MainView(p: Props) {
         </div>
         {finished.length > 0 && (
           <button className="pu-clear" onClick={p.onClearFinished} title="Takes them off the list. The files stay on disk.">
-            <IconSweep />
             Clear {finished.length} finished
           </button>
         )}
@@ -1030,7 +1029,6 @@ const IconRetry = () => <Svg><path d="M20 11a8 8 0 1 0-2.3 5.7" /><path d="M20 4
 const IconFolder = () => <Svg><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z" /></Svg>;
 const IconStack = () => <Svg><path d="m12 3.5 8.5 4.5-8.5 4.5L3.5 8Z" /><path d="m3.5 12 8.5 4.5 8.5-4.5" /><path d="m3.5 16 8.5 4.5 8.5-4.5" /></Svg>;
 const IconSort = () => <Svg><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5" /><path d="M14 6h7M14 11h5M14 16h3" /></Svg>;
-const IconSweep = () => <Svg><path d="M5 20h14" /><path d="M8 16 16 4" /><path d="m6 17 3.5-5.5L13 14l-2.5 3" /></Svg>;
 const IconPlus = () => <Svg><path d="M12 5v14M5 12h14" /></Svg>;
 const IconX = () => <Svg><path d="M6 6l12 12M18 6 6 18" /></Svg>;
 const IconRoute = () => <Svg><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="6" r="2.5" /><path d="M8.5 18H14a4 4 0 0 0 0-8H9.5a3.5 3.5 0 0 1 0-7H16" /></Svg>;

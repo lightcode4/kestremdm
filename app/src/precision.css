@@ -483,18 +483,20 @@
 .pu-queue .pu-link {
   margin: 4px 0 0 -4px;
 }
+/* A text row, on the block's left edge. It carried a broom whose head was
+   three short strokes: at 16px the whole thing read as a pencil over a line,
+   and the 7px gap after it put this row's words 17px right of every other
+   row in the rail (measured: 40px against 23px). "Clear 46 finished" says
+   what it does without a picture. */
 .pu-clear {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
   height: 28px;
-  padding: 0 8px;
-  margin-left: -8px;
+  padding: 0 6px;
   border: 1px solid transparent;
   border-radius: var(--pu-r-sm);
   background: transparent;
   color: var(--pu-text-2);
   font-size: 12px;
+  text-align: left;
 }
 .pu-clear:hover {
   color: var(--pu-text);
