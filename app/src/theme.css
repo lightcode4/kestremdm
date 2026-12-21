@@ -435,7 +435,10 @@ body {
 .k-strip span {
   flex-basis: 0;
   border-radius: 2px;
-  background: var(--k);
+  /* One tone. Seven category colours with no legend to read them by was a
+     rainbow, not data; the bar says how the library splits, the list says into
+     what. The type you filtered to stays solid, the rest recede. */
+  background: var(--text-3);
   transition: opacity 0.15s;
 }
 .k-strip span[data-dim] {
@@ -685,9 +688,13 @@ body {
 /* segmented progress: one track, the segment seams fall away */
 .k-bar {
   display: flex;
-  gap: 0;
-  height: 3px;
-  margin-bottom: 9px;
+  /* 1px between ticks: at gap 0 a 64-segment row painted one unbroken rule
+     across the row and read as a divider. */
+  gap: 1px;
+  /* 2px, not 3: a finished row's bar is texture, not a rule. At 3px in --text-3
+     it read as a divider across the row. */
+  height: 2px;
+  margin-bottom: 10px;
 }
 
 .k-bar[data-quiet="true"] {
@@ -711,7 +718,8 @@ body {
 }
 
 .k-bar__fill[data-s="done"] {
-  background: var(--text-3);
+  /* quiet: only what is moving gets weight */
+  background: color-mix(in srgb, var(--text-3) 55%, transparent);
 }
 
 .k-bar__fill[data-s="stolen"] {
