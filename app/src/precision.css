@@ -24,6 +24,9 @@
   --pu-track: rgba(255, 255, 255, 0.07);
   --pu-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 8px 24px -12px rgba(0, 0, 0, 0.6);
   --pu-wash: radial-gradient(1100px 280px at 50% -120px, rgba(31, 214, 242, 0.07), transparent 70%);
+  /* same radius scale as theme.css: sm = chips/icon buttons, md = controls + rows */
+  --pu-r-sm: 6px;
+  --pu-r-md: 8px;
   color-scheme: dark;
 }
 
@@ -107,9 +110,9 @@
   letter-spacing: -0.01em;
 }
 .pu-brand img {
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
+  /* Height only: the mark is 788x1113, so width:18px here squashed it square. */
+  height: 20px;
+  width: auto;
 }
 
 .pu-command {
@@ -118,7 +121,7 @@
   gap: 9px;
   height: 34px;
   padding: 0 8px 0 11px;
-  border-radius: 8px;
+  border-radius: var(--pu-r-md);
   background: var(--pu-bg-2);
   box-shadow: var(--pu-shadow);
   border: 1px solid var(--pu-line);
@@ -178,7 +181,7 @@
   gap: 6px;
   height: 28px;
   border: 1px solid var(--pu-line);
-  border-radius: 7px;
+  border-radius: var(--pu-r-sm);
   background: transparent;
   color: var(--pu-text-2);
   white-space: nowrap;
@@ -192,7 +195,7 @@
   height: 28px;
   padding: 0 6px 0 8px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--pu-r-sm);
   background: linear-gradient(180deg, color-mix(in srgb, var(--pu-acc) 92%, white), var(--pu-acc));
   color: #04161a;
   font-size: 12px;
@@ -317,7 +320,7 @@
   height: 30px;
   padding: 0 6px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--pu-r-sm);
   background: transparent;
   color: var(--pu-text-2);
   text-align: left;
@@ -394,7 +397,7 @@
   height: 22px;
   padding: 0 2px 0 6px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--pu-r-sm);
   background: transparent;
   color: var(--pu-text-2);
   font-size: 11px;
@@ -407,7 +410,7 @@
   position: relative;
   width: 24px;
   height: 14px;
-  border-radius: 7px;
+  border-radius: var(--pu-r-sm);
   background: var(--pu-track);
   box-shadow: inset 0 0 0 1px var(--pu-line-2);
   transition: background 120ms;
@@ -444,7 +447,7 @@
   height: 28px;
   padding: 0 8px;
   border: 1px dashed var(--pu-line-2);
-  border-radius: 7px;
+  border-radius: var(--pu-r-sm);
   background: transparent;
   color: var(--pu-text-2);
   font-size: 12px;
@@ -503,7 +506,7 @@
   height: 28px;
   padding: 0 4px 0 8px;
   border: 1px solid var(--pu-line);
-  border-radius: 7px;
+  border-radius: var(--pu-r-sm);
   color: var(--pu-text-2);
 }
 .pu-sort:hover {
@@ -634,7 +637,7 @@
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--pu-line);
-  border-radius: 8px;
+  border-radius: var(--pu-r-md);
 }
 .pu-tabs button {
   display: inline-flex;
@@ -643,7 +646,7 @@
   height: 24px;
   padding: 0 10px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--pu-r-sm);
   background: transparent;
   color: var(--pu-text-2);
   font-size: 12px;
@@ -678,13 +681,33 @@
   gap: 12px;
   min-height: 56px;
   padding: 8px;
-  border-radius: 8px;
+  border-radius: var(--pu-r-md);
   scroll-margin-top: 40px; /* keyboard scrolling clears the sticky day heading */
   cursor: default;
   user-select: none;
 }
 .pu-row:hover {
   background: var(--pu-hover);
+}
+/* rows that arrive together (first paint, a filter, a new day) come in one after another */
+.pu-row {
+  animation: pu-row-in 300ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  animation-delay: calc(var(--k, 0) * 22ms);
+}
+.pu-day {
+  animation: pu-row-in 260ms ease-out both;
+}
+@keyframes pu-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pu-row,
+  .pu-day {
+    animation: none;
+  }
 }
 .pu-row[aria-selected="true"] {
   background: var(--pu-select);
@@ -695,7 +718,7 @@
   place-items: center;
   width: 30px;
   height: 30px;
-  border-radius: 7px;
+  border-radius: var(--pu-r-sm);
   border: 1px solid var(--pu-line);
   background: linear-gradient(180deg, var(--pu-raised), var(--pu-bg-2));
   color: var(--pu-text-2);
@@ -760,7 +783,7 @@
   width: 26px;
   height: 26px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--pu-r-sm);
   background: transparent;
   color: var(--pu-text-2);
 }
@@ -1033,11 +1056,7 @@
 
 /* ==========================================================================
    Dialogs, toasts and the command palette, shared by both views.
-   They are written against Tailwind's zinc / cyan / amber / rose scale, so
-   the layer re-points that scale at the Precision palette: every utility in
-   them, opacity variants included, follows the theme without being
-   rewritten one by one. The telemetry system's own variables are re-pointed
-   the same way for the few k-* classes they use.
+   The layer carries the theme tokens; dialogs.css draws the surfaces.
    ========================================================================== */
 
 .pu-layer {
@@ -1053,33 +1072,6 @@
   --pu-text-2: #9198a3;
   --pu-scrim: rgba(5, 6, 8, 0.6);
   --pu-sheet-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
-
-  --color-zinc-950: var(--pu-well);
-  --color-zinc-900: #181a1f;
-  --color-zinc-800: #26282e;
-  --color-zinc-700: #34373e;
-  --color-zinc-600: #4b4f58;
-  --color-zinc-500: #7a808b;
-  --color-zinc-400: #9198a3;
-  --color-zinc-300: #b9bec6;
-  --color-zinc-200: #d9dce1;
-  --color-zinc-100: #ebedf0;
-  --color-white: #ffffff;
-  --color-cyan-300: var(--pu-acc-ink);
-  --color-cyan-400: var(--pu-acc);
-  --color-amber-300: #f7c063;
-  --color-amber-400: #f5b14c;
-  --color-rose-100: #ffdada;
-  --color-rose-400: #ff6b6b;
-  --color-rose-950: #2a1215;
-  --color-emerald-400: #4ade80;
-
-  --ink-1: var(--pu-sheet);
-  --line: var(--pu-line);
-  --line-strong: var(--pu-line-2);
-  --text-0: var(--pu-text);
-  --text-1: var(--pu-text-2);
-  --acc: var(--pu-acc);
 
   color: var(--pu-text);
   font-family: var(--sans);
@@ -1100,225 +1092,5 @@
   --pu-scrim: rgba(24, 28, 36, 0.28);
   --pu-sheet-shadow: 0 24px 64px -18px rgba(15, 18, 24, 0.28), 0 0 0 1px rgba(15, 18, 24, 0.04);
 
-  --color-zinc-900: #ffffff;
-  --color-zinc-800: #e4e6ea;
-  --color-zinc-700: #d3d6db;
-  --color-zinc-600: #b3b8c0;
-  --color-zinc-500: #6b7280; /* 4.8:1 on white */
-  --color-zinc-400: #5a616c;
-  --color-zinc-300: #3d434c;
-  --color-zinc-200: #1f242b;
-  --color-zinc-100: #0e1116;
-  --color-white: #0e1116;
-  --color-cyan-300: var(--pu-acc-ink);
-  --color-cyan-400: var(--pu-acc-ink);
-  --color-amber-300: #a85b06;
-  --color-amber-400: #b45309;
-  --color-rose-100: #7f1d1d;
-  --color-rose-400: #c62828;
-  --color-rose-950: #fdeeee;
-  --color-emerald-400: #15803d;
   color-scheme: light;
-}
-
-/* ---------- type: plain words, monospace only for things you'd copy ---------- */
-
-.pu-layer .font-mono {
-  font-family: var(--sans);
-  letter-spacing: -0.003em;
-}
-.pu-layer :is(input, textarea).font-mono,
-.pu-layer .font-mono :is(input, textarea) {
-  font-family: var(--mono);
-  letter-spacing: 0;
-}
-.pu-layer .text-xs {
-  font-size: 12.5px;
-}
-.pu-layer .pu-section-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--pu-text);
-}
-
-/* ---------- surfaces ---------- */
-
-.pu-layer .k-scrim {
-  background: var(--pu-scrim);
-  backdrop-filter: blur(6px) saturate(120%);
-  animation: pu-fade 90ms ease-out;
-}
-.pu-layer .k-sheet {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  border-radius: 12px;
-  border: 1px solid var(--pu-line-2);
-  background: linear-gradient(180deg, color-mix(in oklab, var(--pu-acc) 3%, var(--pu-sheet)), var(--pu-sheet) 120px);
-  box-shadow: var(--pu-sheet-shadow);
-  animation: pu-rise 120ms cubic-bezier(0.2, 0.9, 0.3, 1);
-  padding: 18px !important;
-}
-.pu-layer .k-sheet > :first-child {
-  border-bottom-color: var(--pu-line) !important;
-}
-@keyframes pu-fade {
-  from { opacity: 0; }
-}
-@keyframes pu-rise {
-  from { opacity: 0; transform: translateY(6px); }
-}
-
-/* the palette is a launcher: flush field on top, list below */
-.pu-layer .k-sheet:has(.pu-palette-input) {
-  padding: 0 !important;
-  gap: 0;
-  overflow: hidden;
-}
-.pu-palette-input {
-  width: 100%;
-  height: 48px;
-  padding: 0 16px;
-  border: 0;
-  border-bottom: 1px solid var(--pu-line);
-  background: transparent;
-  color: var(--pu-text);
-  font: 14px var(--sans);
-  outline: none;
-}
-.pu-palette-input::placeholder {
-  color: var(--color-zinc-500);
-}
-
-/* ---------- tabs, buttons, keycaps ---------- */
-
-.pu-layer .k-tabs {
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--pu-line);
-  border-radius: 8px;
-  background: transparent;
-}
-.pu-layer .k-tab {
-  height: 26px;
-  padding: 0 11px;
-  border-radius: 6px;
-  font: 500 12px var(--sans);
-  letter-spacing: 0;
-  text-transform: none;
-  color: var(--pu-text-2);
-  background: transparent;
-  box-shadow: none;
-}
-.pu-layer .k-tab:hover {
-  color: var(--pu-text);
-}
-.pu-layer .k-tab[data-on="true"] {
-  color: var(--pu-text);
-  background: var(--pu-line);
-  box-shadow: 0 0 0 1px var(--pu-line) inset;
-}
-
-.pu-layer .k-btn {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 7px;
-  border: 1px solid var(--pu-line-2);
-  background: transparent;
-  color: var(--pu-text);
-  font: 500 12.5px var(--sans);
-  letter-spacing: 0;
-  text-transform: none;
-  box-shadow: none;
-}
-.pu-layer .k-btn:hover {
-  background: var(--pu-line);
-}
-.pu-layer .k-btn--accent {
-  border-color: transparent;
-  background: var(--pu-acc);
-  color: var(--pu-on-acc);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.18) inset, 0 4px 14px -6px var(--pu-acc);
-}
-.pu-layer[data-theme="light"] .k-btn--accent {
-  background: var(--pu-acc-ink);
-}
-.pu-layer .k-btn--accent:hover {
-  background: var(--pu-acc);
-  filter: brightness(1.08);
-}
-
-.pu-esc {
-  border: 0;
-  padding: 0;
-  background: none;
-  cursor: pointer;
-}
-.pu-layer kbd {
-  display: inline-grid;
-  place-items: center;
-  min-width: 18px;
-  height: 20px;
-  padding: 0 6px;
-  border: 1px solid var(--pu-line-2);
-  border-bottom-width: 1.5px;
-  border-radius: 5px;
-  font: 500 11px/1 var(--sans);
-  color: var(--pu-text-2);
-  background: var(--pu-well);
-}
-.pu-esc:hover kbd {
-  color: var(--pu-text);
-}
-
-/* ---------- fields ---------- */
-
-.pu-layer :is(input:not([type="checkbox"]), select, textarea) {
-  border-radius: 7px !important;
-  color: var(--pu-text);
-  transition: border-color 100ms, box-shadow 100ms;
-}
-.pu-layer :is(input:not([type="checkbox"]):not(.pu-palette-input), select) {
-  min-height: 30px;
-}
-.pu-layer :is(input:not([type="checkbox"]):not(.pu-palette-input), select, textarea):focus {
-  outline: none;
-  border-color: var(--pu-acc) !important;
-  box-shadow: 0 0 0 3px var(--pu-acc-soft);
-}
-.pu-layer :is(input, textarea)::placeholder {
-  color: var(--color-zinc-500);
-  opacity: 1;
-}
-.pu-layer input[type="checkbox"] {
-  accent-color: var(--pu-acc);
-  width: 14px;
-  height: 14px;
-}
-.pu-layer :focus-visible {
-  outline: 1.5px solid var(--pu-acc);
-  outline-offset: 1px;
-}
-
-/* ---------- toasts ---------- */
-
-.pu-layer .fixed.rounded-lg {
-  border-radius: 10px;
-  box-shadow: var(--pu-sheet-shadow);
-  padding: 10px 12px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .pu-layer * {
-    animation: none !important;
-    transition: none !important;
-  }
-}
-
-/* names are words, not values */
-.pu-layer input.pu-sans {
-  font-family: var(--sans);
-}
-.pu-palette-input:focus-visible {
-  outline: none;
 }
