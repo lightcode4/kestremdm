@@ -2002,7 +2002,7 @@ export default function App() {
                 <div className="flex gap-3">
                   {/* One strip mapped to byte offset: top = byte 0, bottom = end of file */}
                   <div
-                    className="k-segmap h-52"
+                    className="k-segmap"
                     role="img"
                     aria-label="File map by byte offset"
                     title="Whole file, top = start, bottom = end"
@@ -2027,7 +2027,7 @@ export default function App() {
                   </div>
                   <div className="k-seglist flex-1 min-w-0">
                     <div
-                      className="grid grid-cols-[20px_58px_minmax(0,1fr)_42px_16px] gap-2 text-[9.5px] uppercase tracking-wider pb-1 sticky top-0"
+                      className="k-seghead grid grid-cols-[20px_58px_minmax(0,1fr)_42px_16px] gap-2 text-[9.5px] uppercase tracking-wider pb-1 sticky top-0"
                       style={{ color: 'var(--text-3)', background: 'var(--ink-0)' }}
                     >
                       <span>#</span>

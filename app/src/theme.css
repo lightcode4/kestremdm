@@ -978,11 +978,21 @@ body {
 }
 
 .k-seglist {
-  max-height: 208px;
+  /* Was max-height: 208px with rows sized by whatever line-height the mono
+     face produced (about 19.2px here), so the box ended a few pixels into a
+     row and sheared the digits of the last one. Height is now the header plus
+     nine rows of exactly 20px, so at rest the edge always falls in a gap. */
+  max-height: 200px;
   overflow-y: auto;
   font-family: var(--mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+
+.k-seghead {
+  height: 20px;
+  padding-bottom: 0;
+  align-items: center;
 }
 
 .k-segrow {
@@ -990,6 +1000,9 @@ body {
   grid-template-columns: 20px 58px minmax(0, 1fr) 42px 16px;
   gap: 8px;
   align-items: center;
+  box-sizing: border-box;
+  height: 20px;
+  line-height: 14px;
   padding: 3px 0;
   color: var(--text-1);
 }
@@ -1025,6 +1038,8 @@ body {
 
 .k-segmap {
   position: relative;
+  /* matches the list's 200px so the two columns end on the same line */
+  height: 200px;
   width: 8px;
   border-radius: 4px;
   background: var(--wash-2);
