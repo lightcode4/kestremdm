@@ -24,10 +24,9 @@
   --good: #57e39b;
   /* one radius scale, shared with precision.css:
      sm = chips/kbd/icon buttons, md = controls + rows, lg = cards/sheets */
-  --r-sm: 6px;
-  --r-md: 8px;
-  --r-lg: 12px;
-  --r: var(--r-lg);
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Roboto Mono", Menlo, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
 }
@@ -92,14 +91,14 @@ body {
 }
 
 .k-brand b {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 650;
   letter-spacing: -0.015em;
 }
 
 .k-brand span {
   font-family: var(--sans);
-  font-size: 10.5px;
+  font-size: 11px;
   letter-spacing: 0;
   color: var(--text-3);
 }
@@ -140,13 +139,14 @@ body {
 }
 
 .k-search kbd {
+  /* matches .pu kbd: an outline, no fill */
   font-family: var(--mono);
   font-size: 10px;
+  line-height: 1;
   color: var(--text-2);
-  border: 1px solid var(--line);
-  background: var(--wash-1);
+  border: 1px solid var(--line-strong);
   border-radius: var(--r-sm);
-  padding: 1px 5px;
+  padding: 2px 5px;
 }
 
 .k-btn {
@@ -285,7 +285,7 @@ body {
   top: 7px;
   right: 12px;
   font-family: var(--sans);
-  font-size: 10.5px;
+  font-size: 11px;
   letter-spacing: 0;
   color: var(--text-3);
 }
@@ -453,7 +453,7 @@ body {
 }
 .k-filter__size {
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 10px;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -597,7 +597,7 @@ body {
 }
 
 .k-row__name {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 550;
   letter-spacing: -0.005em;
   white-space: nowrap;
@@ -620,7 +620,7 @@ body {
 
 .k-row__speed {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text-0);
 }
@@ -741,7 +741,7 @@ body {
   justify-content: space-between;
   gap: 12px;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
@@ -802,7 +802,7 @@ body {
 }
 
 .k-insp__title {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 1.35;
@@ -812,7 +812,7 @@ body {
 
 .k-insp__host {
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-2);
   margin-top: 4px;
 }
@@ -835,7 +835,7 @@ body {
 .k-pill {
   /* Same call as the badges: state is a colour, not a lozenge. */
   font-family: var(--sans);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0;
   padding: 0;
@@ -861,14 +861,14 @@ body {
   grid-template-columns: 88px minmax(0, 1fr);
   gap: 6px 10px;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   align-items: baseline;
 }
 
 .k-kv dt {
   color: var(--text-3);
   letter-spacing: 0;
-  font-size: 10.5px;
+  font-size: 11px;
 }
 
 .k-kv dd {
@@ -882,7 +882,7 @@ body {
   max-height: 208px;
   overflow-y: auto;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -902,7 +902,7 @@ body {
 
 .k-segrow__bar {
   height: 3px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--wash-2);
   overflow: hidden;
 }
@@ -910,7 +910,7 @@ body {
 .k-segrow__bar i {
   display: block;
   height: 100%;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--text-2);
 }
 
@@ -978,7 +978,7 @@ body {
 
 .k-sheet {
   width: 100%;
-  border-radius: 10px;
+  border-radius: 8px;
   border: 1px solid var(--line-strong);
   background: var(--ink-1);
   box-shadow: 0 32px 90px rgba(0, 0, 0, 0.7);
@@ -1026,7 +1026,7 @@ body {
   background: transparent;
   color: var(--text-2);
   font-family: var(--sans);
-  font-size: 11.5px;
+  font-size: 12px;
   letter-spacing: 0;
   cursor: pointer;
   transition: color 0.15s, background 0.15s;
@@ -1050,7 +1050,7 @@ body {
   background: rgba(0, 0, 0, 0.4);
   color: var(--text-0);
   font-family: var(--sans);
-  font-size: 12.5px;
+  font-size: 13px;
   outline: 0;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
@@ -1082,7 +1082,7 @@ body {
 
 ::-webkit-scrollbar-thumb {
   background: var(--line-strong);
-  border-radius: 9px;
+  border-radius: 8px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }

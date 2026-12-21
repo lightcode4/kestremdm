@@ -31,7 +31,7 @@
   width: 236px;
   padding: 6px;
   border: 1px solid var(--pu-line-2);
-  border-radius: 10px;
+  border-radius: var(--pu-r-lg);
   background: var(--pu-bg-2);
   box-shadow: var(--pu-shadow), 0 18px 40px -18px rgba(0, 0, 0, 0.55);
   text-align: left;
@@ -45,11 +45,10 @@
 }
 
 .pu-routemenu-head {
-  padding: 4px 8px 6px;
+  padding: 6px 8px 4px;
   color: var(--pu-text-3);
-  font-size: 10px;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0;
 }
 
 .pu-routemenu > button {
@@ -92,30 +91,36 @@
 .pu-routemenu-custom input {
   flex: 1;
   min-width: 0;
-  height: 26px;
-  padding: 0 7px;
-  border: 1px solid var(--pu-line-2);
-  border-radius: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-md);
   background: var(--pu-bg);
   color: var(--pu-text);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .pu-routemenu-custom input:focus {
   outline: none;
-  border-color: var(--pu-text-3);
+  border-color: var(--pu-line-2);
+  background: var(--pu-raised);
 }
 
 .pu-routemenu-custom button {
-  height: 26px;
-  padding: 0 9px;
-  border: 1px solid var(--pu-line-2);
-  border-radius: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-md);
   background: transparent;
   color: var(--pu-text);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.pu-routemenu-custom button:hover:not(:disabled) {
+  background: var(--pu-select);
 }
 
 .pu-routemenu-custom button:disabled {
@@ -125,7 +130,7 @@
 .pu-routemenu-note {
   margin: 4px 4px 2px;
   color: var(--pu-text-3);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.35;
 }
 
@@ -147,12 +152,18 @@
   min-width: 0;
 }
 
+/* The cap field right-aligns its number because "MB/s" sits at the end of it.
+   A proxy address is text and reads from the left. */
+.st-proxy-row .st-cap input {
+  text-align: left;
+}
+
 .st-route-test {
   flex: none;
   min-width: 58px;
   padding: 0 12px;
   border: 1px solid var(--pu-line-2);
-  border-radius: 6px;
+  border-radius: var(--pu-r-md);
   background: transparent;
   color: var(--pu-text);
   font: inherit;
@@ -170,7 +181,7 @@
 
 .st-route-result {
   margin-top: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.45;
   color: var(--pu-text-2);
 }
@@ -182,7 +193,7 @@
 
 /* A failure is the one thing here that must not look like ordinary text. */
 .st-route-result:not([data-ok]) b {
-  color: #e5534b;
+  color: var(--pu-bad);
 }
 
 .st-route-where {
@@ -206,13 +217,13 @@
 .pu-routemenu .pu-routemenu-testbtn {
   display: block;
   width: 100%;
-  height: 26px;
-  border: 1px solid var(--pu-line-2);
-  border-radius: 6px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-md);
   background: transparent;
   color: var(--pu-text-2);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .pu-routemenu-testbtn:hover:not(:disabled) {
@@ -235,7 +246,7 @@
 }
 
 .pu-routetest:not([data-ok]) {
-  color: #e5534b;
+  color: var(--pu-bad);
 }
 
 .pu-routetest-where {

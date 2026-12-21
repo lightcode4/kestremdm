@@ -272,10 +272,6 @@ export default function MainView(p: Props) {
         </div>
 
         <div className="pu-actions">
-          <button className="pu-add" onClick={() => p.onOpenAdd()} title="Add downloads: links, batches, torrents, page scans (⌘N)">
-            <IconPlus />
-            Add
-          </button>
           {p.snapshot.speedLimitBps !== null && (
             <button
               className="pu-chip"
@@ -307,6 +303,10 @@ export default function MainView(p: Props) {
           <button className="pu-switch" onClick={() => p.onOpenTelemetry()} title="Telemetry view (⌘2)">
             <IconPulse />
             Telemetry
+          </button>
+          <button className="pu-add" onClick={() => p.onOpenAdd()} title="Add downloads: links, batches, torrents, page scans (⌘N)">
+            <IconPlus />
+            Add
           </button>
         </div>
       </header>
@@ -527,10 +527,17 @@ export default function MainView(p: Props) {
           <i />
           {bridge.text}
         </span>
+        {/* Each pair is one unit. Run together as a sentence the legend read as
+            "Space pause⇧Space all", which is not a sentence anyone can parse. */}
         <span className="pu-keys" aria-hidden="true">
-          <kbd>↑</kbd><kbd>↓</kbd> select <kbd>Space</kbd> pause <kbd>⇧Space</kbd> all <kbd>↵</kbd> open{' '}
-          <kbd>⌫</kbd> remove{' '}
-          <kbd>I</kbd> inspect <kbd>H</kbd> hold <kbd>⌘K</kbd> commands
+          <span><kbd>↑</kbd><kbd>↓</kbd> select</span>
+          <span><kbd>Space</kbd> pause</span>
+          <span><kbd>⇧Space</kbd> pause all</span>
+          <span><kbd>↵</kbd> open</span>
+          <span><kbd>⌫</kbd> remove</span>
+          <span><kbd>I</kbd> inspect</span>
+          <span><kbd>H</kbd> hold</span>
+          <span><kbd>⌘K</kbd> commands</span>
         </span>
       </footer>
     </div>
