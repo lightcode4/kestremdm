@@ -12,10 +12,8 @@
   /* Sits directly above the queue block, which is pinned to the rail's foot. */
   margin: auto 0 0;
   white-space: nowrap;
-  padding: 10px 12px 11px;
-  border: 1px solid var(--pu-line, rgba(255, 255, 255, 0.08));
-  border-radius: 10px;
-  background: var(--pu-raise, rgba(255, 255, 255, 0.02));
+  padding: 12px 6px 2px;
+  border-top: 1px solid var(--pu-line, rgba(255, 255, 255, 0.08));
 }
 
 .pu-disk .pu-rail-label {

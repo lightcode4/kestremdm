@@ -6,7 +6,10 @@ export function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(i >= 2 ? 2 : 0)} ${units[i]}`;
+  const v = bytes / Math.pow(1024, i);
+  // "256.00 MB" reads like a debug dump; drop the padding but keep the detail.
+  const n = i >= 2 ? v.toFixed(2).replace(/\.?0+$/, '') : String(Math.round(v));
+  return `${n} ${units[i]}`;
 }
 
 export function formatSpeed(bps: number): string {

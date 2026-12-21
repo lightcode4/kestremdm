@@ -275,7 +275,6 @@ export default function MainView(p: Props) {
           <button className="pu-add" onClick={() => p.onOpenAdd()} title="Add downloads: links, batches, torrents, page scans (⌘N)">
             <IconPlus />
             Add
-            <kbd>⌘N</kbd>
           </button>
           {p.snapshot.speedLimitBps !== null && (
             <button
@@ -308,7 +307,6 @@ export default function MainView(p: Props) {
           <button className="pu-switch" onClick={() => p.onOpenTelemetry()} title="Telemetry view (⌘2)">
             <IconPulse />
             Telemetry
-            <kbd>⌘2</kbd>
           </button>
         </div>
       </header>

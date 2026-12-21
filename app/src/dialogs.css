@@ -17,8 +17,8 @@
   /* one radius scale: sm = chips/kbd, md = controls, lg = rows, xl = sheets */
   --pu-r-sm: 6px;
   --pu-r-md: 8px;
-  --pu-r-lg: 12px;
-  --pu-r-xl: 14px;
+  --pu-r-lg: 6px;
+  --pu-r-xl: 8px;
 }
 .pu-layer[data-theme="light"] {
   --pu-text-3: #a2a8b1;
@@ -56,24 +56,12 @@
   flex-direction: column;
   border-radius: var(--pu-r-xl);
   border: 1px solid var(--pu-line-2);
-  background:
-    radial-gradient(120% 50% at 50% -12%, color-mix(in oklab, var(--pu-acc) 8%, transparent), transparent 70%),
-    var(--pu-sheet);
+  background: var(--pu-sheet);
   box-shadow: var(--pu-sheet-shadow);
   color: var(--pu-text);
   font: 13px/1.45 var(--sans);
   overflow: hidden;
   animation: dl-rise 240ms var(--pu-ease);
-}
-/* a hairline of accent across the top edge */
-.dl-sheet::before {
-  content: "";
-  position: absolute;
-  inset: 0 12% auto;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--pu-acc), transparent);
-  opacity: 0.65;
-  pointer-events: none;
 }
 /* The add flow is the widest of the sheets: one URL field, a batch box that
    takes a pasted list, and a scanned page's file list all live in it. */
@@ -229,16 +217,16 @@
 .dl-btn[data-primary] {
   min-width: 124px;
   border-color: transparent;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--pu-acc) 86%, white), var(--pu-acc));
+  background: var(--pu-acc);
   color: var(--pu-on-acc);
   font-weight: 600;
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 8px 22px -10px var(--pu-acc);
 }
 .pu-layer[data-theme="light"] .dl-btn[data-primary] {
-  background: linear-gradient(180deg, #0aa3c2, var(--pu-acc-ink));
+  background: var(--pu-acc-ink);
 }
 .dl-btn[data-primary]:hover:not(:disabled) {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--pu-acc) 86%, white), var(--pu-acc));
+  background: var(--pu-acc);
   filter: brightness(1.08);
 }
 .dl-btn[data-icon] {
@@ -346,8 +334,7 @@
   padding: 0 9px;
   border-radius: var(--pu-r-md);
   font: 650 10.5px var(--sans);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  letter-spacing: 0;
   color: var(--pu-text-2);
   background: var(--pu-line);
   transition: color 180ms, background 180ms;
@@ -646,9 +633,8 @@
   padding: 2px 6px;
   border-radius: var(--pu-r-sm);
   background: var(--pu-line);
-  font: 600 10px var(--mono);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font: 500 10.5px var(--mono);
+  letter-spacing: 0;
   color: var(--pu-text-2);
 }
 .dl-empty {
@@ -730,7 +716,7 @@
   min-width: 0;
   margin-right: 0;
   border-radius: 1.5px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--pu-acc) 80%, white), var(--pu-acc));
+  background: var(--pu-acc);
   opacity: 0;
   transition:
     flex-grow 380ms var(--pu-ease),
@@ -817,7 +803,7 @@
   background: var(--pu-line-2);
 }
 .ui-hours__cells span[data-on] {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--pu-acc) 80%, white), var(--pu-acc));
+  background: var(--pu-acc);
   box-shadow: 0 0 10px -3px var(--pu-acc);
 }
 .ui-hours[data-any] .ui-hours__cells span {
