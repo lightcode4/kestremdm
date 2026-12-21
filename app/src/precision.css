@@ -583,7 +583,10 @@
 .pu-sub {
   display: grid;
   grid-template-columns: max-content minmax(120px, 1fr) max-content;
-  align-items: end;
+  /* Baselines, not box bottoms: the filter chips are 28px boxes with centred
+     12px text, so aligning their bottom edge to this line's raised the whole
+     chip row 5.5px above "Idle · 46 done" (measured 238 against 249 at 2x). */
+  align-items: baseline;
   gap: 20px;
   padding: 18px 20px 12px;
 }
