@@ -4,7 +4,47 @@ Version numbers describe what shipped in the installer, not what is in the
 working tree. Every claim below was measured by something in `bench/`; where a
 number is missing, it is because nobody measured it.
 
+## 0.4.2 — 2026-12-21
+
+0.4.1 was supposed to be the release that put the new mark in the Windows
+installer. It did not. The 0.4.1 `KestremDM_0.4.1_x64-setup.exe` contained seven
+icon frames at 16/32/48 in 4/8/32bpp — none of them ours, and none of them
+matching each other's sizes either. The same seven frames appear byte-for-byte in
+0.3.0, 0.4.0 and 0.4.1, which is the tell: a constant, not a build input.
+
+### Cause
+
+The frames are `Contrib/Graphics/Icons/modern-install.ico`, NSIS's MUI default.
+All seven `RT_ICON` blobs in the installer are md5-identical to that file's
+entries, so the installer never received an icon at all: `bundle.icon` lists
+`icons/icon.ico`, but the NSIS installer reads
+`bundle.windows.nsis.installerIcon`, and that was unset. Nothing in the repo
+could show this — only the compiled `.exe` could.
+
+### Fix
+
+- `bundle.windows.nsis.installerIcon` and `uninstallerIcon` now point at
+  `icons/icon.ico`, and `bundle.windows.iconPath` pins the app binary's icon to
+  the same file instead of relying on a default.
+- `tools/check_exe_icon.py` extracts every `RT_ICON` frame from a `.exe` and
+  compares it against a reference `.ico`, exiting non-zero when nothing matches.
+  Run against the 0.4.1 installer it fails and prints the foreign frames' hashes;
+  its whole purpose is to make "the icon is in the installer" a measurement.
+- The release workflow runs that check on `windows-latest` after bundling and
+  fails the job when it does not pass, so a wrong-icon installer can no longer
+  reach a release unnoticed.
+
+### Not verified
+
+- The icon in the `.msi` (WiX `ARPPRODUCTICON`) was not checked; this release
+  only proves the NSIS path.
+- No Windows machine was used: the installer was inspected as bytes, not launched.
+
 ## 0.4.1 — 2026-12-21
+
+**Superseded by 0.4.2.** This release did not do what it says below: the Windows
+installer still shipped NSIS's default icon. The Mac and extension icons in this
+version are correct; only the Windows installer was wrong. See 0.4.2.
 
 The Windows installer for 0.4.0 was built before the icon rewrite and shipped the
 old mark (no 256×256 frame in its icon group, and its 32×32 differed from the

@@ -117,6 +117,24 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }} ${{ steps.winsign.outputs.flag }} ${{ steps.macsign.outputs.flag }}
 
+      # The v0.4.0 and v0.4.1 installers shipped NSIS's default MUI icon while
+      # the repo listed icons/icon.ico in bundle.icon, and nothing caught it.
+      # Comparing the compiled resource against the file we ship is the only
+      # check that sees what a user actually gets.
+      - name: Verify Windows installer icon
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pefile
+          $exe = Get-ChildItem -Path . -Recurse -Filter '*-setup.exe' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like '*bundle*' } | Select-Object -First 1
+          if (-not $exe) { Write-Error 'no Windows installer found to verify'; exit 1 }
+          python tools/check_exe_icon.py $exe.FullName app/src-tauri/icons/icon.ico
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error 'The installer does not carry the icon in app/src-tauri/icons/icon.ico.'
+            exit 1
+          }
+
       # Publish checksums so a download can be verified independently of the
       # signature. Never blocks a release; it is evidence, not a gate.
       - name: Record artifact checksums
