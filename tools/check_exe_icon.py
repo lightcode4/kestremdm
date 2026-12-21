@@ -56,6 +56,11 @@ def exe_icons(path: str) -> list[tuple[int, int, bytes]]:
         for name in entry.directory.entries:
             for lang in name.directory.entries:
                 blob = pe.get_data(lang.data.struct.OffsetToData, lang.data.struct.Size)
+                if blob[:8] == b"\x89PNG\r\n\x1a\n":
+                    # 256px frames are PNG-compressed; width lives in IHDR.
+                    width = struct.unpack_from(">I", blob, 16)[0]
+                    out.append((width, 32, blob))
+                    continue
                 # BITMAPINFOHEADER: biWidth, biHeight, biBitCount
                 width, _height, _planes, bpp = struct.unpack_from("<iiHH", blob, 4)
                 out.append((width, bpp, blob))

@@ -34,11 +34,24 @@ could show this — only the compiled `.exe` could.
   fails the job when it does not pass, so a wrong-icon installer can no longer
   reach a release unnoticed.
 
+### Verified
+
+- `KestremDM_0.4.2_x64-setup.exe`, 5,233,296 bytes, sha256
+  `5631513c6cb6a260fcb56f034770740b195da15444f3aa9deffa30a273b6e331`: all seven
+  `RT_ICON` frames (16/24/32/48/64/128 DIB, 256 PNG) are byte-identical to
+  `app/src-tauri/icons/icon.ico`. The 0.4.1 installer, run through the same
+  checker, still reports `FAIL` with NSIS's seven frames.
+- The check runs in CI on `windows-latest` after bundling and gated this
+  release: the run went green only because the installer carried our icon.
+
 ### Not verified
 
-- The icon in the `.msi` (WiX `ARPPRODUCTICON`) was not checked; this release
-  only proves the NSIS path.
-- No Windows machine was used: the installer was inspected as bytes, not launched.
+- The icon in the `.msi` (WiX `ARPPRODUCTICON`) was not checked; the WiX schema
+  has no icon key, so it comes from `bundle.icon` by default and was not
+  measured either way. This release only proves the NSIS path.
+- No Windows machine was used: the installer was inspected as bytes, not
+  launched. What the icon looks like in Explorer, the Start Menu and
+  Add/Remove Programs is still unobserved.
 
 ## 0.4.1 — 2026-12-21
 
