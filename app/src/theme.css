@@ -282,8 +282,10 @@ body {
 
 .k-chart__tag {
   position: absolute;
-  top: 7px;
-  right: 12px;
+  /* Sits on the same line as the KPI labels beside it (measured 7px low/short
+     against .k-stat__k at the same padding). */
+  top: 14px;
+  right: 18px;
   font-family: var(--sans);
   font-size: 11px;
   letter-spacing: 0;
