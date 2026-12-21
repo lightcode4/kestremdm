@@ -1717,38 +1717,6 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* One tick per segment, tick width = that segment's progress.
-                      A clean finish has nothing left to show, so the bar goes away. */}
-                  <div
-                    className="k-bar"
-                    data-live={d.status === 'active'}
-                    data-quiet={
-                      d.status === 'completed' &&
-                      !d.segments.some((s) => s.stolen || s.retries > 0)
-                    }
-                  >
-                    {d.segments.map((s) => {
-                      const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
-                      const sp = s.completed
-                        ? 100
-                        : total > 0
-                          ? Math.min(100, (s.downloadedBytes / total) * 100)
-                          : 0;
-                      const state = s.completed
-                        ? 'done'
-                        : s.retries > 0
-                          ? 'retried'
-                          : s.stolen
-                            ? 'stolen'
-                            : 'live';
-                      return (
-                        <span key={s.index} className="k-bar__seg">
-                          <span className="k-bar__fill" data-s={state} style={{ width: `${sp}%` }} />
-                        </span>
-                      );
-                    })}
-                  </div>
-
                   <div className="k-meta">
                     <span className="k-meta__l">
                       {d.host}
@@ -1784,6 +1752,40 @@ export default function App() {
                         </>
                       )}
                     </span>
+                  </div>
+
+                  {/* Segment ticks, one per segment, width = that segment's
+                      progress. Last in the row so the strip is the row's floor:
+                      between the name and the meta line it cut the row in half
+                      and read as a divider. A clean finish has nothing to show,
+                      so it fades to a hairline. */}
+                  <div
+                    className="k-bar"
+                    data-live={d.status === 'active'}
+                    data-quiet={
+                      d.status === 'completed' &&
+                      !d.segments.some((s) => s.stolen || s.retries > 0)
+                    }
+                  >
+                    {d.segments.map((s) => {
+                      const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
+                      const sp = s.completed
+                        ? 100
+                        : total > 0
+                          ? Math.min(100, (s.downloadedBytes / total) * 100)
+                          : 0;
+                      // Stolen and retried outrank done. A finished row whose
+                      // segments were mostly stolen used to be kept out of the
+                      // "quiet" case and then painted uniform grey, so the strip
+                      // appeared for no reason and carried nothing.
+                      const state =
+                        s.retries > 0 ? 'retried' : s.stolen ? 'stolen' : s.completed ? 'done' : 'live';
+                      return (
+                        <span key={s.index} className="k-bar__seg">
+                          <span className="k-bar__fill" data-s={state} style={{ width: `${sp}%` }} />
+                        </span>
+                      );
+                    })}
                   </div>
                 </div>
               );

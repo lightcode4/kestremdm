@@ -763,7 +763,10 @@ body {
   /* 2px, not 3: a finished row's bar is texture, not a rule. At 3px in --text-3
      it read as a divider across the row. */
   height: 2px;
-  margin-bottom: 10px;
+  /* It is the row's last child now, sitting on the row's bottom padding as a
+     floor rail rather than a line above the metadata. */
+  margin-top: 9px;
+  margin-bottom: 1px;
 }
 
 .k-bar[data-quiet="true"] {
