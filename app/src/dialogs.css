@@ -801,11 +801,10 @@
   background: var(--pu-line-2);
 }
 .ui-hours__cells span[data-on] {
-  background: var(--pu-acc);
-  box-shadow: 0 0 10px -3px var(--pu-acc);
+  background: var(--pu-text-2);
 }
 .ui-hours[data-any] .ui-hours__cells span {
-  background: color-mix(in srgb, var(--pu-acc) 26%, transparent);
+  background: var(--pu-line-2);
 }
 .ui-hours__cells span[data-now]::after {
   content: "";
@@ -895,10 +894,9 @@
 }
 .st-h {
   margin: 0;
-  font: 650 10.5px var(--sans);
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--pu-text-2);
+  font: 600 11.5px var(--sans);
+  letter-spacing: 0;
+  color: var(--pu-text-3);
 }
 .st-h-row {
   display: flex;
@@ -932,8 +930,7 @@
   transition: background 200ms, box-shadow 200ms, transform 200ms var(--pu-ease);
 }
 .st-dots i[data-on] {
-  background: var(--pu-acc);
-  box-shadow: 0 0 8px -2px var(--pu-acc);
+  background: var(--pu-text);
 }
 
 .st-cap {
@@ -971,24 +968,24 @@
 .st-presets button,
 .st-any {
   height: 26px;
-  padding: 0 10px;
-  border: 1px solid var(--pu-line-2);
-  border-radius: var(--pu-r-lg);
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-sm);
   background: transparent;
   color: var(--pu-text-2);
   font: 500 12px var(--sans);
   cursor: pointer;
-  transition: color 120ms, border-color 120ms, background 120ms;
+  transition: color 120ms, background 120ms;
 }
 .st-presets button:hover,
 .st-any:hover {
   color: var(--pu-text);
+  background: var(--pu-line);
 }
 .st-presets button[data-on],
 .st-any[aria-pressed="true"] {
   color: var(--pu-text);
-  border-color: var(--pu-line-2);
-  background: var(--pu-line);
+  background: var(--pu-line-2);
 }
 
 .st-hours-pick {
@@ -1192,9 +1189,8 @@
 }
 .pl-group {
   padding: 10px 10px 5px;
-  font: 650 10.5px var(--sans);
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
+  font: 600 11px var(--sans);
+  letter-spacing: 0;
   color: var(--pu-text-3);
 }
 .pl-item {

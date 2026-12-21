@@ -157,7 +157,8 @@ function torrentProxyNote(proxy: string, detected: DetectedProxy | null): string
 }
 
 function segmentColor(s: { completed: boolean; stolen: boolean; retries: number }): string {
-  if (s.completed) return 'bg-emerald-400';
+  // A finished piece is normal, so it is quiet; colour marks the exception.
+  if (s.completed) return 'bg-neutral-500';
   if (s.retries > 0) return 'bg-rose-400';
   if (s.stolen) return 'bg-amber-400';
   return 'bg-cyan-400';
@@ -482,7 +483,9 @@ export default function App() {
     const bottom = 6;
     const maxVal = Math.max(1, ...history) * 1.08;
     const step = w / (history.length - 1);
-    const stroke = snapshot.callMode ? '#f5b14c' : '#38e1d0';
+    // No traffic means no colour: an idle screen should not glow at zero.
+    const live = Math.max(0, ...history) > 0.02;
+    const stroke = snapshot.callMode ? '#f5b14c' : live ? '#38e1d0' : 'rgba(255,255,255,0.2)';
 
     // Baseline grid: four hairlines, no labels — enough to read the shape of a burst.
     ctx.strokeStyle = 'rgba(255,255,255,0.05)';
@@ -500,20 +503,19 @@ export default function App() {
       h - bottom - (v / maxVal) * (h - top - bottom),
     ];
 
-    // Filled area under the curve, fading to nothing at the baseline.
-    const fill = ctx.createLinearGradient(0, 0, 0, h);
-    fill.addColorStop(0, snapshot.callMode ? 'rgba(245,177,76,0.28)' : 'rgba(56,225,208,0.26)');
-    fill.addColorStop(1, 'rgba(56,225,208,0)');
-    ctx.beginPath();
-    ctx.moveTo(0, h);
-    history.forEach((v, i) => {
-      const [x, y] = point(v, i);
-      ctx.lineTo(x, y);
-    });
-    ctx.lineTo(w, h);
-    ctx.closePath();
-    ctx.fillStyle = fill;
-    ctx.fill();
+    // A flat wash under the curve: no gradient, no glow.
+    if (live) {
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      history.forEach((v, i) => {
+        const [x, y] = point(v, i);
+        ctx.lineTo(x, y);
+      });
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fillStyle = snapshot.callMode ? 'rgba(245,177,76,0.1)' : 'rgba(56,225,208,0.09)';
+      ctx.fill();
+    }
 
     // The line itself.
     ctx.beginPath();
@@ -523,19 +525,18 @@ export default function App() {
       else ctx.lineTo(x, y);
     });
     ctx.strokeStyle = stroke;
-    ctx.lineWidth = 1.75;
+    ctx.lineWidth = 1.4;
     ctx.lineJoin = 'round';
-    ctx.shadowColor = stroke;
-    ctx.shadowBlur = 8;
     ctx.stroke();
-    ctx.shadowBlur = 0;
 
-    // Leading edge: a dot on the newest sample, so the graph reads as live.
-    const [lx, ly] = point(history[history.length - 1], history.length - 1);
-    ctx.beginPath();
-    ctx.arc(lx - 1, ly, 2.4, 0, Math.PI * 2);
-    ctx.fillStyle = stroke;
-    ctx.fill();
+    // Leading edge: a dot on the newest sample, only while data is moving.
+    if (live) {
+      const [lx, ly] = point(history[history.length - 1], history.length - 1);
+      ctx.beginPath();
+      ctx.arc(lx - 1, ly, 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = stroke;
+      ctx.fill();
+    }
   }, [history, snapshot.callMode]);
 
   function notify(
@@ -1273,10 +1274,10 @@ export default function App() {
 
         <div className="ml-auto flex items-center gap-2">
           <button onClick={() => setView('main')} className="k-btn" title="Back to the main view (⌘1)">
-            ← MAIN<span className="k-wide"> VIEW</span>
+            ← Main<span className="k-wide"> view</span>
           </button>
           <button onClick={openSettings} className="k-btn" title="Rules, queue and schedule">
-            <span className="k-wide">RULES &amp; </span>QUEUE
+            <span className="k-wide">Rules &amp; </span>Queue
           </button>
           {snapshot.speedLimitBps !== null && (
             <button
@@ -1286,7 +1287,7 @@ export default function App() {
               data-tone="warn"
             >
               <span className="k-dot" style={{ opacity: 0.8 }} />
-              CAP {formatSpeed(snapshot.speedLimitBps)}
+              Cap {formatSpeed(snapshot.speedLimitBps)}
             </button>
           )}
           <button
@@ -1300,7 +1301,7 @@ export default function App() {
               className="k-dot"
               style={{ opacity: callModeLabel === 'OFF' ? 0.35 : 1 }}
             />
-            CALL · {callModeLabel}
+            Call · {callModeLabel}
             {snapshot.detectedCallApp ? ` (${snapshot.detectedCallApp})` : ''}
           </button>
           {anyActive || !anyPaused ? (
@@ -1310,11 +1311,11 @@ export default function App() {
               title="Pause every download (⇧Space)"
               aria-label="Pause all"
             >
-              ❚❚<span className="k-wide"> PAUSE ALL</span>
+              ❚❚<span className="k-wide"> Pause all</span>
             </button>
           ) : (
             <button onClick={resumeAll} className="k-btn" data-on="true" title="Resume every paused download (⇧Space)" aria-label="Resume all">
-              ▶<span className="k-wide"> RESUME ALL</span>
+              ▶<span className="k-wide"> Resume all</span>
             </button>
           )}
           <button
@@ -1349,7 +1350,8 @@ export default function App() {
         <div className="k-stat">
           <div className="k-stat__k">Slots in use</div>
           <div className="k-stat__v" data-tone="good">
-            {snapshot.activeDownloads}<small>/ {snapshot.queueConfig.maxConcurrentDownloads}</small>
+            {snapshot.activeDownloads}
+            <small> / {snapshot.queueConfig.maxConcurrentDownloads}</small>
           </div>
         </div>
         <div className="k-chart">
@@ -1383,7 +1385,6 @@ export default function App() {
                   data-active={filter === entry.key}
                   aria-current={filter === entry.key}
                 >
-                  <span className="k-filter__dot" style={{ color: entry.tone }} />
                   <span className="k-filter__name">{entry.label}</span>
                   <span className="k-filter__count">
                     {entry.key === 'all'
@@ -1427,7 +1428,6 @@ export default function App() {
                     aria-pressed={tKind === k.id}
                     title={`${k.label}: ${st.count} · ${formatBytes(st.bytes)}`}
                   >
-                    <span className="k-filter__dot" />
                     <span className="k-filter__name">{k.label}</span>
                     <span className="k-filter__size">{formatBytes(st.bytes)}</span>
                   </button>
@@ -1438,7 +1438,7 @@ export default function App() {
 
           <div className="k-health">
             <div className="k-health__row" title="Queued downloads start oldest first, inside the active hours">
-              <span>SCHEDULER</span>
+              <span>Scheduler</span>
               <span
                 className="k-health__val"
                 data-tone={queueHeld || !schedule.open ? 'warn' : 'good'}
@@ -1448,13 +1448,13 @@ export default function App() {
               </span>
             </div>
             <div className="k-health__row">
-              <span>WAITING</span>
+              <span>Waiting</span>
               <span className="k-health__val">
                 {waitingCount} · {snapshot.queueConfig.maxConcurrentDownloads} at once
               </span>
             </div>
             <div className="k-health__row">
-              <span>HOURS</span>
+              <span>Hours</span>
               <span className="k-health__val">
                 {snapshot.queueConfig.scheduleStartHour === null || snapshot.queueConfig.scheduleEndHour === null
                   ? 'any time'
@@ -1483,14 +1483,14 @@ export default function App() {
             )}
             <div className="k-health__sep" />
             <div className="k-health__row">
-              <span>WORK-STEAL</span>
+              <span>Work-steal</span>
               <span className="k-health__val" data-tone={stolenCount > 0 ? 'warn' : undefined}>
                 <span className="k-dot" style={{ opacity: stolenCount > 0 ? 1 : 0.2 }} />
                 {stolenCount > 0 ? `${stolenCount} stolen` : 'idle'}
               </span>
             </div>
             <div className="k-health__row">
-              <span>YT-DLP</span>
+              <span>yt-dlp</span>
               <span
                 className="k-health__val"
                 data-tone={snapshot.sidecars.ytDlpAvailable ? 'good' : undefined}
@@ -1500,7 +1500,7 @@ export default function App() {
               </span>
             </div>
             <div className="k-health__row">
-              <span>TORRENT</span>
+              <span>Torrent</span>
               <span
                 className="k-health__val"
                 data-tone={snapshot.sidecars.torrentBackend ? 'good' : undefined}
@@ -1519,7 +1519,7 @@ export default function App() {
                     : 'Bridge has not started'
               }
             >
-              <span>EXT BRIDGE</span>
+              <span>Ext bridge</span>
               <span
                 className="k-health__val"
                 data-tone={snapshot.bridgeListening ? 'good' : snapshot.bridgeError ? 'bad' : undefined}
@@ -1570,7 +1570,7 @@ export default function App() {
                 )}
               </span>
               <label className="k-listbar__sort">
-                <span>SORT</span>
+                <span>Sort</span>
                 <select value={tSort} onChange={(e) => setTSort(e.target.value as Sort)} aria-label="Sort downloads">
                   {SORTS.map((o) => (
                     <option key={o.id} value={o.id}>
@@ -1684,8 +1684,16 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* One tick per segment, tick width = that segment's progress */}
-                  <div className="k-bar" data-live={d.status === 'active'}>
+                  {/* One tick per segment, tick width = that segment's progress.
+                      A clean finish has nothing left to show, so the bar goes away. */}
+                  <div
+                    className="k-bar"
+                    data-live={d.status === 'active'}
+                    data-quiet={
+                      d.status === 'completed' &&
+                      !d.segments.some((s) => s.stolen || s.retries > 0)
+                    }
+                  >
                     {d.segments.map((s) => {
                       const total = s.endByte >= s.startByte ? s.endByte - s.startByte + 1 : 0;
                       const sp = s.completed
@@ -1733,7 +1741,7 @@ export default function App() {
                     <span className="k-meta__r">
                       {formatBytes(d.downloadedBytes)} / {d.totalBytes ? formatBytes(d.totalBytes) : '?'}
                       <span className="k-sep"> · </span>
-                      {pct.toFixed(1)}%
+                      {pct >= 99.95 ? '100' : pct.toFixed(1)}%
                       {d.status === 'active' && d.speedBps > 0 && d.totalBytes && (
                         <>
                           <span className="k-sep"> · </span>
@@ -1913,7 +1921,7 @@ export default function App() {
                   </span>
                   <span className="flex gap-3 text-[9.5px] font-mono text-zinc-500">
                     <span>
-                      <span style={{ color: 'var(--good)' }}>■</span> done
+                      <span style={{ color: 'var(--text-3)' }}>■</span> done
                     </span>
                     <span>
                       <span style={{ color: 'var(--warn)' }}>■</span> stolen
@@ -2020,7 +2028,7 @@ export default function App() {
                   {selected.mirrors && selected.mirrors.length > 0 && (
                     <>
                       <dt>Mirrors</dt>
-                      <dd style={{ color: 'var(--acc)' }}>{selected.mirrors.length + 1} active sources</dd>
+                      <dd>{selected.mirrors.length + 1} active sources</dd>
                     </>
                   )}
                   {selected.matchedRuleId && (
@@ -2059,7 +2067,7 @@ export default function App() {
                     </>
                   )}
                   <dt>Resume</dt>
-                  <dd style={{ color: selected.resumable ? 'var(--acc)' : 'var(--warn)' }}>
+                  <dd style={{ color: selected.resumable ? 'var(--text-0)' : 'var(--warn)' }}>
                     {selected.resumable ? 'segmented' : 'restart only'}
                   </dd>
                 </dl>
