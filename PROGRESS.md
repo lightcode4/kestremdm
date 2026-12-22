@@ -387,3 +387,56 @@ invokes it (`chrome-extension://…` as argv[1], 4-byte little-endian framed JSO
 End to end through that hop: `POST /download` for a 2 MiB file → task `completed`,
 `totalBytes 2,097,152`, destination sha256 `af5c0364…7006cb` = source. Row and file removed
 afterwards, DB back to 46.
+
+## Media coverage: 48 page-first hosts, cookies and playlists opt-in, real file on the row
+
+Asked for: "download videos from all social media platforms — X, YouTube, Threads, Instagram".
+The gap was not the engine (it already hands page URLs to yt-dlp) but who qualifies, and what
+happens to a login wall or a playlist.
+
+**Extension.** `PAGE_FIRST_HOSTS` 15 → 48 (threads.net/.com, douyin, kuaishou, weibo, t.me,
+pinterest, snapchat, linkedin, vk, ok.ru, rumble, odysee, kick, youku, iqiyi, v.qq, ixigua,
+nicovideo, bandcamp, mixcloud, audiomack, xhslink, zhihu, b23.tv, acfun). `sendToKestrem` now
+decides `stream` from `isPageFirst(url)` itself, so the popup's *send this tab* and the overlay
+button cannot disagree. Harness over the real file: **14/14 cases, 48 hosts** — including
+`notyoutube.com` and `example.com/video.mp4` staying on the plain-HTTP path.
+
+**Engine.** `SavedSettings` += `streamCookieBrowser` (sanitized to 8 yt-dlp browser names) and
+`streamPlaylist`; `download_stream`/`probe_stream` pass `--cookies-from-browser` (both, since a
+private video must also pass the probe) and `--yes-playlist`. New `set_stream_options` is a
+Tauri command and `POST /api/stream-options`. Measured through the bridge on this Mac:
+
+| POST /api/stream-options | snapshot |
+| --- | --- |
+| `{"cookieBrowser":"Chrome","playlist":true}` | `streamCookieBrowser: "chrome"`, `streamPlaylist: true` |
+| `{"cookieBrowser":"netscape","playlist":false}` | `None`, `false` (rejected, not stored) |
+
+`settings.json` after the second call carries both keys; `cargo test -p kestrem-engine` 142
+passed (was 141: `cookie_browser_keeps_only_names_ytdlp_knows`). `yt-dlp --cookies-from-browser
+firefox` on this box answers *could not find firefox cookies database* — the flag is accepted,
+and an absent profile surfaces as a task error rather than a silent fallback.
+
+**The row now describes the file.** First real grab through the bridge
+(`youtube.com/watch?v=jNQXAC9IVRw`) finished as `252,182 B`, `www.youtube.com_stream.mp4`, while
+the file on disk was `Me at the zoo.mp4`, 475,990 B. Cause: yt-dlp's progress line counts the
+video-only stream before ffmpeg merges audio, and nothing afterwards corrected the row.
+`download_stream` now asks for `after_move:filepath` through `--print-to-file` and returns that
+path; `run_stream_task` takes filename, totalBytes, downloadedBytes and `destination` from the
+file. Re-run after the fix:
+
+| field | value |
+| --- | --- |
+| status | `completed` |
+| filename | `Me at the zoo.mp4` |
+| totalBytes / downloadedBytes | 475,990 / 475,990 |
+| destination | a file, 475,990 B on disk |
+
+Gates on this tree: G1 142 passed / 0 failed (16.18 s), G2 3 passed, G3 `tsc --noEmit` clean.
+Build `KestremDM.app` 20.79 MiB, `kestrem-app` 21,369,744 B sha256 `88eb025a…`; installed over
+`/Applications` and relaunched before the table above was measured. Commits `bdfd49c` (code).
+
+**Still open.** yt-dlp and ffmpeg are not bundled: the engine finds Homebrew's copies here
+(`/opt/homebrew/bin`), and `brew install yt-dlp` was required on this Mac to get the numbers
+above. A clean Windows box has neither, so the first stream there fails with "yt-dlp not found"
+until they are installed or shipped as sidecars. Windows MSI has not been rebuilt from
+`bdfd49c` — that environment is not online in this session.
