@@ -421,8 +421,25 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
+            // The tray is where the app lives once its window is closed, so it needs a bitmap on
+            // every platform. `default_window_icon()` only returns something when the config gives
+            // the window its own icon, which this app does not — on Windows that produced a tray
+            // entry that existed as a window but drew nothing in the notification area. The
+            // bundle's own PNG is embedded as the fallback, measured at 32px so 100–200% scaling
+            // has real pixels instead of an upscaled one.
+            let tray_icon = app.default_window_icon().cloned().or_else(|| {
+                tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+                    .map_err(|e| eprintln!("[KestremDM] tray icon decode failed: {e}"))
+                    .ok()
+            });
+            if let Some(icon) = tray_icon {
                 tray_builder = tray_builder.icon(icon);
+            }
+            // A left click on a tray icon means "show me the window", not "open a menu"; the menu
+            // stays on right click. macOS keeps its own convention, where the menu is the click.
+            #[cfg(target_os = "windows")]
+            {
+                tray_builder = tray_builder.show_menu_on_left_click(false);
             }
             let tray = tray_builder.build(app)?;
 

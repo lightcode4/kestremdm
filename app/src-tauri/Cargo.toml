@@ -13,7 +13,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 kestrem-engine = { path = "../../crates/engine" }
-tauri = { version = "2", features = ["tray-icon"] }
+# image-png: the tray icon is decoded from the bundle's own 32px PNG at startup, because
+# `default_window_icon()` is empty when the window is not given an icon in the config.
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
