@@ -40,7 +40,7 @@ the release build, not on `npm run dev`.
 | A5 | Telemetry view with per-segment inspector | G5 | pass |
 | A6 | Dark and light themes from one token set | G7 | pass — token audit clean; every ink clears its floor; tertiary ink measured in the shipped build at (96,103,119) against the `#5f6779` the token declares, with zero pixels of the old value |
 | A7 | Add-download dialog with preflight (size, space, segments) | G5 | pass |
-| A8 | Tray menu, and close keeps the engine running | window close leaves the process alive, dock icon brings it back | pass — macOS: pid alive with 0 windows, bridge still on :9420, `open -a` returns the window. Windows: `CloseMainWindow()` → True, pid 31304 alive, main window `Tauri Window | KestremDM | vis=False`, `tray_icon_app` window present; the notification area lists a `NotifyItemIcon` button "KestremDM — Idle" whose shell-captured `IconSnapshot` is a 1,362 B PNG of the app mark, and stderr carries no `tray icon decode failed` line |
+| A8 | Tray menu, and close keeps the engine running | window close leaves the process alive, dock icon brings it back | pass — macOS: pid alive with 0 windows, bridge still on :9420, `open -a` returns the window. Windows: `CloseMainWindow()` → True, pid 31304 alive, main window `Tauri Window | KestremDM | vis=False`, `tray_icon_app` window present; the notification area lists a `NotifyItemIcon` button "KestremDM — Idle" whose shell-captured `IconSnapshot` is a 1,362 B PNG of the app mark, and stderr carries no `tray icon decode failed` line. Left click toggles both ways — posting `WM_USER_TRAYICON`/`WM_LBUTTONUP` to the tray window took the window `vis=True`→`False`→`True` at the same rect with the process still `Responding` |
 
 ## Packaging & distribution
 

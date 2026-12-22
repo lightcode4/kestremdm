@@ -230,3 +230,23 @@ registers into. Only after `gcu.switchDesktop('main')` did the entry appear.
 Left open: the left-click restore was not exercised this round, because input authority stayed
 paused while the desktop was in use. The handler is unchanged from `d6cdf94` (toggle on
 `TrayIconEvent::Click{Left,Up}`), and the same code path is what brings the window back on macOS.
+
+## 2026-12-22 — the tray click was exercised, both directions
+
+The previous entry left one line open because input authority was paused. It is closed now, without
+taking the desktop: the shell delivers a tray click to the app as `WM_USER_TRAYICON` (6002) with the
+button message in `lParam`, so the message itself can be posted to the `tray_icon_app` window and the
+real handler runs — `get_tray_rect`, the winit event, `TrayIconEvent::Click{Left,Up}`, the toggle.
+
+| step | measurement |
+|------|-------------|
+| post 6002 / `WM_LBUTTONUP` on a visible window | `vis=True` → `vis=False` |
+| post it again | `vis=False` → `vis=True`, rect `-7,-7 1721×1033` |
+| process after both | `Responding=True`, pid 21332, `:9420` Listen |
+
+So left click is a toggle in both directions, and the window that comes back is the same window at
+the same rect.
+
+Not measured: the right-click menu. Posting `WM_RBUTTONUP` (0x0205) produced no `#32768` popup
+window and left the app responsive — `TrackPopupMenu` needs the foreground, which a posted message
+from another process does not carry. That one needs a real mouse and is left to the owner.

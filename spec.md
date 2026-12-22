@@ -124,3 +124,15 @@ snapshot, and no `tray icon decode failed` on stderr.
 Watch out: `omni_device_use` on Windows defaults to the PIP desktop, whose taskbar belongs to a
 different shell. The app's own tray entry only shows on the visible desktop's taskbar
 (`gcu.switchDesktop('main')` first).
+
+Second half of W1 — the click itself:
+
+```powershell
+# after closing the window (app hidden, tray entry live)
+$tray = <HWND of class "tray_icon_app" for the pid>
+[W]::PostMessage($tray, 6002, [IntPtr]::Zero, [IntPtr]0x0202)   # WM_LBUTTONUP
+# main "Tauri Window" visibility flips; post again and it flips back
+```
+
+Pass: visibility flips on every post, the window returns at the same rect, `Responding` stays True.
+Not covered by this: the right-click menu, which needs a real pointer to own the foreground.
