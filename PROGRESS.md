@@ -676,3 +676,49 @@ report has to come from the bundle:
 
 Still arm64-only: the `.app` is thin arm64, so there is no x86_64 ffmpeg asset yet
 and `fetch-sidecars.sh` says so instead of quietly shipping a GPL one.
+
+## Universal sidecars, and CI stops depending on a release upload
+
+Today's earlier macOS asset was arm64-only, because the `.app` was arm64-only
+while CI also ships an Intel dmg. Both are now universal:
+
+- built ffmpeg 7.1.1 a second time for `x86_64` (`--enable-cross-compile --arch=x86_64
+  --target-os=darwin --cc="clang -arch x86_64" --disable-x86asm`; nasm is not
+  installed and this build only muxes) and joined the two slices with `lipo`
+- `lipo -archs` on the shipped file → `x86_64 arm64`; both slices run
+  (`./ffmpeg -version` and `arch -x86_64 ./ffmpeg -version` both report 7.1.1)
+- `ffmpeg` 44,342,504 B, `ffprobe` 44,152,440 B; app **141.39 MiB**, dmg
+  **82.58 MiB** (86,589,711 B, sha256 `333069f5…`)
+
+`tools/build-ffmpeg-lgpl.sh` now takes `--universal` and `--out DIR` /
+`--vendor`; `tools/fetch-sidecars.sh` resolves ffmpeg from three sources in order:
+`KESTREM_FFMPEG_DIR`, the release asset, then a local build. That third path is
+not theoretical — uploading 44 MB to this link kept dying, and GitHub left the
+asset in `state: starter`, so the download 404s while the asset still lists its
+full size. Verified both paths:
+
+| path | command | result |
+| --- | --- | --- |
+| prebuilt dir | `KESTREM_FFMPEG_DIR=/tmp/uni tools/fetch-sidecars.sh --force` | `copy`, `ffmpeg 44342504 B`, `slices x86_64 arm64` |
+| build fallback | `KESTREM_FFMPEG_BASE=https://example.invalid/none … --force` | reaches `build-ffmpeg-lgpl.sh`, produces the same 44,342,504 B universal pair |
+
+So CI no longer trusts a binary asset. `release.yml` gained a `ffmpeg-lgpl` job
+that builds the universal pair once on `macos-latest`, uploads it as an artifact,
+and both mac matrix entries download it and hand it to `fetch-sidecars.sh` via
+`KESTREM_FFMPEG_DIR`; the Windows entry runs `fetch-sidecars.ps1`. Before this,
+any new tag would have produced installers with no media tools at all.
+
+Runtime with the universal pair: `watch?v=aqz-KE-bpKQ` through the app →
+`completed`, 732,500,486 / 732,500,486 B on disk, probe `av1 3840×2160` + `aac`.
+
+Not verified this round: window geometry. The Mac sat at the login screen while
+this ran, so `System Events` reported 0 windows and `screencapture` returned
+black frames — the app was running headless behind the lock, which is also why
+the 16:59 relaunch produced no visible window. The last measured geometry is
+`304,245 1120×660` from the earlier build; the app source has not changed since
+(only bundled resources did), but that is an argument, not a measurement.
+
+Release assets: `v0.4.3` on GitHub still holds the pre-sidecar installers, because
+re-uploading them from this connection is what kept failing. The next tag now
+builds them with tools via CI. The `sidecars-ffmpeg-lgpl-7.1.1` release keeps
+only `README.txt` and `COPYING.LGPLv2.1`; its binaries are built by the script.

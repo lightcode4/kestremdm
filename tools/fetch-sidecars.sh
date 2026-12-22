@@ -1,16 +1,22 @@
 #!/bin/sh
 # Fetch the media tools the app shells out to, into app/src-tauri/vendor/.
 #
-#   tools/fetch-sidecars.sh            # download whatever is missing
+#   tools/fetch-sidecars.sh            # fill in whatever is missing
 #   tools/fetch-sidecars.sh --force    # re-download everything
 #
 # yt-dlp does the media extraction; ffmpeg muxes the separate tracks back into
-# one file; ffprobe is what yt-dlp uses to read durations. They are ~137 MB, so
-# they never enter git - tauri.macos.conf.json maps this directory into
+# one file; ffprobe is what yt-dlp uses to read durations. They are ~100 MB, so
+# they never enter git — tauri.macos.conf.json maps this directory into
 # Contents/Resources/sidecars, which is the first place find_binary looks.
 #
 # Every download has a size floor. A truncated yt-dlp is still an executable
 # file that "exists", so existence alone would happily bundle a broken tool.
+#
+# ffmpeg has three sources, in order: a prebuilt directory named by
+# KESTREM_FFMPEG_DIR (how CI passes the artifact between jobs), the release
+# asset, and finally a local build with tools/build-ffmpeg-lgpl.sh. Uploading a
+# 44 MB asset to a flaky link produces an asset stuck in "starter", so the build
+# path is not a theoretical fallback.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -18,23 +24,8 @@ vendor=app/src-tauri/vendor
 force=${1:-}
 mkdir -p "$vendor"
 
-arch=$(uname -m)
-case "$arch" in
-  arm64) ffarch=arm64 ;;
-  x86_64)
-    echo "no ffmpeg asset for x86_64 macOS yet; build one with tools/build-ffmpeg-lgpl.sh" >&2
-    exit 1 ;;
-  *) echo "unsupported arch: $arch" >&2; exit 1 ;;
-esac
-
-# Our own LGPL build, published as a release asset: Homebrew's ffmpeg is a
-# 90-library tree that cannot be copied into a bundle, and every advertised
-# static arm64 build (ffmpeg-static, osxexperts) is configured
-# --enable-gpl --enable-nonfree, which may not be redistributed at all. This one
-# is --disable-gpl --disable-nonfree with only Apple system frameworks linked;
-# tools/build-ffmpeg-lgpl.sh reproduces it byte for byte.
-ffbase=https://github.com/lightcode4/kestremdm/releases/download/sidecars-ffmpeg-lgpl-7.1.1
 yturl=https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos
+ffbase=${KESTREM_FFMPEG_BASE:-https://github.com/lightcode4/kestremdm/releases/download/sidecars-ffmpeg-lgpl-7.1.1}
 
 fetch() { # fetch <url> <dest> <floor-bytes>
   url=$1 dest=$2 floor=$3
@@ -59,14 +50,34 @@ fetch() { # fetch <url> <dest> <floor-bytes>
   echo "ok      $(basename "$dest")  $size B"
 }
 
-fetch "$yturl"                            "$vendor/yt-dlp"  20000000
-fetch "$ffbase/ffmpeg"                    "$vendor/ffmpeg"  15000000
-fetch "$ffbase/ffprobe"                   "$vendor/ffprobe" 15000000
+present() { # present <path> <floor-bytes>
+  [ -f "$1" ] && [ "$(stat -f%z "$1")" -ge "$2" ]
+}
+
+fetch "$yturl" "$vendor/yt-dlp" 20000000
+
+if [ "$force" = "--force" ] || ! present "$vendor/ffmpeg" 15000000 || ! present "$vendor/ffprobe" 15000000; then
+  if [ -n "${KESTREM_FFMPEG_DIR:-}" ] && present "$KESTREM_FFMPEG_DIR/ffmpeg" 15000000; then
+    echo "copy    $KESTREM_FFMPEG_DIR (KESTREM_FFMPEG_DIR)"
+    cp "$KESTREM_FFMPEG_DIR/ffmpeg" "$vendor/ffmpeg"
+    cp "$KESTREM_FFMPEG_DIR/ffprobe" "$vendor/ffprobe"
+    chmod +x "$vendor/ffmpeg" "$vendor/ffprobe"
+  elif curl -sfIL --max-time 20 "$ffbase/ffmpeg" >/dev/null 2>&1; then
+    fetch "$ffbase/ffmpeg"  "$vendor/ffmpeg"  15000000
+    fetch "$ffbase/ffprobe" "$vendor/ffprobe" 15000000
+  else
+    # No asset reachable (or it is a truncated "starter" upload): build it.
+    # One tree per slice, ~10 minutes on 10 cores, only on a clean checkout.
+    echo "ffmpeg asset not reachable — building LGPL ffmpeg from source"
+    "$(dirname "$0")/build-ffmpeg-lgpl.sh" --universal --vendor
+  fi
+fi
 
 echo
 for f in yt-dlp ffmpeg ffprobe; do
   printf '%-8s %12s B  %s\n' "$f" "$(stat -f%z "$vendor/$f")" "$(shasum -a 256 "$vendor/$f" | cut -c1-12)"
 done
+lipo -archs "$vendor/ffmpeg" 2>/dev/null | sed 's/^/ffmpeg slices: /' || true
 echo
 "$vendor/yt-dlp" --version | sed 's/^/yt-dlp   /'
 "$vendor/ffmpeg" -version 2>&1 | head -1 | sed 's/^/ffmpeg   /'

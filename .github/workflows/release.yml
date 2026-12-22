@@ -10,7 +10,25 @@ permissions:
   contents: write
 
 jobs:
+  # The macOS bundle ships yt-dlp plus our own LGPL ffmpeg, and both mac targets
+  # need it: build the universal pair once here instead of twice in the matrix,
+  # and instead of downloading a 44 MB asset that a flaky link can leave stuck
+  # in "starter" (which is exactly what happened to the release asset).
+  ffmpeg-lgpl:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build LGPL ffmpeg and ffprobe (arm64 + x86_64)
+        run: tools/build-ffmpeg-lgpl.sh --universal --out .ffmpeg
+      - name: Upload the pair
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-lgpl
+          path: .ffmpeg/
+          if-no-files-found: error
+
   build-desktop:
+    needs: ffmpeg-lgpl
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +119,25 @@ jobs:
             "${{ secrets.APPLE_SIGNING_IDENTITY }}" > app/src-tauri/tauri.mac-sign.json
           cat app/src-tauri/tauri.mac-sign.json
           echo "flag=--config src-tauri/tauri.mac-sign.json" >> "$GITHUB_OUTPUT"
+
+      # Everything the installer ships must exist before tauri bundles it: the
+      # macOS config and the Windows config both map vendor/ into sidecars/.
+      - name: Download the LGPL ffmpeg pair
+        if: matrix.platform == 'macos-latest'
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-lgpl
+          path: .ffmpeg
+
+      - name: Fetch bundled media tools (macOS)
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: KESTREM_FFMPEG_DIR="$PWD/.ffmpeg" tools/fetch-sidecars.sh
+
+      - name: Fetch bundled media tools (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/fetch-sidecars.ps1
 
       - name: Build Tauri bundles
         uses: tauri-apps/tauri-action@v0
