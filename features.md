@@ -49,7 +49,7 @@ the release build, not on `npm run dev`.
 | P1 | macOS `.app` bundle, ad-hoc signed | build script exits 0, `codesign -dv` shows ad-hoc | pass |
 | P2 | Windows NSIS installer, silent install, uninstall entry | `setup.exe /S`, registry `DisplayVersion 0.4.3` | pass |
 | P3 | Windows MSI (WiX) | `npx tauri build --bundles msi` under an ASCII path | pass — `KestremDM_0.4.3_x64_en-US.msi`, 8,568,832 B, sha256 `3A9012E2…3B6E7C`; candle+light clean; `/a` extract yields `kestrem-app.exe` 19,639,296 B. Install itself returns 1925 (per-machine MSI, no elevation in this session) |
-| P4 | Browser extension (`extension/`) | native-host manifest installed + bridge bound | partial — manifest `dev.kestremdm.host.json` in Chrome's host dir, bridge bound on :9420; no unpacked extension loaded, so no handshake was observed |
+| P4 | Browser extension (`extension/`) | Chrome's native-messaging framing against the installed bundle, then the bridge call `background.js` makes | pass (host side) — `{ok:true, bridgePort:9420, running:true, token:"ks_470fe…", version:"0.4.3"}`, token identical to `bridge.token`; `POST /download` with `X-Kestrem-Token` returned 200 and a 1 MiB file whose sha256 matched the source, then row and file removed (DB back to 46). Not done this cycle: loading the unpacked extension in a real browser |
 | P5 | winget manifest | PR microsoft/winget-pkgs#511778 | **blocked** — CLA unsigned |
 
 ## Known-open (not features, tracked so they do not get lost)

@@ -121,3 +121,20 @@ per-machine, `msiexec /i /qn` returns 1925 "you do not have sufficient privilege
 session, so the payload was verified with `/a` extraction instead (`kestrem-app.exe`, 19,639,296 B).
 
 P5 (winget) is unchanged: the CLA is the owner's to sign.
+
+## 2026-12-22 — P4: the extension's host contract, exercised rather than assumed
+
+The manifest was installed and the socket was bound, but nobody had ever run the conversation Chrome
+runs. Chrome invokes the host binary with a `chrome-extension://…` argument and speaks length-prefixed
+JSON over stdio; `main.rs` keys off exactly that argument, so it can be driven from a script.
+
+| Step | Result |
+|------|--------|
+| send `{"type":"pair"}` to `/Applications/KestremDM.app/Contents/MacOS/kestrem-app chrome-extension://blbecafoclfijjnlihnapiiaagenholf/` | `{"ok":true,"bridgePort":9420,"running":true,"token":"ks_470fe…","version":"0.4.3"}`, exit 0 |
+| compare to `bridge.token` on disk | same string, 35 chars |
+| `POST /download` with `X-Kestrem-Token`, body `{url:"http://127.0.0.1:8101/one.bin"}` | 200, row queued with one segment |
+| wait, hash the result | `~/Downloads/nmprobe.bin` 1,048,576 B, sha256 `59e3e663…b19e` — identical to the source |
+| clean up | file removed, row deleted, `downloads` back to 46 |
+
+What this does not prove is Chrome loading `extension/` unpacked and its service worker calling
+`sendNativeMessage` itself; that step needs a browser session with the extension installed.
