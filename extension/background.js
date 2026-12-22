@@ -21,6 +21,29 @@ function bridgeBase(cfg) {
 }
 
 /**
+ * Every bridge call goes through the native-messaging host, never through fetch().
+ * Chrome's Local Network Access check refuses an extension service worker reaching
+ * 127.0.0.1 — "Permission was denied for this request to access the `unknown` address
+ * space" — and no manifest permission lifts it, so the host process (a plain app, not a
+ * web origin) does the HTTP hop for us. Resolves to { status, body }, body already parsed.
+ */
+async function bridgeCall(method, path, body) {
+  let res;
+  try {
+    res = await chrome.runtime.sendNativeMessage(NATIVE_HOST, {
+      type: 'bridge',
+      method,
+      path,
+      body: body ?? null,
+    });
+  } catch (err) {
+    throw new Error('KestremDM is not running');
+  }
+  if (!res || res.ok === false) throw new Error(res?.error || 'KestremDM is not running');
+  return { status: res.status, body: res.body };
+}
+
+/**
  * Ask the KestremDM app (through Chrome's native-messaging host) for the bridge token.
  * Resolves to { token, port, running } or { error, notInstalled }.
  */
@@ -63,18 +86,7 @@ async function getCookieHeader(url) {
 }
 
 async function postDownload(cfg, payload) {
-  try {
-    return await fetch(`${bridgeBase(cfg)}/download`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Kestrem-Token': cfg.bridgeToken,
-      },
-      body: JSON.stringify(payload),
-    });
-  } catch {
-    throw new Error('KestremDM is not running');
-  }
+  return await bridgeCall('POST', '/download', payload);
 }
 
 /**
@@ -118,15 +130,12 @@ async function sendToKestrem({ url, filename, referer, stream }) {
     }
   }
 
-  if (!resp.ok) {
-    const text = await resp.text();
-    let msg = text;
-    try {
-      msg = JSON.parse(text).error || text;
-    } catch {}
-    throw new Error(msg || `HTTP ${resp.status}`);
+  if (resp.status >= 400) {
+    const parsed = resp.body;
+    const msg = (parsed && typeof parsed === 'object' && parsed.error) || `HTTP ${resp.status}`;
+    throw new Error(msg);
   }
-  return resp.json();
+  return resp.body;
 }
 
 // Pair as soon as the extension is installed or the browser starts.
@@ -409,8 +418,8 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   try {
     // Verify KestremDM is running before cancelling Chrome's download
-    const health = await fetch(`${bridgeBase(cfg)}/health`);
-    if (!health.ok) return;
+    const health = await bridgeCall('GET', '/health');
+    if (health.status !== 200) return;
 
     const filename = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
     await sendToKestrem({ url, filename, referer: item.referrer });
@@ -441,7 +450,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const cfg = await getConfig();
           let running = false;
           try {
-            running = (await fetch(`${bridgeBase(cfg)}/health`)).ok;
+            running = (await bridgeCall('GET', '/health')).status === 200;
           } catch {}
           return { paired: Boolean(cfg.bridgeToken), pairedVia: cfg.pairedVia, port: cfg.bridgePort, running };
         })(),

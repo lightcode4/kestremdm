@@ -142,9 +142,15 @@ async function refreshPairing() {
 async function refreshStatus() {
   const { bridgePort } = await chrome.storage.local.get({ bridgePort: 9420 });
   try {
-    const resp = await fetch(`http://127.0.0.1:${bridgePort}/health`);
-    if (!resp.ok) throw new Error();
-    const data = await resp.json();
+    // Through the native host: Chrome refuses a direct fetch from an extension page to
+    // 127.0.0.1 (Local Network Access, "unknown address space").
+    const res = await chrome.runtime.sendNativeMessage('dev.kestremdm.host', {
+      type: 'bridge',
+      method: 'GET',
+      path: '/health',
+    });
+    if (!res?.ok || res.status !== 200) throw new Error(res?.error || 'offline');
+    const data = res.body || {};
     const mb = (data.totalSpeedBps / (1024 * 1024)).toFixed(1);
     statusBadge.textContent = `ONLINE · ${mb} MB/s`;
     statusBadge.className = 'badge ok';
