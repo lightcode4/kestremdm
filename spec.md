@@ -74,6 +74,22 @@ Text roles hold WCAG AA on their own background:
 Verify: grep the token name exists in the same file's `:root`, and compute the ratio from the
 sRGB values rather than eyeballing a screenshot.
 
+Last known (computed from the hex values, dark canvas `--ink-1` #0b0d12 / `--ink-2` #10131a,
+light rail #ffffff):
+
+| token | dark | light |
+|-------|------|-------|
+| text-0 | 17.97 / 16.8 | 18.58 |
+| text-1 | 9.13 / 8.73 | 9.95 |
+| text-2 | 4.15 / 3.96 | 5.21 |
+| text-3 | 3.43 / 3.28 | 3.86 |
+| acc | 11.07 | 3.81 |
+| bad / good / warn | 7.10 / 11.91 / 10.44 | 5.70 / 5.38 / 5.10 |
+
+Before this cycle dark `--text-3` was #474e5e = 2.33:1, i.e. below the 3:1 floor its own rule sets.
+Token audit: 64 declared, 59 referenced, and the three that are not in `:root` (`--i`, `--n`,
+`--tt-ms`) are written per element from React `style`, so no `var()` falls back.
+
 ## G8 — Selection and bulk actions act once
 
 Selecting N rows and hitting Remove produces exactly one confirmation and one Undo, and reverses

@@ -138,3 +138,22 @@ JSON over stdio; `main.rs` keys off exactly that argument, so it can be driven f
 
 What this does not prove is Chrome loading `extension/` unpacked and its service worker calling
 `sendNativeMessage` itself; that step needs a browser session with the extension installed.
+
+## 2026-12-22 — G7 by arithmetic, and one token that failed it
+
+The contract asks for computed ratios, not screenshots, so: 64 custom properties declared, 59
+referenced, and the only three without a `:root` definition (`--i`, `--n`, `--tt-ms`) are set inline
+by `ui.tsx` and `App.tsx`, so nothing silently falls back.
+
+Dark `--text-3` was #474e5e — **2.33:1** on `--ink-1` and 2.23:1 on `--ink-2`, under the 3:1 floor
+the same spec sets for secondary ink. It paints axis labels, the `■ done` legend and hints, so it is
+read, not decoration. Changed to #5f6779: 3.43:1 / 3.28:1, still well below `--text-2` (4.15) so the
+third tier stays a third tier. Verified present in the built stylesheet
+(`dist/assets/index-CHMQlH00.css`: `--text-3:#5f6779` dark, `#7b8290` light).
+
+Everything else clears its target: text-0 17.97, text-1 9.13, text-2 4.15, accent 11.07, bad 7.10,
+good 11.91, warn 10.44 on the dark canvas; light rail text-3 3.86.
+
+Caveat recorded honestly: the screenshot that would show the new tertiary ink could not be taken —
+`CGSSessionScreenIsLocked` came back true, so the desktop is locked and CU cannot observe the app.
+The change is verified in the built CSS and by arithmetic, not yet by eye.

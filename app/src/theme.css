@@ -17,7 +17,10 @@
   --text-0: #f4f6fb;
   --text-1: #a9b2c6;
   --text-2: #6b7488;
-  --text-3: #474e5e;
+  /* tertiary ink: axis labels, "done", hints. #474e5e measured 2.33:1 on the
+     canvas, under the 3:1 floor the spec sets for secondary ink; #5f6779 reads
+     3.43:1 on ink-1 and 3.28:1 on ink-2 and still sits below --text-2 (4.15). */
+  --text-3: #5f6779;
   --acc: #1fd6f2;
   --acc-2: #4d8dff;
   --acc-glow: rgba(31, 214, 242, 0.35);
