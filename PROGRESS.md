@@ -157,3 +157,23 @@ good 11.91, warn 10.44 on the dark canvas; light rail text-3 3.86.
 Caveat recorded honestly: the screenshot that would show the new tertiary ink could not be taken —
 `CGSSessionScreenIsLocked` came back true, so the desktop is locked and CU cannot observe the app.
 The change is verified in the built CSS and by arithmetic, not yet by eye.
+
+## 2026-12-22 — cycle close: what is left, and why
+
+| Item | State |
+|------|-------|
+| G1 engine | 138 passed, 0 failed, 1 ignored (16.19 s) |
+| G2 cli | 3 passed, 0 failed |
+| G3 tsc | exit 0 |
+| G4 hash round-trip | pass (earlier run, 64 MiB / 8 segs, identical sha256) |
+| G5 painted UI | pass on the previous bundle; the newest bundle (text-3 change) cannot be photographed — desktop is locked (`CGSSessionScreenIsLocked=true`) |
+| G6 day bytes | pass on macOS and Windows, both `2 · 89 MB` |
+| G7 contrast | pass by arithmetic; one token raised from 2.33:1 to 3.43:1 |
+| G8 bulk remove | pass, one toast / one Undo / 4 rows |
+| P3 MSI | builds and packages; install needs elevation |
+| P4 extension | host handshake + bridge download verified end to end |
+| P5 winget | blocked — CLA must be signed by the owner |
+
+Two things only the owner can move: the CLA reply on
+`microsoft/winget-pkgs#511778`, and unlocking this Mac so the new tertiary ink can be eyeballed
+once before it is called done.
