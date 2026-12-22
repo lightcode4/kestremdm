@@ -42,6 +42,15 @@ struct SpeedLimitPayload {
 }
 
 #[derive(Debug, Deserialize)]
+struct StreamOptionsPayload {
+    /// Browser whose cookies yt-dlp may read; null clears it.
+    #[serde(default, rename = "cookieBrowser")]
+    cookie_browser: Option<String>,
+    #[serde(default)]
+    playlist: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct RoutePayload {
     id: String,
     /// `null`/absent means "follow Settings"; `direct` or a proxy URL otherwise.
@@ -325,6 +334,21 @@ async fn handle_connection(mut stream: TcpStream, engine: DownloadEngine, expect
             }
             write_response(&mut stream, 200, "OK", "application/json", r#"{"ok":true}"#).await;
         }
+        ("POST", "/api/stream-options") => match serde_json::from_str::<StreamOptionsPayload>(body) {
+            Ok(p) => match engine.set_stream_options(p.cookie_browser, p.playlist).await {
+                Ok(()) => {
+                    write_response(&mut stream, 200, "OK", "application/json", r#"{"ok":true}"#).await;
+                }
+                Err(e) => {
+                    let json = serde_json::json!({ "ok": true, "warning": e }).to_string();
+                    write_response(&mut stream, 200, "OK", "application/json", &json).await;
+                }
+            },
+            Err(e) => {
+                let json = serde_json::json!({ "error": format!("Invalid JSON: {e}") }).to_string();
+                write_response(&mut stream, 400, "Bad Request", "application/json", &json).await;
+            }
+        },
         ("POST", "/api/speed-limit") => match serde_json::from_str::<SpeedLimitPayload>(body) {
             Ok(p) => match engine.set_speed_limit_bps(p.bps.filter(|v| *v > 0)).await {
                 Ok(()) => {

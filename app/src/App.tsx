@@ -281,6 +281,9 @@ export default function App() {
   const [editFeeds, setEditFeeds] = useState<RssFeed[]>([]);
   const [editSpeedCap, setEditSpeedCap] = useState('');
   const [editProxy, setEditProxy] = useState('');
+  /** Which browser's session stream downloads may borrow, '' for none. */
+  const [editCookieBrowser, setEditCookieBrowser] = useState('');
+  const [editPlaylist, setEditPlaylist] = useState(false);
   /** What "system" resolves to on this machine, read when Settings opens. */
   const [detectedProxy, setDetectedProxy] = useState<DetectedProxy | null>(null);
   // The last route test, and whether one is running. Cleared whenever the field
@@ -824,6 +827,8 @@ export default function App() {
       snapshot.userSpeedLimitBps ? String(+(snapshot.userSpeedLimitBps / MIB).toFixed(2)) : ''
     );
     setEditProxy(snapshot.proxy ?? '');
+    setEditCookieBrowser(snapshot.streamCookieBrowser ?? '');
+    setEditPlaylist(Boolean(snapshot.streamPlaylist));
     // Read-only: what the machine's own settings say, so the field can show the
     // answer instead of asking the user to trust the word "system".
     invoke<DetectedProxy>('detect_system_proxy')
@@ -849,7 +854,9 @@ export default function App() {
       JSON.stringify(editQueue) !== JSON.stringify(snapshot.queueConfig) ||
       JSON.stringify(editFeeds) !== JSON.stringify(snapshot.rssFeeds ?? []) ||
       editSpeedCap !== (snapshot.userSpeedLimitBps ? String(+(snapshot.userSpeedLimitBps / MIB).toFixed(2)) : '') ||
-      editProxy.trim() !== (snapshot.proxy ?? ''));
+      editProxy.trim() !== (snapshot.proxy ?? '') ||
+      editCookieBrowser !== (snapshot.streamCookieBrowser ?? '') ||
+      editPlaylist !== Boolean(snapshot.streamPlaylist));
 
   /// The same one request, for a row's own route. `null` means "whatever
   /// Settings resolves to", which is what the menu's "Follow Settings" means.
@@ -885,6 +892,10 @@ export default function App() {
     await invoke('set_proxy', { proxy: proxyValue }).catch((e) =>
       failures.push(`proxy (${String(e)})`)
     );
+    await invoke('set_stream_options', {
+      cookieBrowser: editCookieBrowser || null,
+      playlist: editPlaylist,
+    }).catch((e) => failures.push(`media options (${String(e)})`));
     await invoke('save_rules', { rules: editRules }).catch((e) =>
       failures.push(`rules (${String(e)})`)
     );
@@ -2665,6 +2676,60 @@ export default function App() {
                   ))}
                 </div>
                 {speedCapInvalid && <span className="dl-err">Use a number above zero, or leave it empty for no cap.</span>}
+              </section>
+
+              <section className="st-sec" aria-labelledby="st-media">
+                <h3 className="st-h" id="st-media">Media</h3>
+                <div className="st-row">
+                  <div>
+                    <div className="dl-label">Sign in as</div>
+                    <div className="dl-sub">
+                      Videos behind a login — Instagram, X, members-only YouTube — need
+                      the session from a browser on this machine. Read only when a video
+                      needs it.
+                    </div>
+                  </div>
+                  <div className="st-presets" role="group" aria-label="Cookies from browser">
+                    {[
+                      ['', 'None'],
+                      ['chrome', 'Chrome'],
+                      ['edge', 'Edge'],
+                      ['brave', 'Brave'],
+                      ['firefox', 'Firefox'],
+                      ['safari', 'Safari'],
+                    ].map(([value, label]) => (
+                      <button
+                        key={value || 'none'}
+                        type="button"
+                        aria-pressed={editCookieBrowser === value}
+                        data-on={editCookieBrowser === value || undefined}
+                        onClick={() => setEditCookieBrowser(value)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="st-row">
+                  <div>
+                    <label className="dl-label" htmlFor="st-playlist">
+                      Playlists
+                    </label>
+                    <div className="dl-sub">
+                      A channel or playlist link downloads every video in it, not just the
+                      one on screen
+                    </div>
+                  </div>
+                  <label className="st-check">
+                    <input
+                      id="st-playlist"
+                      type="checkbox"
+                      checked={editPlaylist}
+                      onChange={(e) => setEditPlaylist(e.target.checked)}
+                    />
+                    Follow the whole list
+                  </label>
+                </div>
               </section>
 
               <section className="st-sec" aria-labelledby="st-proxy">

@@ -1097,6 +1097,14 @@
   gap: 7px;
   cursor: pointer;
 }
+.st-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
 .st-checks label[data-off] {
   opacity: 0.45;
   cursor: default;

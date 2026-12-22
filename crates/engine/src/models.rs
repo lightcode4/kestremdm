@@ -305,6 +305,12 @@ pub struct TelemetrySnapshot {
     /// proxy URL. Shown in the UI so a silent corporate proxy is never a mystery.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Browser yt-dlp borrows cookies from (`chrome`, `firefox`, …), or `None`.
+    #[serde(default)]
+    pub stream_cookie_browser: Option<String>,
+    /// Whether a playlist URL means the whole list.
+    #[serde(default)]
+    pub stream_playlist: bool,
     pub bridge_token: String,
     pub sidecars: SidecarStatus,
     pub queue_config: QueueConfig,

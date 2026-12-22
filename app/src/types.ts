@@ -219,6 +219,10 @@ export interface TelemetrySnapshot {
   queueHeld?: boolean;
   /** null/"system" = follow the OS; otherwise the proxy URL every request uses. */
   proxy?: string | null;
+  /** Browser yt-dlp borrows cookies from, or null for none. */
+  streamCookieBrowser?: string | null;
+  /** Playlist URLs mean the whole list. */
+  streamPlaylist?: boolean;
   bridgeToken: string;
   sidecars: SidecarStatus;
   queueConfig: QueueConfig;

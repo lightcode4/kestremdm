@@ -24,6 +24,14 @@ pub struct SavedSettings {
     /// variables included), `"system"` says so explicitly, anything else is
     /// `http://`, `https://`, `socks5://` or `socks5h://`.
     pub proxy: Option<String>,
+    /// Which browser yt-dlp may read cookies from (`chrome`, `edge`, `brave`,
+    /// `firefox`, `safari`, `chromium`). Site sessions live in cookies, and
+    /// without them every login-walled video fails with "sign in to confirm".
+    /// `None` keeps yt-dlp cookie-free.
+    pub stream_cookie_browser: Option<String>,
+    /// Follow a playlist/channel URL instead of the single video it points at.
+    /// Off by default: one click on a channel should not queue 4,000 files.
+    pub stream_playlist: bool,
 }
 
 impl SavedSettings {
@@ -50,6 +58,17 @@ impl SavedSettings {
                 return Some(trimmed.to_string());
             }
             None
+        });
+        // A browser name yt-dlp does not know would make every stream fail, so
+        // the allowlist is the sanitizer, not a validator that reports.
+        self.stream_cookie_browser = self.stream_cookie_browser.and_then(|raw| {
+            let lower = raw.trim().to_ascii_lowercase();
+            const BROWSERS: [&str; 8] = ["chrome", "chromium", "edge", "brave", "firefox", "safari", "opera", "vivaldi"];
+            if BROWSERS.contains(&lower.as_str()) {
+                Some(lower)
+            } else {
+                None
+            }
         });
         let q = &mut self.queue;
         q.max_concurrent_downloads = q.max_concurrent_downloads.clamp(1, 64);
@@ -140,6 +159,25 @@ mod tests {
         assert!(warn.is_none());
     }
 
+    #[test]
+    fn cookie_browser_keeps_only_names_ytdlp_knows() {
+        let s = |raw: Option<&str>| {
+            SavedSettings {
+                stream_cookie_browser: raw.map(str::to_string),
+                ..Default::default()
+            }
+            .sanitized()
+            .stream_cookie_browser
+        };
+        assert_eq!(s(None), None);
+        assert_eq!(s(Some("")), None);
+        assert_eq!(s(Some(" Chrome ")), Some("chrome".into()));
+        assert_eq!(s(Some("Firefox")), Some("firefox".into()));
+        // Anything else would reach yt-dlp as an unknown key and fail every stream.
+        assert_eq!(s(Some("netscape")), None);
+        assert_eq!(s(Some("--exec curl")), None);
+    }
+
     fn sanitized(proxy: Option<&str>) -> Option<String> {
         SavedSettings {
             proxy: proxy.map(str::to_string),
@@ -190,6 +228,8 @@ mod tests {
             auto_call_mode: true,
             queue_held: true,
             proxy: Some("http://proxy.corp:8080".into()),
+            stream_cookie_browser: Some("chrome".into()),
+            stream_playlist: true,
         };
         save(&p, &s).unwrap();
         assert_eq!(load(&p), (s, None));

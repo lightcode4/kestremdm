@@ -79,7 +79,11 @@ fn ytdlp_proxy(proxy: Option<&str>) -> Option<&str> {
     proxy.map(str::trim).filter(|p| !p.is_empty() && *p != "system")
 }
 
-pub async fn probe_stream(raw_url: &str, proxy: Option<&str>) -> Result<StreamProbeResult, String> {
+pub async fn probe_stream(
+    raw_url: &str,
+    proxy: Option<&str>,
+    cookie_browser: Option<&str>,
+) -> Result<StreamProbeResult, String> {
     let yt_dlp = find_binary("yt-dlp").ok_or_else(|| {
         "yt-dlp not found. Install it (e.g. `brew install yt-dlp ffmpeg`) to download streams."
             .to_string()
@@ -90,6 +94,12 @@ pub async fn probe_stream(raw_url: &str, proxy: Option<&str>) -> Result<StreamPr
     // yt-dlp reaches the network on its own, so it has to be told the route
     // separately: a proxy that covers the engine but not the video download is
     // worse than no proxy, because only some links fail.
+    // Only the allowlisted names reach here (settings.rs sanitizes), so the value
+    // cannot smuggle a flag into argv.
+    if let Some(browser) = cookie_browser.map(str::trim).filter(|b| !b.is_empty()) {
+        cmd.args(["--cookies-from-browser", browser]);
+    }
+
     if let Some(authority) = ytdlp_proxy(proxy) {
         cmd.arg("--proxy").arg(authority);
     }
@@ -191,6 +201,11 @@ pub async fn download_stream<F>(
     format_id: Option<&str>,
     headers: &HashMap<String, String>,
     output_stem: Option<&str>,
+    // Browser whose cookie jar yt-dlp may read, e.g. `chrome`. Login-walled sites
+    // (Instagram, X, members-only YouTube) answer only with a session.
+    cookie_browser: Option<&str>,
+    // Follow a playlist instead of the single item a URL points at.
+    playlist: bool,
     cancel: CancellationToken,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
@@ -203,14 +218,34 @@ where
 
     let mut cmd = Command::new(yt_dlp);
     let out_template = dest_dir.join(output_template_name(output_stem));
+    // With a title-based template the engine cannot guess the name yt-dlp chose, and
+    // the progress line reports only the stream before ffmpeg merges audio into it —
+    // 252 KB of a 476 KB file. The move step knows the final path, so ask for it.
+    let sidecar = dest_dir.join(format!(
+        ".kestrem-stream-{}-{}.paths",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    cmd.args([
+        "--print-to-file",
+        "after_move:filepath",
+        &sidecar.to_string_lossy(),
+    ]);
     cmd.args([
         "--newline",
-        "--no-playlist",
+        if playlist { "--yes-playlist" } else { "--no-playlist" },
         "--progress-template",
         "download:KESTREM|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
         "-o",
         &out_template.to_string_lossy(),
     ]);
+
+    if let Some(browser) = cookie_browser.map(str::trim).filter(|b| !b.is_empty()) {
+        cmd.args(["--cookies-from-browser", browser]);
+    }
 
     if let Some(authority) = ytdlp_proxy(proxy) {
         cmd.arg("--proxy").arg(authority);
@@ -267,6 +302,7 @@ where
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
+                let _ = std::fs::remove_file(&sidecar);
                 return Ok(dest_dir.to_path_buf());
             }
             line = reader.next_line() => {
@@ -289,6 +325,7 @@ where
         .map_err(|e| format!("yt-dlp wait failed: {e}"))?;
 
     if !status.success() {
+        let _ = std::fs::remove_file(&sidecar);
         let detail = stderr_tail
             .lock()
             .ok()
@@ -299,7 +336,12 @@ where
         });
     }
 
-    Ok(dest_dir.to_path_buf())
+    let produced = std::fs::read_to_string(&sidecar)
+        .ok()
+        .and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| PathBuf::from(l.trim())))
+        .filter(|p| p.exists());
+    let _ = std::fs::remove_file(&sidecar);
+    Ok(produced.unwrap_or_else(|| dest_dir.to_path_buf()))
 }
 
 /// yt-dlp output template: the requested stem (with `%` escaped for yt-dlp's template syntax),

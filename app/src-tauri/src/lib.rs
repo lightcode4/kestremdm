@@ -225,6 +225,15 @@ async fn set_proxy(state: State<'_, AppState>, proxy: Option<String>) -> Result<
     state.engine.set_proxy(proxy).await
 }
 
+#[tauri::command]
+async fn set_stream_options(
+    state: State<'_, AppState>,
+    cookieBrowser: Option<String>,
+    playlist: bool,
+) -> Result<(), String> {
+    state.engine.set_stream_options(cookieBrowser, playlist).await
+}
+
 /// What "system" currently resolves to. Read-only: Settings shows this so the
 /// word stops being a promise with no answer behind it.
 #[tauri::command]
@@ -526,6 +535,7 @@ pub fn run() {
             set_call_mode,
             set_auto_call_mode,
             set_proxy,
+            set_stream_options,
             detect_system_proxy,
             set_task_route,
             test_route,

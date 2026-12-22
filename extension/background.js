@@ -116,7 +116,10 @@ async function sendToKestrem({ url, filename, referer, stream }) {
     userAgent: navigator.userAgent,
     referer: referer || undefined,
     segments: cfg.segments,
-    stream: Boolean(stream),
+    // Page-first hosts are pages, not files: fetching the URL would hand us the HTML.
+    // Deciding here means the popup's "send this tab" and the overlay agree without
+    // either caller having to know the host list.
+    stream: Boolean(stream) || isPageFirst(url),
     proxy: (await routeForDownloads()) || undefined,
   };
   let resp = await postDownload(cfg, payload);
@@ -155,10 +158,22 @@ chrome.runtime.onStartup.addListener(() => {
 // ---------------------------------------------------------------------------
 
 // Sites yt-dlp extracts best from the page URL itself (best quality, audio merged, real title).
+// Every site here is on the list because yt-dlp has a named extractor for it; a
+// page URL from these hosts is handed to yt-dlp instead of being fetched as a file.
 const PAGE_FIRST_HOSTS = [
+  // Video, long form
   'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'vimeo.com', 'twitch.tv',
-  'dailymotion.com', 'tiktok.com', 'twitter.com', 'x.com', 'instagram.com',
-  'facebook.com', 'reddit.com', 'soundcloud.com', 'bilibili.com', 'streamable.com',
+  'dailymotion.com', 'streamable.com', 'rumble.com', 'odysee.com', 'bitchute.com',
+  'kick.com', 'nicovideo.jp', 'youku.com', 'iqiyi.com', 'v.qq.com', 'ixigua.com',
+  'bilibili.com', 'b23.tv', 'acfun.cn',
+  // Short form / social
+  'tiktok.com', 'douyin.com', 'iesdouyin.com', 'kuaishou.com', 'twitter.com', 'x.com',
+  'threads.net', 'threads.com', 'instagram.com', 'facebook.com', 'fb.watch',
+  'reddit.com', 'redd.it', 'tumblr.com', 'pinterest.com', 'snapchat.com',
+  'linkedin.com', 'vk.com', 'ok.ru', 'weibo.com', 't.me', 'telegram.me',
+  'xiaohongshu.com', 'xhslink.com', 'zhihu.com',
+  // Audio
+  'soundcloud.com', 'bandcamp.com', 'mixcloud.com', 'audiomack.com',
 ];
 // CDN hosts whose raw media URLs are useless on their own (split audio/video, expiring ranges).
 const IGNORED_MEDIA_HOSTS = ['googlevideo.com', 'fbcdn.net', 'cdninstagram.com'];

@@ -84,6 +84,10 @@ pub struct DownloadEngine {
     /// The proxy in force. Kept beside the client because changing it rebuilds
     /// the client, and the two must never disagree.
     proxy: Arc<RwLock<Option<String>>>,
+    /// Browser yt-dlp may read cookies from, allowlisted in settings.rs.
+    stream_cookie_browser: Arc<RwLock<Option<String>>>,
+    /// Follow playlist URLs instead of a single item.
+    stream_playlist: Arc<AtomicBool>,
     /// Where preferences are saved. `None` for engines that must not touch the
     /// user's saved settings: tests, and one-shot CLI downloads.
     settings_path: Option<PathBuf>,
@@ -589,6 +593,8 @@ impl DownloadEngine {
             auto_call_mode: Arc::new(AtomicBool::new(saved.auto_call_mode)),
             queue_held: Arc::new(AtomicBool::new(saved.queue_held)),
             proxy: Arc::new(RwLock::new(proxy)),
+            stream_cookie_browser: Arc::new(RwLock::new(saved.stream_cookie_browser.clone())),
+            stream_playlist: Arc::new(AtomicBool::new(saved.stream_playlist)),
             settings_path,
             settings_write: Arc::new(tokio::sync::Mutex::new(())),
             settings_error,
@@ -951,7 +957,27 @@ impl DownloadEngine {
 
     pub async fn probe_stream(&self, url: &str) -> Result<StreamProbeResult, String> {
         let proxy = self.effective_proxy().await;
-        probe_stream(url, proxy.as_deref()).await
+        let cookies = self.stream_cookie_browser.read().await.clone();
+        probe_stream(url, proxy.as_deref(), cookies.as_deref()).await
+    }
+
+    /// Which browser's cookie jar stream downloads may borrow, and whether a
+    /// playlist URL means the whole list. Both are read at task start, not at
+    /// queue time, so a setting changed while a link waits still applies.
+    pub async fn set_stream_options(
+        &self,
+        cookie_browser: Option<String>,
+        playlist: bool,
+    ) -> Result<(), String> {
+        let sanitized = settings::SavedSettings {
+            stream_cookie_browser: cookie_browser,
+            ..Default::default()
+        }
+        .sanitized()
+        .stream_cookie_browser;
+        *self.stream_cookie_browser.write().await = sanitized;
+        self.stream_playlist.store(playlist, Ordering::Relaxed);
+        self.persist_settings().await
     }
 
     pub fn sidecar_status(&self) -> SidecarStatus {
@@ -996,6 +1022,8 @@ impl DownloadEngine {
             auto_call_mode: self.auto_call_mode.load(Ordering::Relaxed),
             queue_held: self.queue_held.load(Ordering::Relaxed),
             proxy: self.proxy.read().await.clone(),
+            stream_cookie_browser: self.stream_cookie_browser.read().await.clone(),
+            stream_playlist: self.stream_playlist.load(Ordering::Relaxed),
         };
         settings::save(path, &current)
             .map_err(|e| format!("Applied, but it will reset when KestremDM restarts: {e}"))
@@ -1143,6 +1171,8 @@ impl DownloadEngine {
                 _ => None,
             },
             bridge_token: self.bridge_token.clone(),
+            stream_cookie_browser: self.stream_cookie_browser.read().await.clone(),
+            stream_playlist: self.stream_playlist.load(Ordering::Relaxed),
             sidecars: self.sidecars.clone(),
             queue_config: self.queue_config.read().await.clone(),
             rules: self.rules.read().await.clone(),
@@ -1804,6 +1834,8 @@ impl DownloadEngine {
             task.format_id.as_deref(),
             &task.headers,
             task.output_name.as_deref(),
+            self.stream_cookie_browser.read().await.as_deref(),
+            self.stream_playlist.load(Ordering::Relaxed),
             cancel.clone(),
             |p| {
                 if let Ok(mut guard) = tasks_ref.try_write() {
@@ -1831,8 +1863,23 @@ impl DownloadEngine {
                 t.status = DownloadStatus::Paused;
             } else {
                 match res {
-                    Ok(_) => {
+                    Ok(produced) => {
                         t.status = DownloadStatus::Completed;
+                        // Report the file that exists, not the pre-merge stream: yt-dlp's
+                        // progress line counts the video track alone, so a 476 KB video
+                        // would otherwise settle at 252 KB, under a name nobody can open.
+                        if produced.is_file() {
+                            if let Some(name) = produced.file_name().and_then(|n| n.to_str()) {
+                                t.filename = name.to_string();
+                            }
+                            if let Ok(meta) = std::fs::metadata(&produced) {
+                                t.total_bytes = Some(meta.len());
+                                t.downloaded_bytes = meta.len();
+                            }
+                            // Reveal and Open both act on `destination`; a folder would
+                            // select whatever is newest in it, not this video.
+                            t.destination = produced;
+                        }
                         if let Some(seg) = t.segments.first_mut() {
                             seg.completed = true;
                         }
