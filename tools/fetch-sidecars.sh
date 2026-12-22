@@ -21,14 +21,19 @@ mkdir -p "$vendor"
 arch=$(uname -m)
 case "$arch" in
   arm64) ffarch=arm64 ;;
-  x86_64) ffarch=x64 ;;
+  x86_64)
+    echo "no ffmpeg asset for x86_64 macOS yet; build one with tools/build-ffmpeg-lgpl.sh" >&2
+    exit 1 ;;
   *) echo "unsupported arch: $arch" >&2; exit 1 ;;
 esac
 
-# The build upstream publishes ffmpeg 6.0 arm64/x64 statically linked, which is
-# the property that matters here: Homebrew's ffmpeg is a 90-library tree that
-# cannot be copied into a bundle.
-ffbase=https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
+# Our own LGPL build, published as a release asset: Homebrew's ffmpeg is a
+# 90-library tree that cannot be copied into a bundle, and every advertised
+# static arm64 build (ffmpeg-static, osxexperts) is configured
+# --enable-gpl --enable-nonfree, which may not be redistributed at all. This one
+# is --disable-gpl --disable-nonfree with only Apple system frameworks linked;
+# tools/build-ffmpeg-lgpl.sh reproduces it byte for byte.
+ffbase=https://github.com/lightcode4/kestremdm/releases/download/sidecars-ffmpeg-lgpl-7.1.1
 yturl=https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos
 
 fetch() { # fetch <url> <dest> <floor-bytes>
@@ -55,8 +60,8 @@ fetch() { # fetch <url> <dest> <floor-bytes>
 }
 
 fetch "$yturl"                            "$vendor/yt-dlp"  20000000
-fetch "$ffbase/ffmpeg-darwin-$ffarch"     "$vendor/ffmpeg"  30000000
-fetch "$ffbase/ffprobe-darwin-$ffarch"    "$vendor/ffprobe" 30000000
+fetch "$ffbase/ffmpeg"                    "$vendor/ffmpeg"  15000000
+fetch "$ffbase/ffprobe"                   "$vendor/ffprobe" 15000000
 
 echo
 for f in yt-dlp ffmpeg ffprobe; do
@@ -66,6 +71,6 @@ echo
 "$vendor/yt-dlp" --version | sed 's/^/yt-dlp   /'
 "$vendor/ffmpeg" -version 2>&1 | head -1 | sed 's/^/ffmpeg   /'
 echo
-echo "licence: yt-dlp is Unlicense; these ffmpeg/ffprobe builds are"
-echo "         --enable-gpl --enable-nonfree (GPL v3 + nonfree), which is"
-echo "         redistributable only with their source offered."
+echo "licence: yt-dlp is Unlicense; ffmpeg/ffprobe are our own"
+echo "         --disable-gpl --disable-nonfree 7.1.1 build, LGPL v2.1-or-later,"
+echo "         and are redistributable with the app."

@@ -622,3 +622,57 @@ dmg. Before shipping one, swap the ffmpeg pair for an LGPL build (yt-dlp only ne
 the muxer) or build our own with `--disable-nonfree`; the app's merge path uses no
 GPL-only component. Windows ships gyan.dev essentials (GPL, no nonfree) and needs only
 the corresponding-source offer.
+
+## LGPL, not GPL: the ffmpeg we ship is our own build
+
+The first macOS bundle carried ffmpeg-static's arm64 binary, configured
+`--enable-gpl --enable-nonfree`. Nonfree components may not be redistributed at
+all, so that binary could never leave this machine inside a dmg. Windows had the
+milder version of the same problem: gyan.dev's essentials is GPL and obliges us to
+offer corresponding source.
+
+Both replaced:
+
+- **Windows** — `tools/fetch-sidecars.ps1` now takes BtbN's
+  `ffmpeg-master-latest-win64-lgpl.zip`. `ffmpeg -version` shows
+  `--enable-version3` with no `--enable-gpl` / `--enable-nonfree`.
+  `ffmpeg.exe` 139,506,176 B, `ffprobe.exe` 139,287,040 B.
+- **macOS** — built from ffmpeg 7.1.1 source here with
+  `--disable-gpl --disable-nonfree --disable-debug --disable-doc --enable-static
+  --disable-shared`; `ffmpeg -hide_banner -L` answers "GNU Lesser General Public
+  License … version 3" and `otool -L` lists only Apple frameworks, so there are no
+  other copyright holders to satisfy. `ffmpeg` 21,372,136 B,
+  `ffprobe` 21,280,376 B — the 45 MB each of the GPL build was mostly libraries
+  this app never calls. Reproducible via `tools/build-ffmpeg-lgpl.sh` (which also
+  `--publish`es the pair to the `sidecars-ffmpeg-lgpl-7.1.1` release, and is where
+  `tools/fetch-sidecars.sh` downloads them from, so a clean checkout needs no
+  local compiler run).
+
+Because our build is smaller, the bundles shrank even with the same three tools:
+
+| | GPL build | LGPL build |
+| --- | --- | --- |
+| macOS `.app` | 143.87 MiB | **97.67 MiB** |
+| macOS `.dmg` | — | **62.79 MiB** (65,838,304 B) |
+| Windows MSI | 112,836,608 B | **149,172,224 B**, sha256 `029525BD…F698` |
+
+The MSI grew because BtbN's LGPL static build is larger than gyan's essentials;
+that is the price of a licence that permits redistribution.
+
+Runtime, both platforms, with the local sidecar folder moved out of the way so the
+report has to come from the bundle:
+
+- Windows, `C:\kdm\msi_x4\PFiles\KestremDM\kestrem-app.exe`:
+  `ytDlpPath …\sidecars\yt-dlp.exe`, `ffmpegPath …\sidecars\ffmpeg.exe`; a stream
+  download of `watch?v=9bZkp7q19f0` finished `completed`,
+  `PSY - GANGNAM STYLE(강남스타일) M⧸V.mp4`, 154,899,111 / 154,899,111, on disk
+  154,899,111 B, probe `vp9 1920×1080` + `opus`.
+- macOS, `/Applications/KestremDM.app`: `…/Contents/Resources/sidecars/yt-dlp`,
+  `…/sidecars/ffmpeg`, `codesign --verify --deep --strict` → valid on disk; same
+  video through the app → `completed`, 154,899,106 / 154,899,106 B on disk, probe
+  `vp9 1920×1080` + `opus`; window still `304,245 1120×660`.
+- The installed copies on both machines were then overwritten with the MSI payload
+  and the new `.app`, and both report the local install paths.
+
+Still arm64-only: the `.app` is thin arm64, so there is no x86_64 ffmpeg asset yet
+and `fetch-sidecars.sh` says so instead of quietly shipping a GPL one.
