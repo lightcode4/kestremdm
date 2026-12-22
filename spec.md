@@ -136,3 +136,28 @@ $tray = <HWND of class "tray_icon_app" for the pid>
 
 Pass: visibility flips on every post, the window returns at the same rect, `Responding` stays True.
 Not covered by this: the right-click menu, which needs a real pointer to own the foreground.
+
+## W2 — On Windows the window opens compact, not maximized
+
+A download manager opens as a window you put beside a browser. This one opened as the work area.
+
+Verify: launch the built exe, then
+
+```powershell
+# IsZoomed must be False and the outer size must be about 66% x 62% of the monitor
+$h = <HWND of class "Tauri Window" for the pid>
+[W]::IsZoomed($h)            # False
+# and the first frame is centred rather than pinned to -7,-7
+```
+
+Last known (2560x1600 panel, 150% scaling): `IsZoomed` False, outer `1712x1048` device px
+(`1690x992` client = 66% x 62% of the panel, `1127x661` logical), at `283,163`, with the whole UI
+inside it — rail, filters, rows, footer.
+
+Two traps worth keeping, both measured rather than reasoned:
+
+- The configured size is not honoured on its own: with `1120x660` in `tauri.conf.json` the window
+  still came up with `is_maximized()` true and outer `2582x1550` device px — the work area. The
+  size has to be applied in `setup` after `unmaximize()`.
+- `set_size(LogicalSize)` applies 1:1 as device pixels on this box: asking for `1120x660` produced
+  an outer `1135x697`. Compute the target in device pixels from `monitor.size()` instead.

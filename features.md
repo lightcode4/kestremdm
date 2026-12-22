@@ -58,3 +58,4 @@ the release build, not on `npm run dev`.
 - O2 `SPEED` column prints `done` on a completed segment. **Decision: keep.** The row is muted and its bar hidden, and neither reads as "finished"; the word is the only thing that says so. A rate there would be a number about the past in a column about now.
 - ~~O3~~ empty 60-second chart: already draws one hairline at zero and no grid; confirmed on the running bundle.
 - ~~O4~~ `docs/ui/*.png` tracked with `docs/ui/README.md`; `docs/ui-probe.png` deliberately left untracked.
+| A9 | Window opens compact, not maximized | Windows: `IsZoomed` false, outer ≈ 66%×62% of the monitor, centred | pass — 1712x1048 device px (1690x992 client, 1127x661 logical) at 283,163 on a 2560x1600 panel; whole UI fits |

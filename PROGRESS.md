@@ -274,3 +274,27 @@ The tray results from earlier today were measured on the 19,480,576 B binary, so
 the packaged one (pid 4760, `5BF4BB5A…CA18A4`): `CloseMainWindow()` True, `vis=False`, tray window at
 `264188`, first click `vis=True`, second click `vis=False`, bridge on `:9420` throughout. The
 `ERR_CONNECTION_REFUSED` screenshots are not used as UI evidence.
+
+## 2026-12-22 — it opened as the work area, not as a window
+
+The owner's complaint was exact: download managers do not open full screen. On Windows this one did.
+
+Chain of measurements, each one correcting the last guess:
+
+| what I assumed | what the machine said |
+|----------------|------------------------|
+| the window is maximized because of the config | `is_maximized()` true inside `setup`, outer `2582x1550` device px — but `tauri.conf.json` said `1120x660`, `maximized: false` |
+| sizing it in `setup` will fix the size | `set_size(LogicalSize(1120,660))` produced outer `1135x697` — the logical size landed 1:1 as device pixels |
+| `PhysicalSize(w * scale)` with `scale_factor()` will fix that | `scale_factor()` reads `1.5` at that point, yet the result was identical: the size is applied before the window has settled |
+| maybe the launcher maximized it | same result from `Start-Process -WindowStyle Normal` and from `explorer.exe` |
+
+Fix, in `lib.rs` `setup`, Windows-only: `unmaximize()`, then set `PhysicalSize` computed from
+`monitor.size()` — 66% x 62% of the panel — then `center()`. Measured on the deployed build
+(pid 32064, `E9146828…976F`, 19,877,888 B): `IsZoomed` False, outer `1712x1048`, client `1690x992`
+(`1127x661` logical), at `283,163` on a 2560x1600 panel at 150%, and the whole UI — rail with
+Library/Disk/Queue, four filters, both rows, footer `Extension bridge listening · :9420` — fits
+inside it.
+
+`tauri.conf.json` moved from `1280x800 / min 940x600` to `1120x660 / min 900x520` so both
+platforms open at the same compact size; on macOS the config is honoured as-is, so that machine
+will pick the new size up on its next rebuild.

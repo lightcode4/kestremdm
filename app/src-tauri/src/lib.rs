@@ -347,6 +347,26 @@ pub fn run() {
                 }
             });
 
+            // 1b. Open compact, the way a download manager does — a list you glance at, not a
+            // canvas you live in. Windows only needs the correction, and both facts below were
+            // measured on a 2560x1600 panel at 150% scaling:
+            //   * the configured size came up MAXIMIZED — `is_maximized()` true inside `setup`,
+            //     outer 2582x1550 device px — so the geometry has to be applied after
+            //     un-maximizing, not left to tauri.conf;
+            //   * `set_size(LogicalSize)` lands 1:1 as device pixels here (asked 1120x660, got
+            //     1135x697 outer), so the target is computed in device pixels from the monitor.
+            #[cfg(target_os = "windows")]
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unmaximize();
+                if let Ok(Some(mon)) = win.current_monitor() {
+                    let size = mon.size();
+                    let w = (size.width as f64 * 0.66).round() as u32;
+                    let h = (size.height as f64 * 0.62).round() as u32;
+                    let _ = win.set_size(tauri::PhysicalSize::new(w, h));
+                }
+                let _ = win.center();
+            }
+
             // 2. Build native Menubar / System Tray icon + menu
             // A downloader that dies when its window closes is a downloader that cannot
             // finish a download the user walked away from. Close hides the window and
