@@ -198,3 +198,35 @@ the same capture, so the two-unit difference is the colour pipeline, not a wrong
 
 Also visible in the same frame: the inspector's RT column ends 31 device px clear of the scrollbar
 thumb, and the footer reads `Extension bridge listening · :9420` rather than claiming a browser.
+
+## 2026-12-22 — the Windows tray finally carries a picture
+
+"Closing the window should put the app in the tray" had been reported pass on the strength of a live
+process and a `tray_icon_app` window. That is not the contract: the user who closes the window needs
+an icon to click. On Windows the entry was being added with no bitmap, because
+`app.default_window_icon()` is only `Some` when the config gives the *window* an icon, and this
+config only lists `bundle.icon`. `b17ccbd` falls back to `icons/32x32.png` through
+`Image::from_bytes` (which needs the `image-png` feature on `tauri 2.13`) and, on Windows only, sets
+`show_menu_on_left_click(false)` so left click means "show the window" and right click means "menu".
+
+Measured on the rebuilt exe (`4365D6A8…C4AB4`, 19,480,576 B, deployed over
+`%LOCALAPPDATA%\KestremDM\kestrem-app.exe`, hash equal at both paths):
+
+| check | result |
+|-------|--------|
+| `CloseMainWindow()` | True, pid 31304 still alive |
+| window after close | `Tauri Window | KestremDM | vis=False` + `tray_icon_app` present |
+| bridge | `:9420` Listen |
+| notification area | `NotifyItemIcon` button "KestremDM — Idle" |
+| icon bitmap | `IconSnapshot` = 1,362 B PNG, `89 50 4E 47` |
+| icon decode | stderr empty — no `tray icon decode failed` |
+
+Two lessons went into `spec.md` (W1). First, a tray *window* is not a tray *icon*; the contract is a
+`NotifyItemIcon` with a snapshot, which is why the registry's `NotifyIconSettings\…\IconSnapshot`
+is the cheapest hard evidence. Second, the earlier "there is no icon" reading was taken on the wrong
+shell: `omni_device_use` binds the PIP desktop by default, and that taskbar is not the one the app
+registers into. Only after `gcu.switchDesktop('main')` did the entry appear.
+
+Left open: the left-click restore was not exercised this round, because input authority stayed
+paused while the desktop was in use. The handler is unchanged from `d6cdf94` (toggle on
+`TrayIconEvent::Click{Left,Up}`), and the same code path is what brings the window back on macOS.

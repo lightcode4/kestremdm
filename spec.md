@@ -97,3 +97,30 @@ exactly N rows.
 
 Verify: with 4 rows selected, `Remove` → one toast, day total drops by the 4 rows' bytes; `Undo`
 restores the previous count and byte total.
+
+## W1 — On Windows, closing the window leaves the app in the notification area
+
+Closing the main window must hide it, keep the process and the bridge alive, and leave a tray
+entry that carries a bitmap and the live tooltip. A tray window (`tray_icon_app`) is not the
+contract; a `NotifyItemIcon` in the notification area with an icon is.
+
+Verify (PowerShell, after launching the built `kestrem-app.exe`):
+
+```powershell
+$p = Get-Process kestrem-app; $p.CloseMainWindow()          # True
+$p.Refresh(); -not $p.HasExited                             # True
+# main window still exists, hidden; tray window exists
+# EnumWindows over the pid: "Tauri Window | KestremDM | vis=False", "tray_icon_app | vis=False"
+(Get-NetTCPConnection -LocalPort 9420).State                # Listen
+# the shell captured a bitmap for the entry:
+(Get-ItemProperty 'HKCU:\Control Panel\NotifyIconSettings\*' |
+  Where-Object ExecutablePath -like '*kestrem*').IconSnapshot[0..3]   # 137 80 78 71  (\x89PNG)
+```
+
+Last known: pid 31304, `CloseMainWindow()` True, alive True, main window `vis=False`,
+`tray_icon_app` present, `:9420` Listen, tray button "KestremDM — Idle" with a 1,362 B PNG
+snapshot, and no `tray icon decode failed` on stderr.
+
+Watch out: `omni_device_use` on Windows defaults to the PIP desktop, whose taskbar belongs to a
+different shell. The app's own tray entry only shows on the visible desktop's taskbar
+(`gcu.switchDesktop('main')` first).
