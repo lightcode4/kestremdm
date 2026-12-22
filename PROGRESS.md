@@ -298,3 +298,9 @@ inside it.
 `tauri.conf.json` moved from `1280x800 / min 940x600` to `1120x660 / min 900x520` so both
 platforms open at the same compact size; on macOS the config is honoured as-is, so that machine
 will pick the new size up on its next rebuild.
+
+macOS picked the same size up from the config alone (no Windows-only code runs there): rebuilt
+`ab02bbc`, installed to `/Applications/KestremDM.app` (20.72 MiB, binary 21,289,360 B), launched —
+pid 52342, window `304,245 1120x660` via `System Events`. At that size the telemetry view still
+works: the rail is a scroll container (`overflow-y:auto; min-height:0`, the comment in `theme.css`
+records the same bug on a short window), and the queue list scrolls under it.
