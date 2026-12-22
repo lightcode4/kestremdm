@@ -46,8 +46,11 @@ if (Need "yt-dlp.exe") {
 if ((Need "ffmpeg.exe") -or (Need "ffprobe.exe")) {
   $zip = Join-Path $env:TEMP "kestrem-ffmpeg.zip"
   $dir = Join-Path $env:TEMP "kestrem-ffmpeg-x"
-  Write-Host "fetching ffmpeg (gyan.dev essentials)"
-  Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip -TimeoutSec 1800
+  Write-Host "fetching ffmpeg (BtbN win64, LGPL build)"
+  # LGPL, not gyan.dev's GPL essentials: the installer redistributes this binary,
+  # and the merge path needs no GPL-only component. BtbN publishes static win64
+  # archives per licence; the lgpl one is the only redistributable choice.
+  Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip" -OutFile $zip -TimeoutSec 1800
   if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
   Expand-Archive -Path $zip -DestinationPath $dir -Force
   foreach ($n in @("ffmpeg.exe", "ffprobe.exe")) {
