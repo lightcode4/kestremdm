@@ -440,3 +440,22 @@ Build `KestremDM.app` 20.79 MiB, `kestrem-app` 21,369,744 B sha256 `88eb025a…`
 above. A clean Windows box has neither, so the first stream there fails with "yt-dlp not found"
 until they are installed or shipped as sidecars. Windows MSI has not been rebuilt from
 `bdfd49c` — that environment is not online in this session.
+
+## Shipped media tools beat PATH, and Settings says which copy is running
+
+`find_binary` searched `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, then PATH — so a
+bundled yt-dlp would have been ignored on any machine that also had one. It now checks the
+executable's own folder first (`<exe>/<name>`, `<exe>/sidecars/<name>`, and on macOS
+`Contents/Resources[/sidecars]`), then falls back to the old order. `SidecarStatus` gained
+`ytDlpPath` / `ffmpegPath`, printed in Settings → Media under *Sign in as*, so "missing" is a
+reason instead of a guess.
+
+| step | `sidecars.ytDlpPath` |
+| --- | --- |
+| this Mac, stock | `/opt/homebrew/bin/yt-dlp` |
+| stub dropped at `…/Contents/Resources/sidecars/yt-dlp`, relaunch | `/Applications/KestremDM.app/Contents/Resources/sidecars/yt-dlp` |
+| stub deleted, relaunch | `/opt/homebrew/bin/yt-dlp` |
+
+G1 143 passed (added `sidecar_status_names_the_path_it_found`), G3 clean, bundle 20.80 MiB.
+Still not shipped inside the bundle: the binaries themselves (~17 MB yt-dlp, ~80 MB ffmpeg) add
+that much to every installer, so the decision to include them is the owner's, not a default.
