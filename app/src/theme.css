@@ -984,6 +984,10 @@ body {
      nine rows of exactly 20px, so at rest the edge always falls in a gap. */
   max-height: 200px;
   overflow-y: auto;
+  /* The overlay scrollbar is drawn on top of the content, so the RT column used
+     to end under the thumb: digits to 2525 device px, thumb at 2514-2523. The
+     gutter keeps the numbers off the bar and leaves the panel edge to the bar. */
+  padding-right: 12px;
   font-family: var(--mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
