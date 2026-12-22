@@ -250,3 +250,27 @@ the same rect.
 Not measured: the right-click menu. Posting `WM_RBUTTONUP` (0x0205) produced no `#32768` popup
 window and left the app responsive — `TrackPopupMenu` needs the foreground, which a posted message
 from another process does not carry. That one needs a real mouse and is left to the owner.
+
+## 2026-12-22 — the exe I deployed painted Chromium's error page
+
+Deployed the release binary, launched it, captured the window with `PrintWindow(PW_RENDERFULLCONTENT)`
+and got "Hmmm… can't reach this page / localhost refused to connect / ERR_CONNECTION_REFUSED". The
+app was alive, the bridge was listening, and nothing had failed to build — the binary was simply a
+**dev** binary: `tauri`'s build script sets `cfg(dev)` whenever the `custom-protocol` feature is
+absent (`tauri-2.13.0/build.rs:260-265`), and this crate never declares it, so `devUrl`
+(`http://localhost:1420`) is what `generate_context!` embeds.
+
+| build | bytes | sha256 | window |
+|-------|-------|--------|--------|
+| `cargo build --release -p kestrem-app` | 19,480,576 | `4365D6A8…C4AB4` | `ERR_CONNECTION_REFUSED` |
+| `npx tauri build --bundles msi` | 19,884,544 | `5BF4BB5A…CA18A4` | rail + `Today 2 · 89 MB` |
+| `cargo build --release --features tauri/custom-protocol` | 19,884,544 | `5BF4BB5A…CA18A4` | same |
+
+The third row matters more than the first: the documented command now reproduces the packaged
+binary byte for byte, so a Windows build can be trusted without going through WiX. `Agents.md` §3
+carries the warning; the 400,288 B difference is the frontend the dev build does not embed.
+
+The tray results from earlier today were measured on the 19,480,576 B binary, so they were re-run on
+the packaged one (pid 4760, `5BF4BB5A…CA18A4`): `CloseMainWindow()` True, `vis=False`, tray window at
+`264188`, first click `vis=True`, second click `vis=False`, bridge on `:9420` throughout. The
+`ERR_CONNECTION_REFUSED` screenshots are not used as UI evidence.

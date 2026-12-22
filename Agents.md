@@ -55,6 +55,13 @@ library crates rather than in our code:
 - MSI packaging installs per machine, so `msiexec /i` returns 1925/1603 in an unelevated session.
   `msiexec /a … TARGETDIR=…` extracts the payload and is enough to verify what the package
   contains when no admin prompt is available.
+- **A bare `cargo build --release` produces a dev binary.** `tauri`'s build script sets
+  `cfg(dev)` when the `custom-protocol` feature is off, and this crate does not declare it, so
+  the binary loads `devUrl` and the window shows Chromium's `ERR_CONNECTION_REFUSED` at
+  `localhost` — with no build error anywhere. Build release binaries with
+  `npx tauri build` or `cargo build --release -p kestrem-app --features tauri/custom-protocol`;
+  both produce the same 19,884,544 B / sha256 `5BF4BB5A…CA18A4` executable here, while the bare
+  build is 19,480,576 B and paints nothing.
 
 ## 4. The gates
 
