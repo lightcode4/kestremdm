@@ -93,3 +93,31 @@ the tray item or ⌘Q.
   handshake is not (no unpacked extension exists on this machine).
 - P3 (WiX MSI) and P5 (winget CLA) stay blocked outside the code: non-ASCII profile path and a CLA
   only the owner can sign.
+
+## 2026-12-22 — G6 checked on the other platform, and the MSI that used to fail
+
+Pushed `4304215`, pulled it on Windows, rebuilt the app there and ran it. The same two rows that
+used to read `Today 2 · 164 MB` now read:
+
+| Surface | Text |
+|---------|------|
+| day header | `Today 2 · 89 MB` |
+| rail Library | `89 MB` |
+
+64 MiB finished + 24.69 MiB of 100 MiB failed is 88.69 MiB, so the two surfaces finally agree with
+each other and with the disk. That closes G6 on Windows as well as macOS.
+
+Rebuilding there first meant fixing the toolchain, which is not the toolchain the notes assumed:
+`rustc -V -v` says `host: x86_64-pc-windows-gnu`, so a plain `cargo build` wants gcc/ar/as/ld/dlltool,
+and mingw's `ar` cannot open a cache under `C:\Users\𓂀\...`. A portable w64devkit on `PATH` plus a
+robocopy of `CARGO_HOME` to `C:\kdm\cargo` produced a clean release build (1m50s) and the binary runs
+(pid 26868, bridge on :9420, window renders).
+
+With the build working, `--bundles msi` stopped failing: candle and light both succeed from the ASCII
+path and produce `KestremDM_0.4.3_x64_en-US.msi`, 8,568,832 B,
+sha256 `3A9012E24E9B361F619B0387103AFA5B34B80299B2C9B739250A66630A3B6E7C`. P3 is therefore a
+path problem, not a WiX problem. What remains out of reach here is the install itself: the MSI is
+per-machine, `msiexec /i /qn` returns 1925 "you do not have sufficient privileges" in this unelevated
+session, so the payload was verified with `/a` extraction instead (`kestrem-app.exe`, 19,639,296 B).
+
+P5 (winget) is unchanged: the CLA is the owner's to sign.

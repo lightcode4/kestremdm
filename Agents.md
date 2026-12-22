@@ -41,6 +41,21 @@ Windows packaging note: WiX and NSIS both fail when the user profile path contai
 characters. Build under an ASCII path (e.g. `C:\kdm`) or in CI; the installed app itself runs
 fine from a non-ASCII profile.
 
+The Windows box's default toolchain is **GNU-hosted** (`rustc -V -v` reports
+`host: x86_64-pc-windows-gnu`), so a plain `cargo build` targets `x86_64-pc-windows-gnu` and needs
+a C toolchain plus binutils, not MSVC's `cl.exe`. Three things have to hold or the build dies in
+library crates rather than in our code:
+
+- `gcc/ar/as/ld/dlltool` on `PATH` — a portable mingw-w64 tree works (`C:\kdm\w64x\w64devkit\bin`).
+  Without `dlltool` rustc fails on `windows-sys` with `error calling dlltool`; adding only
+  `dlltool` is not enough, binutils' `dlltool` shells out to `as`.
+- `CARGO_HOME` on an ASCII path (`C:\kdm\cargo`, mirrored with robocopy). mingw `ar` cannot open
+  the `𠮷`-style profile directory, so `ring`'s `ar cq …` fails on the crate cache under
+  `C:\Users\𓂀\.cargo`. Installing another toolchain is not required; the path is the problem.
+- MSI packaging installs per machine, so `msiexec /i` returns 1925/1603 in an unelevated session.
+  `msiexec /a … TARGETDIR=…` extracts the payload and is enough to verify what the package
+  contains when no admin prompt is available.
+
 ## 4. The gates
 
 Run these before any commit that touches Rust, and the UI ones before any commit that touches
