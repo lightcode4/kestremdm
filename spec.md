@@ -196,3 +196,23 @@ select payload from downloads where payload like '%<name>%'
 Last known: `kdm-ext-test4.bin`, 5,242,880 B, sha256 `9201b58f…6254` on both sides; popup badge
 `ONLINE · 0.0 MB/s` / `PAIRED · AUTO`; 8 `native_host` unit tests green, two of them against a real
 one-shot TCP stub.
+
+## W4 — a social page URL ends as the real file, at its real size
+
+A page URL from a covered host must be a `stream` task (never an HTTP fetch of the HTML), and
+the finished row must describe the file that exists — not the pre-merge track yt-dlp's progress
+line reports.
+
+1. `POST /download` with `{"url":"https://www.youtube.com/watch?v=jNQXAC9IVRw","stream":true}`
+   through the bridge, poll `GET /api/snapshot` until the row leaves `active`.
+2. Pass: `status: completed`, `filename` is the video's title (not `<host>_stream.mp4`),
+   `totalBytes == downloadedBytes ==` the on-disk size, `destination` is a file.
+
+Last run: `closed` — `completed`, `Me at the zoo.mp4`, 475,990 / 475,990, destination a
+475,990 B file. The same URL before the fix reported 252,182 B because only the video track had
+been counted.
+
+`GET /api/snapshot` also exposes `streamCookieBrowser` / `streamPlaylist`. Setting them via
+`POST /api/stream-options` must echo back in the snapshot, and an unknown browser name must be
+stored as `null` rather than passed to yt-dlp. Last run: `chrome`/`true` echoed; `netscape` →
+`null`.
