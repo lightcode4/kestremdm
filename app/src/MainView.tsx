@@ -281,8 +281,11 @@ export default function MainView(p: Props) {
     if (current) document.getElementById(`pu-row-${current.id}`)?.scrollIntoView({ block: 'nearest' });
   }, [current?.id]);
 
+  /* The bridge binding a port is all this view knows. Saying "extension
+     connected" while the port is merely listening is a claim the snapshot
+     cannot support: an app with no extension installed printed it anyway. */
   const bridge = p.snapshot.bridgeListening
-    ? { tone: 'ok', text: 'Browser extension connected' }
+    ? { tone: 'ok', text: `Extension bridge listening · :${p.snapshot.bridgePort}` }
     : p.snapshot.bridgeError
       ? { tone: 'bad', text: `Extension bridge down — ${p.snapshot.bridgeError}` }
       : { tone: 'idle', text: 'Starting extension bridge…' };
