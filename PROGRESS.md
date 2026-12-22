@@ -561,3 +561,64 @@ macOS is still not bundling them: `KestremDM.app` remains 20.8 MiB and relies on
 `Contents/Resources/sidecars` drop. Doing it there needs the same vendor mapping in a
 `tauri.macos.conf.json` plus a decision about a 245 MB dmg — the user has only asked for the
 Windows build so far.
+
+## The macOS app carries yt-dlp and ffmpeg too
+
+Same shape as Windows: `tools/fetch-sidecars.sh` fills the gitignored
+`app/src-tauri/vendor/`, and `app/src-tauri/tauri.macos.conf.json` maps it
+
+```json
+"bundle": { "resources": {
+  "vendor/yt-dlp": "sidecars/yt-dlp",
+  "vendor/ffmpeg": "sidecars/ffmpeg",
+  "vendor/ffprobe": "sidecars/ffprobe" } }
+```
+
+`bundle.resources` lands under `Contents/Resources/`, so the destination is
+`Contents/Resources/sidecars/` — the path `find_binary` checks second, right after
+`Contents/MacOS/`. `tools/build-macos.sh` runs the fetch before bundling
+(`SKIP_SIDECARS=1` skips it for a UI-only loop). Fetches have size floors and are
+idempotent, so a re-run costs nothing.
+
+Which binary: Homebrew's ffmpeg is a 90-library tree and cannot be copied into a
+bundle, so the script takes the statically linked arm64 build from
+`eugeneware/ffmpeg-static` b6.1.1 (ffmpeg 6.0) and yt-dlp's own `yt-dlp_macos`.
+`uname -m` picks `-arm64` or `-x64` for the ffmpeg pair.
+
+Measured:
+
+| | before | now |
+| --- | --- | --- |
+| app bundle | 20.82 MiB | **143.87 MiB** |
+| `Contents/Resources/sidecars/` | absent | `yt-dlp` 37,929,376 B, `ffmpeg` 45,568,216 B, `ffprobe` 45,528,808 B |
+| signature | ad-hoc | `codesign --verify --deep --strict` → `valid on disk`, `satisfies its Designated Requirement` |
+
+Runtime, `/Applications/KestremDM.app`, from `/api/snapshot`:
+
+```
+ytDlpPath  /Applications/KestremDM.app/Contents/Resources/sidecars/yt-dlp
+ffmpegPath /Applications/KestremDM.app/Contents/Resources/sidecars/ffmpeg
+```
+
+Those paths are the bundled copies, not `/opt/homebrew/bin` — `find_binary` prefers
+the executable's own neighbourhood, and the assertion is the reported string, not a
+guess. Both binaries execute out of the signed bundle:
+
+- `sidecars/ffmpeg -version` → `ffmpeg version 6.0`
+- `sidecars/yt-dlp -f "bv*[height<=240][ext=mp4]+ba[ext=m4a]" --ffmpeg-location …` →
+  `[download] … f395.mp4`, `[download] … f258.m4a`, `[Merger] Merging formats into
+  "/tmp/kdm-merge2.mp4"`, result 38,487,634 B, probe reports `av1` + `aac`. A forced
+  separate-stream download is the only case that actually proves the merger runs.
+- Through the app's own pipeline, `watch?v=aqz-KE-bpKQ`: `active` while pulling
+  701,544,095 B of video and 30,767,611 B of audio, then `completed`,
+  `Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film.mp4`,
+  732,500,502 / 732,500,502, destination is that file, on disk 732,500,502 B,
+  probe `av1 3840×2160` + `aac`. Window still opens compact at `304,245 1120×660`.
+
+Licence, unchanged from the Windows note but sharper for macOS: this ffmpeg 6.0 build
+is configured `--enable-gpl --enable-nonfree`, i.e. GPL v3 plus components that may
+not be redistributed at all. That is fine for a local build; it is not fine to post a
+dmg. Before shipping one, swap the ffmpeg pair for an LGPL build (yt-dlp only needs
+the muxer) or build our own with `--disable-nonfree`; the app's merge path uses no
+GPL-only component. Windows ships gyan.dev essentials (GPL, no nonfree) and needs only
+the corresponding-source offer.

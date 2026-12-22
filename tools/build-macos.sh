@@ -33,6 +33,13 @@ else
   export CC CXX AR RANLIB CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER PATH
 fi
 
+# The bundle carries yt-dlp/ffmpeg/ffprobe; fetch them first so a clean checkout
+# still installs as a working downloader. Idempotent, and skippable for a fast
+# UI-only loop with SKIP_SIDECARS=1.
+if [ "${SKIP_SIDECARS:-0}" != "1" ]; then
+  tools/fetch-sidecars.sh
+fi
+
 cd app
 if [ "$bundles" = "app" ]; then
   exec npx tauri build --bundles app
