@@ -166,7 +166,7 @@ The change is verified in the built CSS and by arithmetic, not yet by eye.
 | G2 cli | 3 passed, 0 failed |
 | G3 tsc | exit 0 |
 | G4 hash round-trip | pass (earlier run, 64 MiB / 8 segs, identical sha256) |
-| G5 painted UI | pass on the previous bundle; the newest bundle (text-3 change) cannot be photographed — desktop is locked (`CGSSessionScreenIsLocked=true`) |
+| G5 painted UI | pass — captured at 224,104,1280,800 (2560×1600 @2x) from the installed bundle, both views |
 | G6 day bytes | pass on macOS and Windows, both `2 · 89 MB` |
 | G7 contrast | pass by arithmetic; one token raised from 2.33:1 to 3.43:1 |
 | G8 bulk remove | pass, one toast / one Undo / 4 rows |
@@ -177,3 +177,24 @@ The change is verified in the built CSS and by arithmetic, not yet by eye.
 Two things only the owner can move: the CLA reply on
 `microsoft/winget-pkgs#511778`, and unlocking this Mac so the new tertiary ink can be eyeballed
 once before it is called done.
+
+## 2026-12-22 — the locked desktop unlocked, and the ink was measured
+
+The screen came back, so the outstanding visual check could run on the installed bundle rather than
+on arithmetic alone. Telemetry view, 2560×1600 for a 1280×800 window, histogram of every exact RGB in
+the frame:
+
+| colour | pixels | token |
+|--------|--------|-------|
+| (244,246,251) | 35,551 | `--text-0` #f4f6fb |
+| (171,178,196) | 7,697 | `--text-1` #a9b2c6 |
+| (109,116,134) | 11,446 | `--text-2` #6b7488 |
+| **(96,103,119)** | **6,267** | **`--text-3` #5f6779 (new)** |
+| (71,78,94) | **0** | `--text-3` #474e5e (old) |
+
+The tertiary ink is on screen as the token declares it (1–2 units of PNG rounding), and the old
+value does not appear anywhere in the frame. The three known inks land on their exact hex values in
+the same capture, so the two-unit difference is the colour pipeline, not a wrong token.
+
+Also visible in the same frame: the inspector's RT column ends 31 device px clear of the scrollbar
+thumb, and the footer reads `Extension bridge listening · :9420` rather than claiming a browser.

@@ -38,7 +38,7 @@ the release build, not on `npm run dev`.
 | A3 | Day groups with count and on-disk bytes | G6 | pass — `2 · 89 MB` after fix |
 | A4 | Row range selection (⇧click, ⇧↑↓) and one-act bulk remove with one Undo | G8 | pass |
 | A5 | Telemetry view with per-segment inspector | G5 | pass |
-| A6 | Dark and light themes from one token set | G7 | pass |
+| A6 | Dark and light themes from one token set | G7 | pass — token audit clean; every ink clears its floor; tertiary ink measured in the shipped build at (96,103,119) against the `#5f6779` the token declares, with zero pixels of the old value |
 | A7 | Add-download dialog with preflight (size, space, segments) | G5 | pass |
 | A8 | Tray menu, and close keeps the engine running | window close leaves the process alive, dock icon brings it back | pass — pid alive with 0 windows, bridge still on :9420 |
 
