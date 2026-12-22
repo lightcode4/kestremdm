@@ -225,13 +225,21 @@ async fn set_proxy(state: State<'_, AppState>, proxy: Option<String>) -> Result<
     state.engine.set_proxy(proxy).await
 }
 
-#[tauri::command]
-async fn set_stream_options(
-    state: State<'_, AppState>,
-    cookieBrowser: Option<String>,
+/// One object rather than two positional args: a nested struct cannot be mistaken
+/// for the wrong argument when the two names have different letter cases.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamOptions {
+    cookie_browser: Option<String>,
     playlist: bool,
-) -> Result<(), String> {
-    state.engine.set_stream_options(cookieBrowser, playlist).await
+}
+
+#[tauri::command]
+async fn set_stream_options(state: State<'_, AppState>, options: StreamOptions) -> Result<(), String> {
+    state
+        .engine
+        .set_stream_options(options.cookie_browser, options.playlist)
+        .await
 }
 
 /// What "system" currently resolves to. Read-only: Settings shows this so the

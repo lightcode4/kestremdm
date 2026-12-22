@@ -893,8 +893,7 @@ export default function App() {
       failures.push(`proxy (${String(e)})`)
     );
     await invoke('set_stream_options', {
-      cookieBrowser: editCookieBrowser || null,
-      playlist: editPlaylist,
+      options: { cookieBrowser: editCookieBrowser || null, playlist: editPlaylist },
     }).catch((e) => failures.push(`media options (${String(e)})`));
     await invoke('save_rules', { rules: editRules }).catch((e) =>
       failures.push(`rules (${String(e)})`)
@@ -2684,17 +2683,8 @@ export default function App() {
                   <div>
                     <div className="dl-label">Sign in as</div>
                     <div className="dl-sub">
-                      Videos behind a login — Instagram, X, members-only YouTube — need
-                      the session from a browser on this machine. Read only when a video
-                      needs it.
-                    </div>
-                    <div className="dl-sub" data-missing={!snapshot.sidecars.ytDlpAvailable || undefined}>
-                      yt-dlp:{' '}
-                      {snapshot.sidecars.ytDlpAvailable
-                        ? snapshot.sidecars.ytDlpPath || 'found'
-                        : 'not found — video pages cannot be fetched'}
-                      {'  ·  '}
-                      ffmpeg: {snapshot.sidecars.ffmpegAvailable ? 'found' : 'not found — no audio merge'}
+                      Login-walled videos use that browser’s session. Read only when a
+                      video needs it.
                     </div>
                   </div>
                   <div className="st-presets" role="group" aria-label="Cookies from browser">
@@ -2737,6 +2727,14 @@ export default function App() {
                     />
                     Follow the whole list
                   </label>
+                </div>
+                <div className="st-deps">
+                  <span data-missing={!snapshot.sidecars.ytDlpAvailable || undefined}>
+                    yt-dlp {snapshot.sidecars.ytDlpAvailable ? snapshot.sidecars.ytDlpPath || 'found' : 'not found — video pages cannot be fetched'}
+                  </span>
+                  <span data-missing={!snapshot.sidecars.ffmpegAvailable || undefined}>
+                    ffmpeg {snapshot.sidecars.ffmpegAvailable ? snapshot.sidecars.ffmpegPath || 'found' : 'not found — no audio merge'}
+                  </span>
                 </div>
               </section>
 
