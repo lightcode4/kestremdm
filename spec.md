@@ -161,3 +161,38 @@ Two traps worth keeping, both measured rather than reasoned:
   size has to be applied in `setup` after `unmaximize()`.
 - `set_size(LogicalSize)` applies 1:1 as device pixels on this box: asking for `1120x660` produced
   an outer `1135x697`. Compute the target in device pixels from `monitor.size()` instead.
+
+## W3 — the extension reaches the app from a real browser
+
+A browser extension is the one client whose calls do not come from a normal process. Chrome treats
+an extension origin as an `unknown` address space, so Local Network Access refuses its `fetch()` to
+`127.0.0.1:9420` outright:
+
+```
+Permission was denied for this request to access the `unknown` address space.
+```
+
+Pairing still succeeds (`chrome.runtime.sendNativeMessage` is not a web fetch), which is what makes
+this dangerous: the extension reports itself as paired while every download quietly falls back to
+the browser. `targetAddressSpace: 'local'` and the `localhost` spelling do not help; no manifest
+permission lifts it.
+
+So the bridge hop lives in the native-messaging host instead — an ordinary process, no LNA.
+`handle_message` answers `{type:"bridge", method, path, body}`, reads `bridge.token` itself, and
+speaks HTTP/1.1 to the bridge with `Connection: close`.
+
+Verify (Chrome for Testing, unpacked extension, fresh `--user-data-dir`):
+
+```powershell
+# 1. the extension is live and paired
+#    chrome-extension://<id>/background.js present in /json/list
+# 2. fire a download and see Chrome give it up
+chrome.downloads.search({limit:3})   # the entry is gone: it was cancelled and erased
+# 3. the engine has it, and the bytes are the source bytes
+select payload from downloads where payload like '%<name>%'
+#    status "completed", totalBytes matches, file sha256 == source sha256
+```
+
+Last known: `kdm-ext-test4.bin`, 5,242,880 B, sha256 `9201b58f…6254` on both sides; popup badge
+`ONLINE · 0.0 MB/s` / `PAIRED · AUTO`; 8 `native_host` unit tests green, two of them against a real
+one-shot TCP stub.
