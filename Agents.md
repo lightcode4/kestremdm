@@ -61,7 +61,9 @@ library crates rather than in our code:
   `localhost` — with no build error anywhere. Build release binaries with
   `npx tauri build` or `cargo build --release -p kestrem-app --features tauri/custom-protocol`;
   both produce the same 19,884,544 B / sha256 `5BF4BB5A…CA18A4` executable here, while the bare
-  build is 19,480,576 B and paints nothing.
+  build is 19,480,576 B and paints nothing. `pwsh tools/build-windows.ps1` (or `-Bundles msi`)
+  sets the three environment conditions, builds the right way, and fails if the artifact is under
+  the 19,700,000 B floor that separates the two.
 
 ## 4. The gates
 
