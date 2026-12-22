@@ -348,6 +348,18 @@ pub fn run() {
             });
 
             // 2. Build native Menubar / System Tray icon + menu
+            // A downloader that dies when its window closes is a downloader that cannot
+            // finish a download the user walked away from. Close hides the window and
+            // leaves the engine running; quitting is the tray's Quit, or ⌘Q.
+            if let Some(win) = app.get_webview_window("main") {
+                let hide_me = win.clone();
+                win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = hide_me.hide();
+                    }
+                });
+            }
             let show_i = MenuItem::with_id(app, "show", "Show KestremDM", true, None::<&str>)?;
             let call_i = MenuItem::with_id(
                 app,
@@ -494,6 +506,23 @@ pub fn run() {
             save_rss_feeds,
             poll_rss_feeds
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running KestremDM");
+        .build(tauri::generate_context!())
+        .expect("error while building KestremDM")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                reopen_window(_app);
+            }
+        });
+}
+
+/// Clicking the dock icon after the window was hidden brings it back, the way a
+/// background app is expected to behave. Kept next to `run` because it is the
+/// other half of the close-hides-instead-of-quits rule.
+#[cfg(target_os = "macos")]
+fn reopen_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 }
