@@ -1,0 +1,83 @@
+# spec.md — the contracts, and the command that proves each one
+
+Every numbered contract has one verification. A contract without a passing verification is not
+implemented; it is a wish. `PROGRESS.md` records the last result of each.
+
+## G1 — Engine unit and integration tests
+
+```sh
+cargo test -p kestrem-engine
+```
+
+Pass: `test result: ok.` with `0 failed` on every test binary it runs.
+Last known: 138 passed, 0 failed, 1 ignored (16.2 s macOS, 16.24 s Windows MSVC).
+
+## G2 — CLI integration tests
+
+```sh
+cargo test -p kestrem-cli
+```
+
+Pass: `0 failed`.
+Last known: 3 passed.
+
+## G3 — The UI typechecks
+
+```sh
+cd app && ./node_modules/.bin/tsc --noEmit
+```
+
+Pass: exit 0, no output.
+
+## G4 — A segmented download reproduces the source byte for byte
+
+Serve a known blob over HTTP with `Range` support, then download it with several segments.
+
+```sh
+python3 /tmp/rangesrv.py &                       # ThreadingHTTPServer, 127.0.0.1:8099, 206 + Range
+curl -sI http://127.0.0.1:8099/blob.bin | grep -i accept-ranges   # must print: bytes
+./target/release/kestrem http://127.0.0.1:8099/blob.bin 8 /tmp/dl
+shasum -a 256 /tmp/dl/blob.bin /tmp/dlsrv/blob.bin
+```
+
+Pass: the two hashes are identical, the CLI prints `[Completed] <size> / <size>`, and it exits 0.
+Reference run (Windows, 64 MiB, 8 segments): `8 segs (0 stolen)`, 4.51 s,
+sha256 `AFD0D4128558335C3109E8142530931209BA3E27277E7FC0C7B273943688043F`.
+
+Failure mode to remember: a mirror answering `429` leaves the preallocated file at full length and
+the CLI exits 1. Length is not success; only the hash is.
+
+## G5 — The installed app paints its own UI
+
+Launch `/Applications/KestremDM.app`, screenshot the window, and assert on pixels, not on vibes.
+
+Pass: the rail shows the file-type tree, the list shows day groups, and the theme tokens resolve
+(the rail background is the token value, not the webview default white).
+
+## G6 — A day group's size is what the rows hold on disk
+
+A failed row that fetched 25 MB of a declared 100 MB contributes 25 MB, not 100 MB.
+Both views read `groupByDay(...).bytes` from `app/src/library.ts`; nothing re-sums `totalBytes`
+in a component.
+
+Verify: with a completed 64 MB row and a failed row that stopped at 25 MB in the same day group,
+the header reads `2 · 89 MB` (not `2 · 164 MB`), and the rail's Library total agrees at `89 MB`.
+
+## G7 — Colour and contrast
+
+Text roles hold WCAG AA on their own background:
+
+- `--pu-text-3` (secondary ink) ≥ 3.0:1 on the light rail; ≥ 4.5:1 for body text.
+- No token reference resolves to a fallback because the token was never defined — a
+  `var(--x, y)` whose `--x` does not exist is a bug even when it renders.
+
+Verify: grep the token name exists in the same file's `:root`, and compute the ratio from the
+sRGB values rather than eyeballing a screenshot.
+
+## G8 — Selection and bulk actions act once
+
+Selecting N rows and hitting Remove produces exactly one confirmation and one Undo, and reverses
+exactly N rows.
+
+Verify: with 4 rows selected, `Remove` → one toast, day total drops by the 4 rows' bytes; `Undo`
+restores the previous count and byte total.

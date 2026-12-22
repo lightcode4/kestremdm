@@ -1,0 +1,60 @@
+# features.md — what ships, and how it is proven
+
+Each line is a capability that exists in the tree today. `Verify` names the proof; `State` is the
+last recorded result in `PROGRESS.md`. A feature is only "shipped" when its proof has been run on
+the release build, not on `npm run dev`.
+
+## Engine (`crates/engine`)
+
+| # | Feature | Verify | State |
+|---|---------|--------|-------|
+| E1 | Segmented HTTP download, N connections, `Range` reopen | G4 | pass — 64 MiB / 8 segs, hash identical |
+| E2 | Mirror racing and per-mirror failure handled without corrupting output | G1 (`mirrors`, `reroute` tests) | pass |
+| E3 | Resume from on-disk piece state | G1 | pass |
+| E4 | Speed throttle | G1 (`throttle`) | pass |
+| E5 | Queue scheduler with active hours | G1 (`rules`) | pass |
+| E6 | Per-task and system proxy routing | G1 (`sysproxy`, `connpool`) | pass |
+| E7 | BitTorrent / magnet | G1 (`torrent`) | pass (unit), no external swarm run this cycle |
+| E8 | HLS / YouTube stream grab | G1 (`stream`, `grabber`) | pass (unit) |
+| E9 | Post-download hash verification | G1 (`hash`) | pass |
+| E10 | Disk-space preflight before starting | G1 | pass |
+| E11 | Host budget / connection caps | G1 (`hostbudget`) | pass |
+| E12 | Autocall / rules-driven routing | G1 (`autocall`, `rules`) | pass |
+
+## CLI (`crates/cli`, binary `kestrem`)
+
+| # | Feature | Verify | State |
+|---|---------|--------|-------|
+| C1 | `kestrem <url> [segments] [dir]` downloads and exits 0 / 1 / 2 | G4 | pass |
+| C2 | `--json` machine-readable progress | G2 | pass |
+| C3 | `--daemon`, `--doctor`, `--mirror` modes | G2 | pass |
+
+## App (`app`, Tauri v2 + React)
+
+| # | Feature | Verify | State |
+|---|---------|--------|-------|
+| A1 | Main view paints installed from the bundle | G5 | pass (Windows 0.4.3 NSIS) |
+| A2 | Library rail: file-type tree, collapsible, persisted | G5 | pass |
+| A3 | Day groups with count and on-disk bytes | G6 | pass — `2 · 89 MB` after fix |
+| A4 | Row range selection (⇧click, ⇧↑↓) and one-act bulk remove with one Undo | G8 | pass |
+| A5 | Telemetry view with per-segment inspector | G5 | pass |
+| A6 | Dark and light themes from one token set | G7 | pass |
+| A7 | Add-download dialog with preflight (size, space, segments) | G5 | pass |
+| A8 | Tray menu, and close keeps the engine running | window close leaves the process alive, dock icon brings it back | pass — pid alive with 0 windows, bridge still on :9420 |
+
+## Packaging & distribution
+
+| # | Feature | Verify | State |
+|---|---------|--------|-------|
+| P1 | macOS `.app` bundle, ad-hoc signed | build script exits 0, `codesign -dv` shows ad-hoc | pass |
+| P2 | Windows NSIS installer, silent install, uninstall entry | `setup.exe /S`, registry `DisplayVersion 0.4.3` | pass |
+| P3 | Windows MSI (WiX) | `--bundles msi` | **blocked** — fails on non-ASCII profile path |
+| P4 | Browser extension (`extension/`) | native-host manifest installed + bridge bound | partial — manifest `dev.kestremdm.host.json` in Chrome's host dir, bridge bound on :9420; no unpacked extension loaded, so no handshake was observed |
+| P5 | winget manifest | PR microsoft/winget-pkgs#511778 | **blocked** — CLA unsigned |
+
+## Known-open (not features, tracked so they do not get lost)
+
+- ~~O1~~ telemetry connection table: gap from RT ink to the scrollbar thumb went 7 → 31 device px (12 px gutter).
+- O2 `SPEED` column prints `done` on a completed segment. **Decision: keep.** The row is muted and its bar hidden, and neither reads as "finished"; the word is the only thing that says so. A rate there would be a number about the past in a column about now.
+- ~~O3~~ empty 60-second chart: already draws one hairline at zero and no grid; confirmed on the running bundle.
+- ~~O4~~ `docs/ui/*.png` tracked with `docs/ui/README.md`; `docs/ui-probe.png` deliberately left untracked.

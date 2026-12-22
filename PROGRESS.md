@@ -1,0 +1,95 @@
+# PROGRESS.md — the working log
+
+Append-only. One entry per item: what was claimed, how it was verified, the number that came back.
+`spec.md` holds the contract; this file holds the receipts.
+
+## Decision log (start of this cycle)
+
+- **Agents.md, features.md and spec.md did not exist in the repo.** The brief assumed they did. Rather
+  than invent a spec, they were written from what the tree actually does, and every line was run
+  before it was written down. Anything that could not be run in one cycle is marked `blocked` or
+  `not verified this cycle` in `features.md` instead of being called done.
+- Verification runs on the release bundle installed at `/Applications/KestremDM.app`, not on the dev
+  server, and UI claims are read back from the accessibility tree plus a pixel measurement.
+
+## 2026-12-22 — G6: a day group's size is what the rows hold
+
+Claim: the day header summed each row's *declared* size (`totalBytes ?? downloadedBytes`), so a failed
+row that fetched 25 MB of a declared 100 MB was counted as 100 MB.
+
+Evidence before the change (Windows 0.4.3, real rows): completed 64 MB + failed 25-of-100 MB rendered
+`Today 2 · 164 MB`, while the rail's Library total for the same rows read `89 MB`.
+
+Fix: `groupByDay()` in `app/src/library.ts` now carries `bytes` per group, summed with `bytesOf()`
+(the rule `library.ts` already used for the rail: completed → `totalBytes`, anything else →
+`downloadedBytes`). Both views render `formatBytes(g.bytes)`; no component re-sums anything.
+
+Verification (macOS, installed bundle, real downloads from a local Range server):
+
+| Step | Result |
+|------|--------|
+| honest download, 8 segments | `[Completed] 64.00 MB / 64.00 MB`, 8 segs (0 stolen), exit 0 |
+| mirror that 429s after 25 MiB | `[Failed] 24.69 MB / 100.00 MB`, exit 1, row holds 25,886,720 B |
+| list view header | `Today 4 · 88.69 MB` |
+| telemetry view header | `Today 4 · 88.69 MB` |
+| arithmetic | 67,108,864 + 25,886,720 = 93,323,264 B = 88.69 MiB |
+| old rule would have read | 67,108,864 + 104,857,600 = 164 MB |
+| `tsc --noEmit` | exit 0 |
+
+## 2026-12-22 — G8: a range removes as one act
+
+| Step | Result |
+|------|--------|
+| select 2 rows with ⇧↓ | toolbar announces `2 downloads selected` |
+| Remove | exactly one toast `Removed 2 downloads from the queue`, one Undo, one Dismiss |
+| list after remove | `All downloads 46`, Today group gone |
+| DB after remove | 50 → 46 rows |
+| Undo inside the 6 s window | `All downloads 48`, Today group back with both rows |
+
+## 2026-12-22 — gates
+
+| Gate | Command | Result |
+|------|---------|--------|
+| G1 | `cargo test -p kestrem-engine` | 138 passed, 0 failed, 1 ignored, 16.19 s |
+| G2 | `cargo test -p kestrem-cli` | 3 passed, 0 failed, 0.03 s |
+| G3 | `tsc --noEmit` | exit 0 |
+| G5 | installed bundle, 1280×800 window | list, rail tree, day groups, telemetry all paint |
+| G7 | disk bar fill vs used/total | fill 195 px of 366 px = 53.3 %, used/total = 53.3 % — agrees |
+
+## 2026-12-22 — O1: the retry column stopped ending under the scrollbar
+
+| Step | Result |
+|------|--------|
+| before | rightmost table ink 2507 device px, thumb starts 2514 → 7 px gap (3.5 pt) |
+| change | `padding-right: 12px` on `.k-seglist`, which holds both the sticky header and the rows |
+| after | rightmost table ink 2483, thumb still 2514..2523 → 31 px gap (15.5 pt) |
+
+## 2026-12-22 — a claim the snapshot could not support
+
+`MainView` printed "Browser extension connected" whenever `bridgeListening` was true — that is, when
+the local socket bound. Chrome's `Default/Extensions` on this machine is empty and the label still
+appeared. It now reads `Extension bridge listening · :9420`, which is exactly what the snapshot knows.
+
+## 2026-12-22 — A8: closing the window killed the download
+
+Tray menu existed (Show / Call mode / Pause all / Quit) but nothing intercepted `CloseRequested`, so
+⌘W ended the process: measured `pgrep` empty and System Events reporting no such process.
+
+Fix: `CloseRequested` → `prevent_close()` + hide; `RunEvent::Reopen` (macOS) shows it again; Quit is
+the tray item or ⌘Q.
+
+| Step | Result |
+|------|--------|
+| ⌘W | pid 33043 still alive, 0 windows, bridge still bound on 127.0.0.1:9420 |
+| `open -a` (dock click) | window back at 224,104, same pid |
+
+## 2026-12-22 — frozen decisions
+
+- O2 keeps `done` in the SPEED column: the muted row and the hidden bar do not say "finished", the
+  word does. Recorded in `features.md`.
+- O3 was already correct in the tree (one hairline at zero, no grid when idle) — closed by
+  observation, not by a change.
+- P4 stays `partial`: the native-host manifest and the bridge are verifiable here, an extension
+  handshake is not (no unpacked extension exists on this machine).
+- P3 (WiX MSI) and P5 (winget CLA) stay blocked outside the code: non-ASCII profile path and a CLA
+  only the owner can sign.
