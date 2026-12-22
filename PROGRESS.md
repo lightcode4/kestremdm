@@ -507,3 +507,57 @@ Caveat worth keeping: driving the window with `ShowWindow` from a script restore
 top-level window (a 22×22 helper) at one point, and a later `SW_RESTORE` on the right handle
 maximized it. The compact geometry above was measured after a clean restart, which is the only
 state the app itself creates.
+
+## The MSI now carries yt-dlp and ffmpeg
+
+"Add the yt-dlp/ffmpeg for it" — done for Windows packaging, not just for this box's
+`%LOCALAPPDATA%\KestremDM\sidecars`.
+
+How: the binaries are 245 MB, so they stay out of git. `tools/fetch-sidecars.ps1` fetches them into
+the gitignored `app/src-tauri/vendor/`, and `app/src-tauri/tauri.windows.conf.json` maps
+
+```json
+"bundle": { "resources": {
+  "vendor/yt-dlp.exe": "sidecars/yt-dlp.exe",
+  "vendor/ffmpeg.exe": "sidecars/ffmpeg.exe",
+  "vendor/ffprobe.exe": "sidecars/ffprobe.exe" } }
+```
+
+The destination is relative to the install directory, which is exactly `<exe>/sidecars` — the
+first place `find_binary` looks. Windows-only via the platform config file, so the macOS bundle is
+untouched. `build-windows.ps1 -Bundles msi` now runs the fetch first (`-SkipSidecars` opts out);
+the fetch is idempotent and refuses a file under a size floor, because a truncated yt-dlp.exe still
+"exists" and would be bundled happily.
+
+Measured:
+
+| artifact | before | now |
+| --- | --- | --- |
+| MSI | 8,712,192 B | **112,836,608 B** (107.61 MiB) |
+| sha256 | `36B24DA6…DD77` | `8499F95E…72C7` |
+| payload | `kestrem-app.exe` only | plus `sidecars\yt-dlp.exe` 23,676,803 B, `ffmpeg.exe` 110,590,976 B, `ffprobe.exe` 110,374,912 B |
+
+Proof the shipped copies are the ones used, not this machine's leftovers: renamed
+`%LOCALAPPDATA%\KestremDM\sidecars` away, ran the `/a`-extracted `C:\kdm\msi_x3\PFiles\KestremDM\kestrem-app.exe`,
+and the snapshot reported
+
+```
+ytDlpPath  C:\kdm\msi_x3\PFiles\KestremDM\sidecars\yt-dlp.exe
+ffmpegPath C:\kdm\msi_x3\PFiles\KestremDM\sidecars\ffmpeg.exe
+```
+
+then downloaded `youtube.com/watch?v=jNQXAC9IVRw` through it: `completed`,
+`Me at the zoo.mp4`, 475,990 / 475,990, `ondisk=475990`. The extracted payload was afterwards
+copied over `%LOCALAPPDATA%\KestremDM` (exe + `sidecars\`) and the same snapshot reported those
+paths, so the dev copy matches what the MSI installs.
+
+Licensing, stated plainly: gyan.dev's "essentials" ffmpeg is a **GPL** build, and yt-dlp is
+Unlicense/Public Domain but shells out to ffmpeg. Redistributing the installer now means shipping
+GPL ffmpeg, which obliges us to offer its corresponding source. If that is not wanted, the
+alternative is an LGPL ffmpeg build (`ffmpeg-release-lgpl` from the same source) — the merge path
+this app uses does not need GPL-only components.
+
+macOS is still not bundling them: `KestremDM.app` remains 20.8 MiB and relies on Homebrew or a
+`Contents/Resources/sidecars` drop. Doing it there needs the same vendor mapping in a
+`tauri.macos.conf.json` plus a decision about a 245 MB dmg — the user has only asked for the
+Windows build so far.

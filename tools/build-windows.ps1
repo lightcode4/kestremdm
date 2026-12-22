@@ -17,7 +17,10 @@ param(
   [string]$Bundles = "",
   [string]$CargoHome = "C:\kdm\cargo",
   [string]$Mingw = "C:\kdm\w64x\w64devkit\bin",
-  [string]$TargetDir = "C:\kdm\target"
+  [string]$TargetDir = "C:\kdm\target",
+  # The MSI carries yt-dlp/ffmpeg in `sidecars\`, so a bundle build needs them in
+  # app/src-tauri/vendor first. They are gitignored; this pulls them if absent.
+  [switch]$SkipSidecars
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,6 +39,10 @@ $host_ = (& rustc -vV | Select-String '^host:').ToString()
 Write-Host "toolchain: $host_"
 
 Set-Location (Join-Path $root "app")
+if ($Bundles -and -not $SkipSidecars) {
+  & pwsh -NoProfile -File (Join-Path $root "tools\fetch-sidecars.ps1")
+  if ($LASTEXITCODE -ne 0) { throw "fetch-sidecars failed with exit $LASTEXITCODE" }
+}
 if ($Bundles) {
   & npx tauri build --bundles $Bundles
 } else {

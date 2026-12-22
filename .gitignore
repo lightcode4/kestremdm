@@ -19,3 +19,6 @@ rules.json
 
 # Generated on first h2 bench run
 bench/.certs/
+
+# Bundled media tools (245 MB, fetched by tools/fetch-sidecars.ps1)
+app/src-tauri/vendor/
