@@ -322,3 +322,42 @@ proof that matters is behavioural. Launched the `/a`-extracted exe on its own
 device px, `/health` port 9420 in `Listen` — same geometry as the workspace build.
 Then replaced `%LOCALAPPDATA%\KestremDM\kestrem-app.exe` with that payload
 (`E488E6D9…C734`) and relaunched (pid 3544).
+
+## P4 closed: the extension in a real browser, and the bug that showed up
+
+Loading the unpacked extension in Chrome for Testing 139 (`--load-extension`, temp profile,
+CDP on 9333) surfaced a defect that the earlier host-side P4 test could not see: the extension
+never reached the bridge. Every call died on Chrome's Local Network Access check —
+
+```
+Access to fetch at 'http://127.0.0.1:9420/health' from origin 'chrome-extension://blbecafo…'
+has been blocked by CORS policy: Permission was denied for this request to access the
+`unknown` address space.
+```
+
+Pairing still worked (`sendNativeMessage` is not a web fetch), so the extension looked healthy
+while every download silently fell back to the browser: `chrome.downloads` ended `interrupted /
+SERVER_BAD_CONTENT`, DB row count unchanged. Tried and rejected: `targetAddressSpace:'local'`
+on the fetch, `localhost` instead of `127.0.0.1` — all three blocked, no manifest permission
+lifts it.
+
+Fix: the bridge hop moves into the native-messaging host, which is a plain process with no LNA.
+`native_host.rs` gained a `bridge` request (GET/POST, path must start with `/`, token read from
+`bridge.token`, 800 ms connect / 10 s read, chunked decoding as a fallback); `background.js` and
+`popup.js` now call `bridgeCall()` instead of `fetch()`. 8 host unit tests pass, including two
+that drive a real one-shot TCP stub.
+
+Verified in the browser, fresh profile:
+
+| step | result |
+| --- | --- |
+| download `kdm-ext-test4.bin` (5 MiB) fired from the page | Chrome's own entry erased — `chrome.downloads.search` returns `[]` |
+| engine task | `status completed`, `totalBytes 5,242,880` |
+| file at `C:\Users\…\Downloads\kdm-ext-test4.bin` | 5,242,880 B, sha256 `9201b58f…6254` = source hash |
+| popup badge | `ONLINE · 0.0 MB/s`, `PAIRED · AUTO` |
+
+Two build notes from this cycle: `cargo test` on this box needs a `libgcc_eh.a` shim (w64devkit
+ships GCC 16, which folded the EH objects into `libgcc.a`, while rustc still passes `-lgcc_eh`);
+an empty archive next to `libgcc.a` satisfies the link. And Chrome caches extension scripts per
+profile — a stale `background.js` kept running after a plain restart, so a fresh `--user-data-dir`
+is required when the extension itself changed.
