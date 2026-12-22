@@ -304,3 +304,21 @@ macOS picked the same size up from the config alone (no Windows-only code runs t
 pid 52342, window `304,245 1120x660` via `System Events`. At that size the telemetry view still
 works: the rail is a scroll container (`overflow-y:auto; min-height:0`, the comment in `theme.css`
 records the same bug on a short window), and the queue list scrolls under it.
+
+## MSI re-cut with the compact window
+
+The 22:15 MSI predated `ab02bbc`, so the payload still carried the full-screen binary.
+Re-ran `pwsh tools\build-windows.ps1 -Bundles msi`:
+
+| artifact | bytes | sha256 |
+| --- | --- | --- |
+| `KestremDM_0.4.3_x64_en-US.msi` | 8,667,136 | `E27766A9…30A4` |
+| build output `kestrem-app.exe` | 19,877,888 | `652FEE58…1806` |
+| MSI `/a` payload `kestrem-app.exe` | 19,877,888 | `E488E6D9…C734` |
+
+Payload hash differs from the build output because cabbing rewrites the file; the
+proof that matters is behavioural. Launched the `/a`-extracted exe on its own
+(pid 7412): `IsZoomed=False`, pos `283,163`, outer `1141x699` virtual = `1712x1048`
+device px, `/health` port 9420 in `Listen` — same geometry as the workspace build.
+Then replaced `%LOCALAPPDATA%\KestremDM\kestrem-app.exe` with that payload
+(`E488E6D9…C734`) and relaunched (pid 3544).
