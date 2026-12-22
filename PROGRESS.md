@@ -369,3 +369,21 @@ launched: `IsZoomed=False`, pos `283,163`, outer `1141x699` virtual, bridge 9420
 Still open on the Apple Silicon box: the macOS build predates `c4cab09`, so its native host has no
 `bridge` message and the extension there would still fall back to the browser. The Mac environment
 reported offline when this was attempted, so it is queued, not forgotten.
+
+## macOS rebuilt at 7c8e02e, and the host tunnel verified on this box
+
+`pulled 7c8e02e`, built with the usual SDK/Cc flags: `KestremDM.app` 20.73 MiB, binary
+21,432,192 B. Installed over `/Applications`, launched, pid 75122, window `304,245 1120×660`.
+
+The native host now answers `bridge` here too — the same binary, invoked the way the browser
+invokes it (`chrome-extension://…` as argv[1], 4-byte little-endian framed JSON on stdio):
+
+| request | reply |
+| --- | --- |
+| `{"type":"pair"}` | `{"ok":true,"token":"ks_470fec…","bridgePort":9420,"running":true,"version":"0.4.3"}` |
+| `{"type":"bridge","method":"GET","path":"/health"}` | `{"ok":true,"status":200,"body":{"activeDownloads":0,"callMode":false,"ok":true,"totalSpeedBps":0}}` |
+| `{"type":"bridge","path":"health"}` | `{"ok":false,"error":"Bridge path must start with /"}` |
+
+End to end through that hop: `POST /download` for a 2 MiB file → task `completed`,
+`totalBytes 2,097,152`, destination sha256 `af5c0364…7006cb` = source. Row and file removed
+afterwards, DB back to 46.
