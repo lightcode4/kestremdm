@@ -361,3 +361,11 @@ ships GCC 16, which folded the EH objects into `libgcc.a`, while rustc still pas
 an empty archive next to `libgcc.a` satisfies the link. And Chrome caches extension scripts per
 profile — a stale `background.js` kept running after a plain restart, so a fresh `--user-data-dir`
 is required when the extension itself changed.
+
+MSI rebuilt from `c4cab09` (`655517F5…970F`, payload 19,894,272 B) and the payload itself was
+launched: `IsZoomed=False`, pos `283,163`, outer `1141x699` virtual, bridge 9420 listening.
+`%LOCALAPPDATA%\KestremDM\kestrem-app.exe` now holds that same payload.
+
+Still open on the Apple Silicon box: the macOS build predates `c4cab09`, so its native host has no
+`bridge` message and the extension there would still fall back to the browser. The Mac environment
+reported offline when this was attempted, so it is queued, not forgotten.
