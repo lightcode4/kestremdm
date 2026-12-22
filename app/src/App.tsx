@@ -2688,6 +2688,14 @@ export default function App() {
                       the session from a browser on this machine. Read only when a video
                       needs it.
                     </div>
+                    <div className="dl-sub" data-missing={!snapshot.sidecars.ytDlpAvailable || undefined}>
+                      yt-dlp:{' '}
+                      {snapshot.sidecars.ytDlpAvailable
+                        ? snapshot.sidecars.ytDlpPath || 'found'
+                        : 'not found — video pages cannot be fetched'}
+                      {'  ·  '}
+                      ffmpeg: {snapshot.sidecars.ffmpegAvailable ? 'found' : 'not found — no audio merge'}
+                    </div>
                   </div>
                   <div className="st-presets" role="group" aria-label="Cookies from browser">
                     {[

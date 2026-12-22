@@ -2579,6 +2579,14 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn sidecar_status_names_the_path_it_found() {
+        let s = crate::stream::detect_sidecars();
+        // A boolean without a path is the state that made "missing" unactionable.
+        assert_eq!(s.yt_dlp_available, s.yt_dlp_path.is_some());
+        assert_eq!(s.ffmpeg_available, s.ffmpeg_path.is_some());
+    }
+
     fn test_ytdlp_output_template_and_header_args() {
         use crate::stream::{header_args, output_template_name};
         assert_eq!(output_template_name(None), "%(title)s.%(ext)s");

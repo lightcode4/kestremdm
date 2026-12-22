@@ -37,6 +37,33 @@ pub fn is_stream_url(raw_url: &str) -> bool {
 }
 
 fn find_binary(name: &str) -> Option<PathBuf> {
+    // Shipped sidecars come first: a copy placed next to the app must win over the
+    // one on PATH, or a machine with an old Homebrew yt-dlp would keep using it.
+    let mut shipped = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            shipped.push(dir.join(name));
+            shipped.push(dir.join("sidecars").join(name));
+            #[cfg(windows)]
+            {
+                shipped.push(dir.join(format!("{name}.exe")));
+                shipped.push(dir.join("sidecars").join(format!("{name}.exe")));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // <app>/Contents/MacOS/kestrem-app → <app>/Contents/Resources/sidecars
+                if let Some(contents) = dir.parent() {
+                    shipped.push(contents.join("Resources").join(name));
+                    shipped.push(contents.join("Resources").join("sidecars").join(name));
+                }
+            }
+        }
+    }
+    for c in shipped {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
     let candidates = [
         PathBuf::from(format!("/opt/homebrew/bin/{name}")),
         PathBuf::from(format!("/usr/local/bin/{name}")),
@@ -66,9 +93,13 @@ fn find_binary(name: &str) -> Option<PathBuf> {
 }
 
 pub fn detect_sidecars() -> SidecarStatus {
+    let yt_dlp = find_binary("yt-dlp");
+    let ffmpeg = find_binary("ffmpeg");
     SidecarStatus {
-        yt_dlp_available: find_binary("yt-dlp").is_some(),
-        ffmpeg_available: find_binary("ffmpeg").is_some(),
+        yt_dlp_available: yt_dlp.is_some(),
+        yt_dlp_path: yt_dlp.map(|p| p.to_string_lossy().into_owned()),
+        ffmpeg_available: ffmpeg.is_some(),
+        ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().into_owned()),
         torrent_backend: crate::torrent::find_torrent_backend().map(|(name, _)| name.to_string()),
     }
 }

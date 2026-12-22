@@ -166,7 +166,9 @@ export interface StreamProbeResult {
 
 export interface SidecarStatus {
   ytDlpAvailable: boolean;
+  ytDlpPath?: string | null;
   ffmpegAvailable: boolean;
+  ffmpegPath?: string | null;
   torrentBackend: string | null;
 }
 

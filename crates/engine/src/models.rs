@@ -229,7 +229,12 @@ pub struct StreamProbeResult {
 #[serde(rename_all = "camelCase")]
 pub struct SidecarStatus {
     pub yt_dlp_available: bool,
+    /// Where it was found, so "missing" can be told apart from "the wrong copy".
+    #[serde(default)]
+    pub yt_dlp_path: Option<String>,
     pub ffmpeg_available: bool,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
     pub torrent_backend: Option<String>,
 }
 

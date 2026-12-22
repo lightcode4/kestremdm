@@ -180,6 +180,16 @@
 .dl-label .dl-sub {
   margin-left: 8px;
 }
+/* A dependency that is absent is a reason, not decoration: same ink, a warning tint
+   only on the words themselves. */
+.dl-sub[data-missing] {
+  color: var(--pu-warn, var(--pu-text-2));
+}
+.st-sec .dl-sub + .dl-sub {
+  margin-top: 4px;
+  font: 11px var(--mono);
+  overflow-wrap: anywhere;
+}
 .dl-field {
   display: flex;
   flex-direction: column;
