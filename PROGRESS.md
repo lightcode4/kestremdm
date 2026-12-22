@@ -469,3 +469,41 @@ The service was not waiting on wording; the earlier runs were stuck in the queue
 comment re-enqueued them. Labels afterwards: `Azure-Pipeline-Passed`, `Validation-Completed`,
 `Needs-Attention`, `New-Package` — `Needs-CLA` and `Needs-Author-Feedback` both gone, PR
 `MERGEABLE`. What remains is maintainer review, not author action.
+
+## Windows MSI from f1bc818: compact window, sidecars found by the app, a real video downloaded
+
+Built on DESKTOP-QD7GLM5 with the only trusted command (`pwsh -NoProfile -File tools\build-windows.ps1`
+then `-Bundles msi`). Toolchain now reports `host: x86_64-pc-windows-msvc`; the libgcc_eh.a shim was
+not needed this run.
+
+| artifact | size | sha256 |
+| --- | --- | --- |
+| `kestrem-app.exe` | 20,005,888 B | `26908ABD…` (first run) / `888F52A0…` (msi run) |
+| `KestremDM_0.4.3_x64_en-US.msi` | 8,712,192 B | `36B24DA6…DD77` |
+| payload from `msiexec /a` | 20,005,888 B | `6AF8DEEC…1409` |
+
+The two exe hashes differ between runs at identical size — the PE carries a build timestamp — so
+size is the invariant here, and 20,005,888 B is above the 19,700,000 B floor that separates a real
+release binary from the dev one.
+
+Installed by copying the extracted payload over `%LOCALAPPDATA%\KestremDM\kestrem-app.exe` and
+launching it:
+
+| check | result |
+| --- | --- |
+| window | `zoomed=False`, rect `424,244 1712×1048` device px |
+| bridge | `/api/snapshot` answers with `streamCookieBrowser`, `streamPlaylist` |
+| sidecars before | `ytDlpAvailable:false, ffmpegAvailable:false` |
+| sidecars after dropping `yt-dlp.exe` + `ffmpeg.exe` into `%LOCALAPPDATA%\KestremDM\sidecars` | both `true`, paths point at that folder — with the `𓂀` profile path in them |
+| close button | `WM_CLOSE` → process alive, main window `vis=False` |
+| YouTube through `/download` (`stream:true`) | `completed`, `Me at the zoo.mp4`, 475,990 / 475,990, `ondisk=475990` |
+
+The sidecar folder is the answer to "a clean Windows box has no yt-dlp": `yt-dlp.exe` 23,676,803 B
+(release 2026.12.12) and `ffmpeg.exe`/`ffprobe.exe` from gyan.dev essentials (ffmpeg 9.1) sit in
+`sidecars\`, and `find_binary` prefers them. They are **not** inside the MSI yet — that is a
+packaging decision (about 245 MB uncompressed), not a code one.
+
+Caveat worth keeping: driving the window with `ShowWindow` from a script restored a *different*
+top-level window (a 22×22 helper) at one point, and a later `SW_RESTORE` on the right handle
+maximized it. The compact geometry above was measured after a clean restart, which is the only
+state the app itself creates.
