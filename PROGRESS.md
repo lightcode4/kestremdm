@@ -459,3 +459,13 @@ reason instead of a guess.
 G1 143 passed (added `sidecar_status_names_the_path_it_found`), G3 clean, bundle 20.80 MiB.
 Still not shipped inside the bundle: the binaries themselves (~17 MB yt-dlp, ~80 MB ffmpeg) add
 that much to every installer, so the decision to include them is the owner's, not a default.
+
+## winget CLA closed on the fourth phrasing, not the third
+
+`license/cla` had sat `queued` since 16:36:59Z with three agreements posted (two company-form,
+one personal). Posting the company form once more at 18:16 — same text, a fresh comment — made
+the check run start and finish in the same second: `success`, `completed_at 2026-12-22T18:16:43Z`.
+The service was not waiting on wording; the earlier runs were stuck in the queue and a new
+comment re-enqueued them. Labels afterwards: `Azure-Pipeline-Passed`, `Validation-Completed`,
+`Needs-Attention`, `New-Package` — `Needs-CLA` and `Needs-Author-Feedback` both gone, PR
+`MERGEABLE`. What remains is maintainer review, not author action.
