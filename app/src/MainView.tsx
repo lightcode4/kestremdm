@@ -619,7 +619,7 @@ export default function MainView(p: Props) {
                 <div className="pu-day" id={`pu-day-${g.key}`}>
                   <span>{g.label}</span>
                   <small>
-                    {g.rows.length} · {formatBytes(g.rows.reduce((n, d) => n + (d.totalBytes ?? d.downloadedBytes), 0))}
+                    {g.rows.length} · {formatBytes(g.bytes)}
                   </small>
                 </div>
               )}

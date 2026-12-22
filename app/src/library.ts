@@ -104,14 +104,22 @@ export function sortDownloads(list: DownloadTask[], sort: Sort): DownloadTask[] 
 
 /** Day groups while the list is in date order; one unlabelled group otherwise. */
 export function groupByDay(rows: DownloadTask[], sort: Sort) {
-  if (sort !== 'newest' && sort !== 'oldest') return [{ key: 'all', label: null as string | null, rows }];
-  const out: { key: string; label: string | null; rows: DownloadTask[] }[] = [];
+  if (sort !== 'newest' && sort !== 'oldest') return [{ key: 'all', label: null as string | null, rows, bytes: sumBytes(rows) }];
+  const out: { key: string; label: string | null; rows: DownloadTask[]; bytes: number }[] = [];
   for (const d of rows) {
     const key = dayKey(d.createdAt);
-    if (out.length === 0 || out[out.length - 1].key !== key) out.push({ key, label: dayLabel(d.createdAt), rows: [] });
-    out[out.length - 1].rows.push(d);
+    if (out.length === 0 || out[out.length - 1].key !== key)
+      out.push({ key, label: dayLabel(d.createdAt), rows: [], bytes: 0 });
+    const g = out[out.length - 1];
+    g.rows.push(d);
+    g.bytes += bytesOf(d);
   }
   return out;
+}
+
+/** What a set of rows is worth on disk. A failed row that got 25 of 100 MB counts 25, not 100. */
+export function sumBytes(rows: DownloadTask[]): number {
+  return rows.reduce((n, d) => n + bytesOf(d), 0);
 }
 
 export function queueSchedule(snapshot: TelemetrySnapshot) {

@@ -1658,7 +1658,7 @@ export default function App() {
               <div className="k-day">
                 <span>{g.label}</span>
                 <span>
-                  {g.rows.length} · {formatBytes(g.rows.reduce((n, d) => n + (d.totalBytes ?? d.downloadedBytes), 0))}
+                  {g.rows.length} · {formatBytes(g.bytes)}
                 </span>
               </div>
             )}
