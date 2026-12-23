@@ -36,6 +36,18 @@ done
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=${TMPDIR:-/tmp}/kestrem-ffmpeg-lgpl
 mkdir -p "$work"
+
+# --out is relative to where the caller stands, not to the build tree we are
+# about to enter: a relative path resolved after `cd "$work"` lands in TMPDIR and
+# the artifact upload then finds an empty directory (that is what happened to the
+# first CI run of this job).
+if [ -n "$outdir" ]; then
+  case "$outdir" in
+    /*) ;;
+    *) outdir="$(pwd)/$outdir" ;;
+  esac
+fi
+
 cd "$work"
 
 [ -f "ffmpeg-$version.tar.xz" ] || {

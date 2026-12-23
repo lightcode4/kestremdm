@@ -19,12 +19,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build LGPL ffmpeg and ffprobe (arm64 + x86_64)
-        run: tools/build-ffmpeg-lgpl.sh --universal --out .ffmpeg
+        run: tools/build-ffmpeg-lgpl.sh --universal --out "$GITHUB_WORKSPACE/.ffmpeg"
+      # The first run of this job reported success while building into TMPDIR, and
+      # only the upload step noticed the directory was empty. Check the two files
+      # by name and size so a silent miss fails here, with the sizes in the log.
+      - name: Prove the pair is on disk
+        run: |
+          ls -l "$GITHUB_WORKSPACE/.ffmpeg/ffmpeg" "$GITHUB_WORKSPACE/.ffmpeg/ffprobe"
+          for f in ffmpeg ffprobe; do
+            size=$(stat -f%z "$GITHUB_WORKSPACE/.ffmpeg/$f")
+            [ "$size" -gt 20000000 ] || { echo "::error::$f is only $size B"; exit 1; }
+            "$GITHUB_WORKSPACE/.ffmpeg/$f" -version >/dev/null
+            echo "$f $size B runs"
+          done
       - name: Upload the pair
         uses: actions/upload-artifact@v4
         with:
           name: ffmpeg-lgpl
-          path: .ffmpeg/
+          path: ${{ github.workspace }}/.ffmpeg/
           if-no-files-found: error
 
   build-desktop:
