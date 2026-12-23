@@ -722,3 +722,35 @@ Release assets: `v0.4.3` on GitHub still holds the pre-sidecar installers, becau
 re-uploading them from this connection is what kept failing. The next tag now
 builds them with tools via CI. The `sidecars-ffmpeg-lgpl-7.1.1` release keeps
 only `README.txt` and `COPYING.LGPLv2.1`; its binaries are built by the script.
+
+## The NSIS installer, which is what winget points at
+
+`build-windows.ps1` only ever produced the MSI by hand; the winget manifest
+installer is the NSIS `-setup.exe`, and the published one is the pre-sidecar
+5,241,354 B file. So the same source built as NSIS, sidecars included:
+
+| | published v0.4.3 | built now |
+| --- | --- | --- |
+| `KestremDM_0.4.3_x64-setup.exe` | 5,241,354 B | **116,773,909 B** (111.36 MiB) |
+| sha256 | `862513B7…D0B69` | `AF3ED17BC88CCED1…B35B7` |
+
+Verified by installing it, not by reading the archive: `setup.exe /S` →
+`%LOCALAPPDATA%\KestremDM` contains `kestrem-app.exe` 20,005,888 B,
+`kestrem_app_lib.dll`, `uninstall.exe`, and `sidecars\` with `yt-dlp.exe`
+23,676,803 B, `ffmpeg.exe` 139,506,176 B, `ffprobe.exe` 139,287,040 B. The
+installed app then reported
+
+```
+ytDlpPath …\KestremDM\sidecars\yt-dlp.exe
+ffmpegPath …\KestremDM\sidecars\ffmpeg.exe
+```
+
+and downloaded `watch?v=9bZkp7q19f0` through it → `completed`,
+`PSY - GANGNAM STYLE(강남스타일) M⧸V.mp4`, 154,899,111 / 154,899,111. Window came
+up compact, `IsZoomed=False` at `424,244 1712×1048`.
+
+It is built and verified, not published: DPI-aware Win32 upload needs `gh`, and
+this box has none, so the asset cannot go to `v0.4.3` from here. winget PR
+#511778 still carries the old hash and will keep validating against the old file
+until both the asset and the manifest's `InstallerSha256` / `InstallerUrl` /
+`InstallerSwitches` size move together.
