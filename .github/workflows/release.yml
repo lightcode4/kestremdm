@@ -37,6 +37,10 @@ jobs:
         with:
           name: ffmpeg-lgpl
           path: ${{ github.workspace }}/.ffmpeg/
+          # upload-artifact v4 skips hidden files unless told otherwise, and the
+          # drop directory's own name starts with a dot, so without this the two
+          # files it just proved exist are reported as "No files were found".
+          include-hidden-files: true
           if-no-files-found: error
 
   build-desktop:
