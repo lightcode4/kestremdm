@@ -851,3 +851,35 @@ have shipped as "a tag produces tool-less installers again":
 The build step's own success message is not evidence; the gate that stats both
 binaries, checks each is over 20 MB and runs `-version` is. It is in the workflow
 so the next silent miss fails next to the build, not in the uploader.
+
+### Blocked: hosted macOS runners are being cancelled before they start
+
+Three hand-dispatches of `release.yml` on this branch:
+
+| run | ffmpeg-lgpl | what bounded it |
+| --- | --- | --- |
+| 51370920001 | ran, 15:37→15:45, built both binaries | `--out` landed in TMPDIR |
+| 51373063945 | **cancelled with zero steps** after 15 m queued | no runner allocated |
+| 51380588047 | ran, 16:14→16:29, built both, gate passed | `upload-artifact` skipped a dot-dir |
+| 51383401339 | **cancelled with zero steps** after 15 m queued | no runner allocated |
+
+The pattern is the queue, not the YAML: a job that never executes a step cannot
+fail on its own script, and both cancels cut at almost exactly fifteen minutes
+with `build-desktop` then skipped by `needs`. That is the shape of a macOS
+minute/spending limit on this account rather than a workflow defect, so no more
+dispatches are being spent until that limit is raised.
+
+What is therefore proven and what is not:
+
+- Proven by run: the ffmpeg job builds the LGPL pair on `macos-latest`
+  (`ffmpeg.universal 43,996,920 B`, `ffprobe.universal 43,823,112 B`), and after
+  the `--out` fix the pair lands in `$GITHUB_WORKSPACE/.ffmpeg` and both report
+  `-version` to the gate (`ffmpeg 43996920 B runs`, `ffprobe 43823112 B runs`).
+- Proven locally: the same script with a relative `--out` from another directory
+  writes `relout/ffmpeg` 44,342,504 B and `relout/ffprobe` 44,152,440 B,
+  `x86_64 arm64`, LGPL configuration — the exact pair the shipped dmg carries.
+- **Not** proven by a run: the `include-hidden-files: true` upload and the
+  `download-artifact` → `fetch-sidecars.sh` hand-off inside `build-desktop`. The
+  next successful dispatch or tag is what closes that line; until then the claim
+  "a tag now produces installers with the tools" stays unverified at the CI
+  level, even though the same steps were done by hand on both machines.
