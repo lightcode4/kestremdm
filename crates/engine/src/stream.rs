@@ -92,6 +92,27 @@ fn find_binary(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// The message shown when a media tool is missing.
+///
+/// It used to be `brew install yt-dlp ffmpeg` on every platform, which is the
+/// wrong instruction on Windows and on Linux — and the wrong framing even on
+/// macOS, where the shipped build is supposed to carry these binaries. Name what
+/// was looked at, then the right installer for this OS.
+fn missing_tool(name: &str) -> String {
+    let install = if cfg!(windows) {
+        "winget install yt-dlp.yt-dlp Gyan.FFmpeg"
+    } else if cfg!(target_os = "macos") {
+        "brew install yt-dlp ffmpeg"
+    } else {
+        "pipx install yt-dlp, plus ffmpeg from your distribution"
+    };
+    format!(
+        "{name} not found. Looked next to the app (sidecars/), in the system paths and on PATH. \
+         Install it with `{install}`, or use a build that bundles the media tools — Settings → \
+         Media shows the paths the engine resolved."
+    )
+}
+
 pub fn detect_sidecars() -> SidecarStatus {
     let yt_dlp = find_binary("yt-dlp");
     let ffmpeg = find_binary("ffmpeg");
@@ -115,10 +136,7 @@ pub async fn probe_stream(
     proxy: Option<&str>,
     cookie_browser: Option<&str>,
 ) -> Result<StreamProbeResult, String> {
-    let yt_dlp = find_binary("yt-dlp").ok_or_else(|| {
-        "yt-dlp not found. Install it (e.g. `brew install yt-dlp ffmpeg`) to download streams."
-            .to_string()
-    })?;
+    let yt_dlp = find_binary("yt-dlp").ok_or_else(|| missing_tool("yt-dlp"))?;
 
     let mut cmd = Command::new(yt_dlp);
     cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings"]);
@@ -243,9 +261,7 @@ pub async fn download_stream<F>(
 where
     F: FnMut(StreamProgress),
 {
-    let yt_dlp = find_binary("yt-dlp").ok_or_else(|| {
-        "yt-dlp not found. Install it (e.g. `brew install yt-dlp ffmpeg`).".to_string()
-    })?;
+    let yt_dlp = find_binary("yt-dlp").ok_or_else(|| missing_tool("yt-dlp"))?;
 
     let mut cmd = Command::new(yt_dlp);
     let out_template = dest_dir.join(output_template_name(output_stem));
@@ -420,4 +436,29 @@ pub fn parse_progress_line(line: &str) -> Option<StreamProgress> {
         total_bytes,
         speed_bps,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_tool_names_the_sidecar_dir_and_this_platform() {
+        let msg = missing_tool("yt-dlp");
+        // The directory the build actually ships into, so a user can look.
+        assert!(msg.contains("sidecars/"), "{msg}");
+        assert!(msg.contains("Settings → Media"), "{msg}");
+        // And the installer that applies here, not the one for another OS.
+        let expected = if cfg!(windows) {
+            "winget install yt-dlp.yt-dlp"
+        } else if cfg!(target_os = "macos") {
+            "brew install yt-dlp ffmpeg"
+        } else {
+            "pipx install yt-dlp"
+        };
+        assert!(msg.contains(expected), "{msg}");
+        if !cfg!(target_os = "macos") {
+            assert!(!msg.contains("brew install"), "wrong-OS advice leaked: {msg}");
+        }
+    }
 }
