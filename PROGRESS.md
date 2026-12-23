@@ -754,3 +754,42 @@ this box has none, so the asset cannot go to `v0.4.3` from here. winget PR
 #511778 still carries the old hash and will keep validating against the old file
 until both the asset and the manifest's `InstallerSha256` / `InstallerUrl` /
 `InstallerSwitches` size move together.
+
+## Closing the public gap: v0.4.3 assets and the winget manifest
+
+The two artifacts above were built and verified but could not leave the two
+machines: the Windows box has no `gh`, and this Mac's uplink had been killing
+≥20 MB uploads mid-stream (`state: starter`, API reporting a size that 404s). The
+upload path was probed again rather than assumed, and it held, so both artifacts
+are now on the release and the manifest follows them.
+
+Transfer chain, each hop hashed: Windows NSIS → CDN → Mac → GitHub. The local
+copy and the release download are byte-identical, which is the only claim worth
+making about an upload:
+
+| asset | size | sha256 (local = release download) |
+| --- | --- | --- |
+| `KestremDM_0.4.3_x64-setup.exe` | 116,773,909 B | `af3ed17bc88cced140b7121e41bc61b7766656ecf11c9279794093b3844b35b7` |
+| `KestremDM_0.4.3_aarch64.dmg` | 86,589,711 B | `333069f59291dbc512857cb96d2a31edbffe4fccdd9f651f334910ba224690d9` |
+| `KestremDM_0.4.3_x64_en-US.msi` | 149,172,224 B | `029525bd42b6c9771761b51b9692aa3c6a54f4c2e8605647385fe698a770f698` (release verified by a 65,536 B range read at offset 100,000,000 plus identical length) |
+
+The stale 5,241,354 B `-setup.exe` and the 7,817,913 B `aarch64.dmg` were deleted
+before renaming the new files into their names, so the URLs winget and the README
+use did not change. `checksums-macos-arm64.txt` now reports the dmg it actually
+ships and lists the three sidecar sizes.
+
+winget PR microsoft/winget-pkgs#511778: `InstallerSha256` moved
+`862513b7…d0b69` → `af3ed17b…b35b7` on the PR branch
+(`lightcode4.kestremdm-0.3.0`, commit `7895a45`). `InstallerUrl` already pointed
+at `v0.4.3/KestremDM_0.4.3_x64-setup.exe` and the filename did not change, so
+only the hash had to follow the file.
+
+Still stale on `v0.4.3`: `KestremDM_0.4.3_x64.dmg` (8,327,509 B), the
+`*.app.tar.gz` updater payloads, and the Linux `deb`/`rpm`/`AppImage`. They are
+all CI output from before this change and none of them can be regenerated from
+this Mac: the Intel dmg needs an `x86_64-apple-darwin` toolchain (this machine
+has Homebrew `rustc` and no `rustup` targets), and the Linux formats need a Linux
+builder. The `ffmpeg-lgpl` job added in `24cc722` is what makes the next CI
+release carry universal sidecars for every macOS architecture; until then the
+Intel dmg and the Linux packages are tool-less and should not be advertised as
+video-capable.
