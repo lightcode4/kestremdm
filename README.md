@@ -61,6 +61,11 @@ Or, once the manifest PR lands: `winget install LightCode4.KestremDM` (microsoft
 ### Linux
 Download the `.AppImage` or `.deb` package from [GitHub Releases](https://github.com/lightcode4/kestremdm/releases/latest).
 
+Both carry yt-dlp, ffmpeg and ffprobe under `usr/lib/KestremDM/sidecars`, so a
+clean Ubuntu 22.04 machine downloads from YouTube, X, Instagram, Threads and the
+rest without installing anything first. The engine looks there before it looks at
+`/usr/bin`, which on Ubuntu holds a 301 KB ffmpeg 4.4 stub.
+
 ### Docker (Headless NAS / Server)
 ```bash
 docker compose up -d
