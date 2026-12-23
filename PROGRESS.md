@@ -960,3 +960,49 @@ Gate: `cargo test -p kestrem-engine` → **144 passed, 0 failed, 1 ignored,
 16.18 s**; `cargo test -p kestrem-cli` → 3 passed. The new test asserts the
 message contains `sidecars/`, mentions Settings → Media, carries the installer for
 the running OS, and — on non-macOS — does not leak "brew install".
+
+## Linux: packaged, installed, and the tool pair proven end to end
+
+The section above said Linux would stay system-tools-only. That was superseded:
+the ask became "clean machine installs and downloads from the platforms", so the
+deb now carries the same three tools as the other two bundles.
+
+What changed, and the measurement behind each part:
+
+| Change | How it was proven |
+| --- | --- |
+| `tools/fetch-sidecars.sh` is cross-platform (`uname -s`: `Darwin` keeps the three mac sources, `Linux` takes `yt-dlp_linux` + BtbN `ffmpeg-master-latest-linux64-lgpl.tar.xz`, `size_of`/`sha256_of` switch BSD↔GNU) | ran it on Ubuntu 22.04: `ffmpeg` 147,616,336 B, `ffprobe` 147,370,512 B, `yt-dlp` 41,443,808 B (2026.12.12); `grep -c enable-gpl` = 0, `-L` = LGPL v3 |
+| `app/src-tauri/tauri.linux.conf.json` maps `vendor/*` → `sidecars/*` | `dpkg-deb -x` of the built deb: `/usr/bin/kestrem-app` + `/usr/lib/KestremDM/sidecars/{ffmpeg,ffprobe,yt-dlp}` |
+| `tools/build-linux.sh` (preflight: `webkit2gtk-4.1` via pkg-config, three sidecars present and > 1 MB) | `./tools/build-linux.sh` → `KestremDM_0.4.3_amd64.deb`, 169.11 MiB |
+| `find_binary` gains a Linux branch and it is offered **before** `<exe dir>/<name>` | `sidecars.ffmpegPath=/usr/lib/KestremDM/sidecars/ffmpeg` |
+| relative default dir no longer means cwd | `POST /api/download` on a host without an XDG user-dirs file reported `destination=/home/user/Downloads/Videos` and the file landed there |
+
+The ordering in that fourth row was a real defect, found by installing the deb
+rather than by reading the code. Ubuntu 22.04 ships `/usr/bin/ffmpeg` —
+301,544 B, version 4.4.2 — and the executable also lives in `/usr/bin`, so
+`dir.join("ffmpeg")` won and the 147 MB packaged copy sat unused. The first
+installed deb reported exactly that pair (`ytDlpPath=/usr/lib/…/yt-dlp`,
+`ffmpegPath=/usr/bin/ffmpeg`). Moving the Linux candidates ahead of the
+exe-dir ones and rebuilding flipped it; both paths now resolve into the package.
+
+End-to-end proof on the installed package, launched under `xvfb-run` with
+`/usr/local/bin/yt-dlp` moved aside so nothing system-wide could answer:
+
+- `GET /health` → `{"ok":true,…}`; `GET /api/snapshot` → both tools inside
+  `/usr/lib/KestremDM/sidecars`.
+- `POST /api/download {"url":"http://127.0.0.1:8099/index.m3u8","segments":4}`
+  (an HLS playlist built by the bundled ffmpeg) → `completed`,
+  544,321 B at `/home/user/Downloads/Videos/index.mp4`,
+  `ffprobe` on that file: `duration=6.037188`, `format_name=mov,mp4`. That exercises
+  the pair together — yt-dlp fetches the segments, ffmpeg muxes them.
+
+One honest limit: this build host's egress proxy answers 503 and presents a
+self-signed certificate for non-allowlisted hosts, so the YouTube URL was
+rejected with `CERTIFICATE_VERIFY_FAILED` here. Platform coverage on Linux is
+therefore proven with a stream yt-dlp fetched and ffmpeg muxed, not with X or
+YouTube specifically; those were already proven on macOS and Windows, where the
+same two binaries and the same URL path are what ran.
+
+Gate: `cargo test -p kestrem-engine` → **144 passed, 0 failed, 1 ignored, 16.19 s**
+(macOS); the same suite on the Linux host → 143 passed, 1 ignored, one test being
+platform-gated. `cargo test -p kestrem-cli` → 3 passed; `tsc --noEmit` → clean.

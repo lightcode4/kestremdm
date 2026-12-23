@@ -42,6 +42,32 @@ fn find_binary(name: &str) -> Option<PathBuf> {
     let mut shipped = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // Linux packages do not put resources next to the executable. Tauri
+            // installs the deb/rpm into /usr/bin/<binary> and the resources into
+            // /usr/lib/<productName>/ — measured from the 0.4.3 deb, whose tree is
+            // /usr/bin/kestrem-app + /usr/lib/KestremDM/sidecars/{ffmpeg,ffprobe,
+            // yt-dlp}. An AppImage has the same shape inside its squashfs mount,
+            // so one relative walk covers both. KESTREM_SIDECARS_DIR lets a
+            // packager that lands somewhere else point at it explicitly.
+            //
+            // This block comes *before* the `<exe dir>/<name>` entries, because on
+            // Linux the executable sits in /usr/bin next to Ubuntu's own 301,544 B
+            // ffmpeg 4.4.2 stub: in the other order the installed 0.4.3 deb
+            // reported ffmpegPath=/usr/bin/ffmpeg while the 147 MB packaged copy
+            // sat unused. Measured, then fixed.
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(prefix) = dir.parent() {
+                    for product in ["KestremDM", "kestremdm", "kestrem-app"] {
+                        shipped.push(prefix.join("lib").join(product).join("sidecars").join(name));
+                        shipped.push(prefix.join("lib").join(product).join(name));
+                    }
+                    shipped.push(prefix.join("share").join("KestremDM").join("sidecars").join(name));
+                }
+                if let Ok(explicit) = std::env::var("KESTREM_SIDECARS_DIR") {
+                    shipped.push(PathBuf::from(explicit).join(name));
+                }
+            }
             shipped.push(dir.join(name));
             shipped.push(dir.join("sidecars").join(name));
             #[cfg(windows)]

@@ -507,6 +507,12 @@ impl DownloadEngine {
         let bridge_token = load_or_create_token(db_path.as_ref());
         let default_dir = default_dir
             .or_else(dirs::download_dir)
+            // A machine with no XDG user-dirs file (a bare container, a server
+            // install) has no "download_dir", and "." there means the process
+            // cwd — measured on Linux: launching the app from /tmp wrote
+            // /tmp/Videos/index.mp4. Fall back to ~/Downloads, which is where
+            // every desktop expects a download manager to put files.
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
             .unwrap_or_else(|| PathBuf::from("."));
 
         let rules_path = db_path.as_ref().map(|p| p.with_file_name("rules.json"));

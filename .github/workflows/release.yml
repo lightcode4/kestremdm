@@ -155,6 +155,15 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File tools/fetch-sidecars.ps1
 
+      # The Linux bundle ships the same three tools, fetched as yt-dlp_linux plus
+      # BtbN's linux64 LGPL ffmpeg/ffprobe. tauri.linux.conf.json maps them into
+      # /usr/lib/KestremDM/sidecars, which is where the engine looks first on
+      # Linux — /usr/bin is full of the distribution's own 301,544 B ffmpeg stub.
+      - name: Fetch bundled media tools (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: tools/fetch-sidecars.sh
+
       - name: Build Tauri bundles
         uses: tauri-apps/tauri-action@v0
         env:
