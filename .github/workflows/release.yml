@@ -5,6 +5,14 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      # A dispatch never creates or updates the release by itself. Linux bundles
+      # are uploaded only when this is ticked, because that step writes over the
+      # file the winget manifest hashes.
+      publish:
+        description: 'Attach the Linux bundles to the existing release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -122,7 +130,11 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           projectPath: app
-          tagName: v__VERSION__
+          # A dispatch builds and verifies without touching the release page: an
+          # empty tagName means tauri-action publishes nothing, so a rerun cannot
+          # replace published installers (a Windows rerun did exactly that, and
+          # left the winget manifest hashing a file the page no longer served).
+          tagName: ${{ github.ref_type == 'tag' && 'v__VERSION__' || '' }}
           releaseName: 'KestremDM v__VERSION__'
           releaseBody: 'KestremDM — segmented download manager with verified, resumable transfers. Every byte, accounted for.'
           releaseDraft: true
@@ -237,7 +249,11 @@ jobs:
       - name: Prove the deb carries the media tools
         shell: bash
         run: |
-          deb=$(find app/src-tauri/target/release/bundle/deb -name '*.deb' | head -1)
+          # tauri-action runs with projectPath: app but leaves the cargo target at
+          # the repository root, so the bundles are in target/release/bundle — the
+          # path its own log prints. Looking under app/src-tauri/target found
+          # nothing and failed the step on a 169.11 MiB deb that existed.
+          deb=$(find . -path '*/bundle/deb/*.deb' | head -1)
           [ -n "$deb" ] || { echo '::error::no deb produced'; exit 1; }
           ls -l "$deb"
           dpkg-deb -c "$deb" > /tmp/deb-contents.txt
@@ -249,13 +265,14 @@ jobs:
           done
 
       - name: Attach the Linux bundles to the release
+        if: github.ref_type == 'tag' || inputs.publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="v$(node -p "require('./app/package.json').version")"
-          gh release upload "$tag" app/src-tauri/target/release/bundle/deb/*.deb --clobber
           shopt -s nullglob
-          for f in app/src-tauri/target/release/bundle/appimage/*.AppImage; do
+          # Only the product-named deb: tauri also emits a kestrem-dm_*.deb copy.
+          for f in target/release/bundle/deb/KestremDM_*.deb target/release/bundle/appimage/*.AppImage; do
             gh release upload "$tag" "$f" --clobber
           done
           gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size)"'
@@ -322,7 +339,11 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           projectPath: app
-          tagName: v__VERSION__
+          # A dispatch builds and verifies without touching the release page: an
+          # empty tagName means tauri-action publishes nothing, so a rerun cannot
+          # replace published installers (a Windows rerun did exactly that, and
+          # left the winget manifest hashing a file the page no longer served).
+          tagName: ${{ github.ref_type == 'tag' && 'v__VERSION__' || '' }}
           releaseName: 'KestremDM v__VERSION__'
           releaseBody: 'KestremDM — segmented download manager with verified, resumable transfers. Every byte, accounted for.'
           releaseDraft: true
