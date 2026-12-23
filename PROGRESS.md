@@ -1045,3 +1045,43 @@ the box. The three binaries were moved back afterwards.
 The installed package also lists what a desktop needs: `/usr/share/applications/
 KestremDM.desktop` with `Exec=kestrem-app` and `Icon=kestrem-app`, plus hicolor
 icons at 32, 128, 256@2 and 512 px.
+
+### Publishing, and the mistake that taught the workflow to stop publishing
+
+Run 51421830026 discharged the linux job: `Prove the deb carries the media tools`
+printed `proved ffmpeg / ffprobe / yt-dlp`, `Attach the Linux bundles to the
+release` uploaded, and the release page now serves
+
+| asset | bytes | sha256 |
+| --- | --- | --- |
+| `KestremDM_0.4.3_amd64.deb` | 177,327,412 | `cece193afc71b4ac94f0d36fac155b5bf7204f11dd4b6f10e9d21d04a1fab8fa` |
+| `KestremDM_0.4.3_amd64.AppImage` | 242,534,904 | `00cd0e4113c26db8e4ee8bd47a0b817f7728d7fd04a74a384f19bc03bde10418` |
+
+The deb was downloaded back and opened, not trusted: walking its ar members and
+listing `data.tar.gz` prints `usr/lib/KestremDM/sidecars/{ffmpeg,ffprobe,yt-dlp}`
+at 147,616,336 / 147,370,512 / 41,443,808 B — the exact sizes measured during the
+build — plus `usr/bin/kestrem-app` at 24,683,632 B and hicolor icons at 32, 128,
+256@2 and 512. `7z l` on the published AppImage shows the same three files under
+`usr/lib/KestremDM/sidecars` at 150,315,417 / 150,066,377 / 41,452,000 B; the two
+ffmpeg binaries are larger there because linuxdeploy rewrites what it copies.
+
+The mistake: that upload only became reachable because the *previous* run had
+already replaced the published Windows installers. `build-windows` kept
+`tagName: v__VERSION__` when it was split out, so a dispatch republished both
+Windows assets (116,711,932 B and 147,996,672 B in place of 116,773,909 B and
+149,172,224 B) and the winget manifest's `InstallerSha256` started pointing at
+bytes the URL no longer served. Two repairs:
+
+- The manifest was re-hashed to `933bc570…` and pushed to
+  `lightcode4/winget-pkgs` (`03200f34775`), which moves the PR head and reruns the
+  ten validations.
+- `tagName` is now `${{ github.ref_type == 'tag' && 'v__VERSION__' || '' }}` for
+  both the mac and Windows jobs, and the Linux upload step runs only on a tag push
+  or a dispatch with `publish=true`. A rerun builds and proves; it does not write
+  over a published file.
+
+Consequence worth stating: the two Windows installers now on the page are CI
+builds that were verified by `check_exe_icon.py` in CI but were not installed on
+the Windows box, because that machine is offline. The pair that was installed and
+launched is gone. Nothing about the app changed between them, but the evidence is
+weaker than it was, and the release notes say so.
