@@ -1006,3 +1006,42 @@ same two binaries and the same URL path are what ran.
 Gate: `cargo test -p kestrem-engine` → **144 passed, 0 failed, 1 ignored, 16.19 s**
 (macOS); the same suite on the Linux host → 143 passed, 1 ignored, one test being
 platform-gated. `cargo test -p kestrem-cli` → 3 passed; `tsc --noEmit` → clean.
+
+### The first real run of the split, and the two defects it caught
+
+Run 51405254565 (dispatch, `b59e4fb`) is the first time `build-linux` and
+`build-windows` ran without waiting on a macOS runner. Both started immediately —
+that part of the split worked. Both then failed, for reasons the log states:
+
+- `build-windows`: `resource path 'vendor\ffmpeg.exe' doesn't exist`, and the
+  `Fetch bundled media tools (Windows)` step is listed as **skipped**. The guard
+  `if: matrix.platform == 'windows-latest'` came along with the copy of the step;
+  in a job with no matrix that expression is empty, so the fetch never ran and
+  Tauri then refused to bundle a directory that was not there. Every windows-only
+  step in that job carried the same dead guard; all are gone, and the signing step
+  now gates on the secret alone.
+- `build-linux`: the bundle step passed, the prove step failed. `dpkg-deb -c |
+  grep -q` exits 141 under GitHub's `-o pipefail`, because grep legitimately stops
+  at the first match and dpkg-deb dies of SIGPIPE. Replaying the fixed step on the
+  cloud host with `bash --noprofile --norc -eo pipefail` prints all three files
+  and exits 0.
+
+### AppImage, and a machine with no ffmpeg at all
+
+`--bundles appimage` on the same host produced `KestremDM_0.4.3_amd64.AppImage`,
+102,279,657 B, whose `usr/lib/KestremDM/sidecars/` carries the same three tools.
+FUSE is not available in that container, so the AppImage was extracted and started
+through its own `AppRun`: `sidecars.ffmpegPath` and `ytDlpPath` both resolved
+under `/tmp/squashfs-root/usr/lib/KestremDM/sidecars`, and a queued HLS download
+completed at 544,321 B — after deleting the previous copy, since a leftover file
+makes the row describe a download that did not happen.
+
+The clean-machine claim was then tested literally: `/usr/bin/ffmpeg`,
+`/usr/bin/ffprobe` and `/usr/local/bin/yt-dlp` were moved aside, the deb's app
+relaunched, and both paths still pointed into `/usr/lib/KestremDM/sidecars`; a
+fresh HLS download completed at 02:58:49, 544,321 B, with no system media tool on
+the box. The three binaries were moved back afterwards.
+
+The installed package also lists what a desktop needs: `/usr/share/applications/
+KestremDM.desktop` with `Exec=kestrem-app` and `Icon=kestrem-app`, plus hicolor
+icons at 32, 128, 256@2 and 512 px.
