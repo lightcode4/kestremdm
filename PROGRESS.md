@@ -1163,3 +1163,21 @@ describes a user's machine; the headless case is recorded because a duplicated
 engine over one SQLite file is exactly the failure the plugin exists to prevent,
 and today the engine only prints a line about the port and carries on. Left as an
 open item rather than a speculative change at this point in the cycle.
+
+### And on macOS, where the second launch hands focus back
+
+Same branch, `SKIP_SIDECARS=1 ./tools/build-macos.sh app` → `KestremDM.app` 141.43
+MiB signed with `-`, CFBundleShortVersionString 0.4.3. Launched from
+`Contents/MacOS/kestrem-app` because `open` refuses to start a bundle twice and
+that refusal is the OS's, not ours:
+
+| step | observable |
+| --- | --- |
+| Finder activated | front app `ASN:0x0-0x25025` |
+| start the binary again | exits 0 in under a second, one `kestrem-app` process remains |
+| front app after that launch | `ASN:0x0-0x15f15f` — `"KestremDM" … (in front)` |
+
+So the three platforms now agree: two launches, one engine, and the window the
+user was looking for is the one that comes forward. The bundle above carries no
+media tools (`SKIP_SIDECARS=1`), which is why it was run from `target/` and not
+installed over `/Applications/KestremDM.app`.
