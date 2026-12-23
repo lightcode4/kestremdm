@@ -793,3 +793,61 @@ builder. The `ffmpeg-lgpl` job added in `24cc722` is what makes the next CI
 release carry universal sidecars for every macOS architecture; until then the
 Intel dmg and the Linux packages are tool-less and should not be advertised as
 video-capable.
+
+## winget #511778 validates against the real file
+
+The manifest that pointed at the tool-less installer is now validated against
+the one that carries the tools. Nothing here is inferred from the Azure UI — the
+check runs are read from the API by name:
+
+| check | result | time |
+| --- | --- | --- |
+| 01. Pull Request Validation | success | 18 s |
+| 02. Manifest Validation | success | 52 s |
+| 03. URLs Validation | success | 56 s |
+| 04. URL Domain Validation | success | 22 s |
+| 05. Manifest Policy Validation | success | 13 s |
+| 06. Catalog Content Verification | success | — |
+| 07. Installers Scan | success | 4 m 12 s |
+| 08. Installation Validation | success | 36 m 14 s |
+| 09. Installer Metadata Validation | success | 18 s |
+| 10. Validation Completed | success | 22 s |
+| license/cla | success | — |
+
+`08. Installation Validation` is the one that matters: Microsoft's sandbox
+downloads the 116,773,909 B installer and installs it. The PR is `MERGEABLE` with
+`REVIEW_REQUIRED` — the only thing left is a maintainer.
+
+Two things were needed to get there, both recorded because they cost the most
+time. First: commits written through the Contents API advance the fork's branch
+but never moved the PR's head — `head.sha` stayed at `67c43c0` while
+`refs/heads/lightcode4.kestremdm-0.3.0` was already at `7895a45`. Only a real
+`git push` (commit `b17d7eb`, comment-only on top) fired the `synchronize` event
+and started validation. Second: the PR's earlier green run had validated the
+*old* hash, which is exactly the failure mode this whole section is about — a
+green check on a manifest describing a file that no longer exists.
+
+## The release workflow, run for the first time
+
+`release.yml`'s `ffmpeg-lgpl` job had never executed. Dispatching it by hand
+(`gh workflow run release.yml --ref feat/dual-ui`) found two defects that would
+have shipped as "a tag produces tool-less installers again":
+
+1. `tools/build-ffmpeg-lgpl.sh` chdirs into `$TMPDIR/kestrem-ffmpeg-lgpl` before
+   honouring `--out`, so `--out .ffmpeg` wrote into the work tree. Run
+   `51370920001` logged a real build — `ffmpeg.universal 43,996,920 B`,
+   `ffprobe.universal 43,823,112 B`, `--disable-gpl --disable-nonfree` — and then
+   failed the upload with "No files were found". The script now makes a relative
+   `--out` absolute against the caller's directory; a local run from `~/kdm-fftest`
+   with `--out relout` produced `relout/ffmpeg` 44,342,504 B / `relout/ffprobe`
+   44,152,440 B, the same two sizes the shipped dmg carries, and both report
+   `x86_64 arm64` and the LGPL configuration.
+2. With the files on disk, run `51380588047` still failed: the new gate printed
+   `ffmpeg 43996920 B runs` and `ffprobe 43823112 B runs` against
+   `…/kestremdm/.ffmpeg/`, and `upload-artifact@v4` answered "No files were
+   found". v4 skips hidden files, and everything under a dot-named directory is
+   hidden. The upload step now sets `include-hidden-files: true`.
+
+The build step's own success message is not evidence; the gate that stats both
+binaries, checks each is over 20 MB and runs `-version` is. It is in the workflow
+so the next silent miss fails next to the build, not in the uploader.
