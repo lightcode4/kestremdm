@@ -53,15 +53,8 @@ jobs:
             args: '--target aarch64-apple-darwin'
           - platform: macos-latest
             args: '--target x86_64-apple-darwin'
-          - platform: ubuntu-22.04
-            args: ''
-          - platform: windows-latest
-            args: ''
 
     runs-on: ${{ matrix.platform }}
-    env:
-      # Empty unless the repository defines the secret; used to gate signing.
-      WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -75,41 +68,12 @@ jobs:
         with:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
-      - name: Install Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-
       - name: Install frontend dependencies
         working-directory: app
         run: npm ci
 
       - name: Run Rust engine tests
         run: cargo test -p kestrem-engine
-
-      # Tauri signs every .exe it emits through bundle.windows.signCommand, so the
-      # installer and the binaries inside it are both signed before packaging.
-      # Without the secret this step is skipped and the build stays unsigned.
-      - name: Configure Windows code signing
-        id: winsign
-        if: matrix.platform == 'windows-latest' && env.WINDOWS_CERTIFICATE_BASE64 != ''
-        shell: pwsh
-        run: |
-          $signCommand = 'pwsh -NoProfile -ExecutionPolicy Bypass -File "' +
-            (Join-Path $env:GITHUB_WORKSPACE 'packaging\windows\sign.ps1') + '" %1'
-          $cfg = @{
-            bundle = @{
-              windows = @{
-                digestAlgorithm = 'sha256'
-                timestampUrl    = 'http://timestamp.digicert.com'
-                signCommand     = $signCommand
-              }
-            }
-          } | ConvertTo-Json -Depth 8
-          $cfg | Out-File -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/tauri.win-sign.json" -Encoding utf8
-          Write-Host $cfg
-          "flag=--config src-tauri/tauri.win-sign.json" >> $env:GITHUB_OUTPUT
 
       # Only export the Apple credentials when signing is switched on, by setting
       # the repository variable APPLE_SIGNING=true. Passing them as empty strings
@@ -150,20 +114,6 @@ jobs:
         shell: bash
         run: KESTREM_FFMPEG_DIR="$PWD/.ffmpeg" tools/fetch-sidecars.sh
 
-      - name: Fetch bundled media tools (Windows)
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        run: pwsh -NoProfile -File tools/fetch-sidecars.ps1
-
-      # The Linux bundle ships the same three tools, fetched as yt-dlp_linux plus
-      # BtbN's linux64 LGPL ffmpeg/ffprobe. tauri.linux.conf.json maps them into
-      # /usr/lib/KestremDM/sidecars, which is where the engine looks first on
-      # Linux — /usr/bin is full of the distribution's own 301,544 B ffmpeg stub.
-      - name: Fetch bundled media tools (Linux)
-        if: matrix.platform == 'ubuntu-22.04'
-        shell: bash
-        run: tools/fetch-sidecars.sh
-
       - name: Build Tauri bundles
         uses: tauri-apps/tauri-action@v0
         env:
@@ -178,56 +128,6 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }} ${{ steps.winsign.outputs.flag }} ${{ steps.macsign.outputs.flag }}
-
-      # The v0.4.0 and v0.4.1 installers shipped NSIS's default MUI icon while
-      # the repo listed icons/icon.ico in bundle.icon, and nothing caught it.
-      # Comparing the compiled resource against the file we ship is the only
-      # check that sees what a user actually gets.
-      - name: Verify Windows installer icon
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        run: |
-          python -m pip install --quiet pefile
-          $exe = Get-ChildItem -Path . -Recurse -Filter '*-setup.exe' -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -like '*bundle*' } | Select-Object -First 1
-          if (-not $exe) { Write-Error 'no Windows installer found to verify'; exit 1 }
-          python tools/check_exe_icon.py $exe.FullName app/src-tauri/icons/icon.ico
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error 'The installer does not carry the icon in app/src-tauri/icons/icon.ico.'
-            exit 1
-          }
-
-      # Publish checksums so a download can be verified independently of the
-      # signature. Never blocks a release; it is evidence, not a gate.
-      - name: Record artifact checksums
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        run: |
-          $files = Get-ChildItem -Path app/src-tauri/target/release/bundle -Recurse -Include *.exe, *.msi -ErrorAction SilentlyContinue
-          if (-not $files) { Write-Host 'No Windows bundles found.'; exit 0 }
-          "Artifact, SHA256, Signature" | Out-File -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/checksums-windows.csv" -Encoding utf8
-          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory |
-            Sort-Object Name -Descending |
-            ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } |
-            Where-Object { Test-Path $_ } |
-            Select-Object -First 1)
-          foreach ($f in $files) {
-            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash
-            $signed = 'NOT SIGNED'
-            if ($signtool) {
-              & $signtool verify /pa /q $f.FullName *> $null
-              if ($LASTEXITCODE -eq 0) { $signed = 'Authenticode OK' }
-            }
-            "$($f.Name), $hash, $signed" | Tee-Object -Append -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/checksums-windows.csv"
-          }
-
-      - name: Upload checksums
-        if: matrix.platform == 'windows-latest'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-checksums
-          path: app/src-tauri/checksums-windows.csv
-          if-no-files-found: ignore
 
       # A bundle whose seal does not validate is what makes macOS say the app
       # "is damaged" instead of offering the right-click Open path, so this one
@@ -284,6 +184,195 @@ jobs:
           path: app/src-tauri/checksums-macos-*.txt
           if-no-files-found: error
 
+  # Linux and Windows are separate jobs, not matrix rows: the macOS ffmpeg pair is
+  # built by ffmpeg-lgpl on a macOS runner, and while everything shared one matrix
+  # a mac minute shortage held the Linux and Windows installers hostage. Now a
+  # cancelled or throttled mac job costs only the mac bundles.
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Run Rust engine tests
+        run: cargo test -p kestrem-engine
+
+      - name: Fetch bundled media tools (Linux)
+        shell: bash
+        run: tools/fetch-sidecars.sh
+
+      # No tagName here on purpose: this job attaches to the existing release
+      # instead of letting tauri-action create one. A v0.4.3 that already exists
+      # would otherwise be flipped back to a draft by a second creator.
+      - name: Build Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: app
+          args: '--bundles deb,appimage'
+
+      # What the .deb actually contains, printed from the package rather than
+      # assumed: the engine looks in /usr/lib/<product>/sidecars, and a silent
+      # miss there is an installer that cannot download from any platform.
+      - name: Prove the deb carries the media tools
+        shell: bash
+        run: |
+          deb=$(find app/src-tauri/target/release/bundle/deb -name '*.deb' | head -1)
+          [ -n "$deb" ] || { echo '::error::no deb produced'; exit 1; }
+          ls -l "$deb"
+          dpkg-deb -c "$deb" | grep -E 'sidecars|usr/bin/kestrem-app' | awk '{print $3, $6}'
+          for f in ffmpeg ffprobe yt-dlp; do
+            dpkg-deb -c "$deb" | grep -q "usr/lib/KestremDM/sidecars/$f$" \
+              || { echo "::error::$f is not in the deb"; exit 1; }
+          done
+
+      - name: Attach the Linux bundles to the release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="v$(node -p "require('./app/package.json').version")"
+          gh release upload "$tag" app/src-tauri/target/release/bundle/deb/*.deb --clobber
+          shopt -s nullglob
+          for f in app/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            gh release upload "$tag" "$f" --clobber
+          done
+          gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+
+  build-windows:
+    runs-on: windows-latest
+    env:
+      # Empty unless the repository defines the secret; used to gate signing.
+      WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Run Rust engine tests
+        run: cargo test -p kestrem-engine
+
+      # Tauri signs every .exe it emits through bundle.windows.signCommand, so the
+      # installer and the binaries inside it are both signed before packaging.
+      # Without the secret this step is skipped and the build stays unsigned.
+      - name: Configure Windows code signing
+        id: winsign
+        if: matrix.platform == 'windows-latest' && env.WINDOWS_CERTIFICATE_BASE64 != ''
+        shell: pwsh
+        run: |
+          $signCommand = 'pwsh -NoProfile -ExecutionPolicy Bypass -File "' +
+            (Join-Path $env:GITHUB_WORKSPACE 'packaging\windows\sign.ps1') + '" %1'
+          $cfg = @{
+            bundle = @{
+              windows = @{
+                digestAlgorithm = 'sha256'
+                timestampUrl    = 'http://timestamp.digicert.com'
+                signCommand     = $signCommand
+              }
+            }
+          } | ConvertTo-Json -Depth 8
+          $cfg | Out-File -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/tauri.win-sign.json" -Encoding utf8
+          Write-Host $cfg
+          "flag=--config src-tauri/tauri.win-sign.json" >> $env:GITHUB_OUTPUT
+
+      - name: Fetch bundled media tools (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/fetch-sidecars.ps1
+
+      # The Linux bundle ships the same three tools, fetched as yt-dlp_linux plus
+      # BtbN's linux64 LGPL ffmpeg/ffprobe. tauri.linux.conf.json maps them into
+      # /usr/lib/KestremDM/sidecars, which is where the engine looks first on
+      # Linux — /usr/bin is full of the distribution's own 301,544 B ffmpeg stub.
+      - name: Build Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        with:
+          projectPath: app
+          tagName: v__VERSION__
+          releaseName: 'KestremDM v__VERSION__'
+          releaseBody: 'KestremDM — segmented download manager with verified, resumable transfers. Every byte, accounted for.'
+          releaseDraft: true
+          prerelease: false
+          args: ${{ steps.winsign.outputs.flag }}
+
+      # The v0.4.0 and v0.4.1 installers shipped NSIS's default MUI icon while
+      # the repo listed icons/icon.ico in bundle.icon, and nothing caught it.
+      # Comparing the compiled resource against the file we ship is the only
+      # check that sees what a user actually gets.
+      - name: Verify Windows installer icon
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pefile
+          $exe = Get-ChildItem -Path . -Recurse -Filter '*-setup.exe' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like '*bundle*' } | Select-Object -First 1
+          if (-not $exe) { Write-Error 'no Windows installer found to verify'; exit 1 }
+          python tools/check_exe_icon.py $exe.FullName app/src-tauri/icons/icon.ico
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error 'The installer does not carry the icon in app/src-tauri/icons/icon.ico.'
+            exit 1
+          }
+
+      # Publish checksums so a download can be verified independently of the
+      # signature. Never blocks a release; it is evidence, not a gate.
+      - name: Record artifact checksums
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path app/src-tauri/target/release/bundle -Recurse -Include *.exe, *.msi -ErrorAction SilentlyContinue
+          if (-not $files) { Write-Host 'No Windows bundles found.'; exit 0 }
+          "Artifact, SHA256, Signature" | Out-File -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/checksums-windows.csv" -Encoding utf8
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1)
+          foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash
+            $signed = 'NOT SIGNED'
+            if ($signtool) {
+              & $signtool verify /pa /q $f.FullName *> $null
+              if ($LASTEXITCODE -eq 0) { $signed = 'Authenticode OK' }
+            }
+            "$($f.Name), $hash, $signed" | Tee-Object -Append -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/checksums-windows.csv"
+          }
+
+      - name: Upload checksums
+        if: matrix.platform == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-checksums
+          path: app/src-tauri/checksums-windows.csv
+          if-no-files-found: ignore
+
   package-extension:
     runs-on: ubuntu-latest
     steps:
@@ -301,8 +390,8 @@ jobs:
   # checksum manifest and the release notes have to be attached afterwards,
   # otherwise the README tells people to download a file that is not there.
   attach-extras:
-    needs: [build-desktop, package-extension]
-    if: always() && needs.build-desktop.result == 'success' && needs.package-extension.result == 'success'
+    needs: [build-desktop, build-linux, build-windows, package-extension]
+    if: always() && needs.build-desktop.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.package-extension.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
