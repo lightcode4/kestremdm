@@ -22,3 +22,10 @@ bench/.certs/
 
 # Bundled media tools (245 MB, fetched by tools/fetch-sidecars.ps1)
 app/src-tauri/vendor/
+
+# tauri writes one schema file per host platform; each is byte-identical to the
+# tracked desktop-schema.json (sha256 22a59fe7…b106 on macOS, linux and windows).
+# desktop-schema.json is the copy that matters; macOS-schema.json predates this and
+# is left alone, but the linux and windows copies are only build output.
+app/src-tauri/gen/schemas/linux-schema.json
+app/src-tauri/gen/schemas/windows-schema.json
