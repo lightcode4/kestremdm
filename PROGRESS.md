@@ -883,3 +883,53 @@ What is therefore proven and what is not:
   next successful dispatch or tag is what closes that line; until then the claim
   "a tag now produces installers with the tools" stays unverified at the CI
   level, even though the same steps were done by hand on both machines.
+
+## Intel macOS build from an Apple Silicon host
+
+`KestremDM_0.4.3_x64.dmg` had been the last stale macOS artifact: 8,327,509 B of
+CI output with no sidecars, on the reasoning that this Mac has Homebrew `rustc`
+and therefore no `x86_64-apple-darwin` standard library. That reasoning was one
+install away from wrong. `rustup` (minimal profile, stable 1.100.1) plus
+`rustup target add x86_64-apple-darwin` is what was missing; `tools/build-macos.sh`
+then needed to learn a target:
+
+    TARGET=x86_64-apple-darwin tools/build-macos.sh app,dmg
+
+The script now refuses early with `no standard library for <target>; run
+'rustup target add <target>'` when the target's `libstd-*.rlib` is absent —
+checked against the file, not against `rustc --print target-libdir`, which answers
+with a path even when that directory is empty (verified: Homebrew's rustc returns
+`/opt/homebrew/Cellar/rust/1.100.0/lib/rustlib/x86_64-apple-darwin/lib` while that
+directory holds only the host's std). It also points `CC_<triple>`, `CXX_<triple>`
+and `CARGO_TARGET_<TRIPLE>_LINKER` at `tools/mac-cc` for the cross build, which is
+what stops every C dependency from being compiled for the host and the link from
+dying on "building for macOS-x86_64 but attempting to link with file built for
+macOS-arm64".
+
+Result, all measured:
+
+| | |
+| --- | --- |
+| dmg | 87,151,919 B, sha256 `e04bc53e7cb7f4994d6a1def95d9eecb1be15e06f3e1252325d8d4baf04e8096` |
+| app bundle | 142.09 MiB |
+| `lipo -archs KestremDM.app/Contents/MacOS/kestrem-app` | `x86_64` |
+| sidecars | `ffmpeg` 44,342,504 (universal), `ffprobe` 44,152,440 (universal), `yt-dlp` 37,929,376 |
+| `codesign --verify --deep --strict` | PASS (ad-hoc, same as arm64) |
+| release download re-hashed | identical to the built file |
+
+Then it was actually run, not merely inspected: launched under Rosetta 2
+(`arch -x86_64 /usr/bin/true` confirmed Rosetta is present), the bridge answered
+`/health`, `sidecars.ffmpegPath` pointed inside its own bundle, and
+`POST /api/download {"url":"…watch?v=jNQXAC9IVRw","stream":true}` returned
+`completed / "Me at the zoo.mp4" / 475,957 B`, with
+`/Users/Apple/Downloads/Videos/Me at the zoo.mp4` written at 12:03 that minute.
+
+One trap worth remembering: the first attempt reported `completed` at 475,990 B
+while the file on disk still had yesterday's mtime — the previous run's copy was
+sitting there and the extractor skipped re-downloading it, so the row described an
+existing file rather than a new one. The claim only became real after moving the
+old file aside and repeating the download.
+
+The asset was swapped in place (`KestremDM_0.4.3_x64.dmg`, old 8,327,509 B
+deleted first), `checksums-macos-x64.txt` rewritten to describe the new bundle,
+and the release notes' "known gaps" paragraph reduced to the Linux packages.
