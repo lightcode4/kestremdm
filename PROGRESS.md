@@ -933,3 +933,30 @@ old file aside and repeating the download.
 The asset was swapped in place (`KestremDM_0.4.3_x64.dmg`, old 8,327,509 B
 deleted first), `checksums-macos-x64.txt` rewritten to describe the new bundle,
 and the release notes' "known gaps" paragraph reduced to the Linux packages.
+
+## Linux: out of scope for now, and the app says so properly
+
+The release notes had claimed the next tagged release would give the Linux
+`deb`/`rpm`/`AppImage` media tools. It would not: `release.yml`'s `ffmpeg-lgpl`
+job builds **macOS** binaries, and `find_binary` has no Linux-specific location
+to look in — a Tauri AppImage runs its executable from `usr/bin` and puts
+resources elsewhere, so `<exe>/sidecars` would miss. That sentence is corrected on
+the release page rather than left to be discovered by a Linux user.
+
+Two things were checked before stopping there, so the decision is measured:
+
+- A Linux builder does exist (the cloud host: Ubuntu 22.04, 2 cores, 3 GB RAM,
+  9.7 GB free, `git`/`node` 22/`npm` available, no `rustc`, `patchelf` present).
+  Building a WebKitGTK Tauri app there needs the whole `libwebkit2gtk-4.1-dev`
+  stack plus a Rust toolchain and a full dependency compile on two cores, and the
+  engine would still need a new Linux branch in `find_binary` plus a fetch path
+  for an LGPL Linux ffmpeg. That is a feature, not a packaging fix.
+- So Linux stays system-tools-only, and the failure mode is now honest: `brew
+  install yt-dlp ffmpeg` was the message on *every* platform. `missing_tool()`
+  replaces it, and on Linux it says `pipx install yt-dlp, plus ffmpeg from your
+  distribution`, names `sidecars/` and points at Settings → Media.
+
+Gate: `cargo test -p kestrem-engine` → **144 passed, 0 failed, 1 ignored,
+16.18 s**; `cargo test -p kestrem-cli` → 3 passed. The new test asserts the
+message contains `sidecars/`, mentions Settings → Media, carries the installer for
+the running OS, and — on non-macOS — does not leak "brew install".
