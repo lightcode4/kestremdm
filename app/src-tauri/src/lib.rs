@@ -326,6 +326,37 @@ async fn poll_rss_feeds(state: State<'_, AppState>) -> Result<usize, String> {
     Ok(state.engine.poll_rss_feeds().await)
 }
 
+/// Bring the main window up the size a download manager is worth: a list you glance at,
+/// not a canvas you live in. Called on first launch and again whenever a second launch
+/// asks the running instance to show itself.
+///
+/// Windows only needs the correction, and every fact below was measured on this box at
+/// 150% scaling on a 2560x1600 panel:
+///   * the configured size came up MAXIMIZED — `is_maximized()` true inside `setup`,
+///     outer 2582x1550 device px — so the geometry has to be applied after un-maximizing,
+///     not left to tauri.conf;
+///   * `set_size(LogicalSize)` lands 1:1 as device pixels here (asked 1120x660, got
+///     1135x697 outer), so the target is computed in device pixels from the monitor;
+///   * `show()` alone on a window that was hidden in the tray came back at 1721x1033 at
+///     -7,-7 — the maximized placement Win32 remembers from creation — which is why this
+///     runs after `show()` too, and not only in `setup`.
+fn open_compact(win: &tauri::WebviewWindow) {
+    let _ = win.unminimize();
+    let _ = win.show();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.unmaximize();
+        if let Ok(Some(mon)) = win.current_monitor() {
+            let size = mon.size();
+            let w = (size.width as f64 * 0.66).round() as u32;
+            let h = (size.height as f64 * 0.62).round() as u32;
+            let _ = win.set_size(tauri::PhysicalSize::new(w, h));
+        }
+        let _ = win.center();
+    }
+    let _ = win.set_focus();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = dirs::data_local_dir()
@@ -339,6 +370,15 @@ pub fn run() {
     let setup_engine = engine.clone();
 
     tauri::Builder::default()
+        // Must be the first plugin: it decides whether this process is the instance at all.
+        // A second launch is refused and instead shown the window that is already running —
+        // otherwise a tray-hidden manager starts a second engine over the same database and
+        // only the first one owns the extension bridge.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                open_compact(&win);
+            }
+        }))
         .manage(AppState { engine })
         .setup(move |app| {
             // 1. Start engine scheduler/telemetry loop + localhost browser-extension bridge (:9420)
@@ -364,24 +404,11 @@ pub fn run() {
                 }
             });
 
-            // 1b. Open compact, the way a download manager does — a list you glance at, not a
-            // canvas you live in. Windows only needs the correction, and both facts below were
-            // measured on a 2560x1600 panel at 150% scaling:
-            //   * the configured size came up MAXIMIZED — `is_maximized()` true inside `setup`,
-            //     outer 2582x1550 device px — so the geometry has to be applied after
-            //     un-maximizing, not left to tauri.conf;
-            //   * `set_size(LogicalSize)` lands 1:1 as device pixels here (asked 1120x660, got
-            //     1135x697 outer), so the target is computed in device pixels from the monitor.
-            #[cfg(target_os = "windows")]
+            // 1b. Open compact — see `open_compact`, which the single-instance callback shares
+            // so a relaunch from the tray lands at the same size instead of the remembered
+            // maximized placement.
             if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unmaximize();
-                if let Ok(Some(mon)) = win.current_monitor() {
-                    let size = mon.size();
-                    let w = (size.width as f64 * 0.66).round() as u32;
-                    let h = (size.height as f64 * 0.62).round() as u32;
-                    let _ = win.set_size(tauri::PhysicalSize::new(w, h));
-                }
-                let _ = win.center();
+                open_compact(&win);
             }
 
             // 2. Build native Menubar / System Tray icon + menu

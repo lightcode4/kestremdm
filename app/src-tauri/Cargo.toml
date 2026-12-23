@@ -16,6 +16,11 @@ kestrem-engine = { path = "../../crates/engine" }
 # image-png: the tray icon is decoded from the bundle's own 32px PNG at startup, because
 # `default_window_icon()` is empty when the window is not given an icon in the config.
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# A download manager minimized to the tray is still running; launching the shortcut again must
+# bring that window back, not start a second engine on the same database. Measured before this
+# existed: Start Menu while 24548 was hidden in the tray spawned 25016, `Get-Process` showed two
+# `kestrem-app` processes and the bridge (127.0.0.1:9420) stayed owned by the first.
+tauri-plugin-single-instance = "2"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

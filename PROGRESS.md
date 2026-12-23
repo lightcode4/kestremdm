@@ -1085,3 +1085,81 @@ builds that were verified by `check_exe_icon.py` in CI but were not installed on
 the Windows box, because that machine is offline. The pair that was installed and
 launched is gone. Nothing about the app changed between them, but the evidence is
 weaker than it was, and the release notes say so.
+
+### The Windows installer, installed — the evidence the dispatch took away
+
+The box came back online, so the gap closed the only way it can close: the
+published file was downloaded, hashed, installed, launched and used.
+
+| step | observable |
+| --- | --- |
+| download `KestremDM_0.4.3_x64-setup.exe` | 116,711,932 B, sha256 `933bc5708be255aef5beb6cc1f0da263d146ada5fce5c3ed8b896b3376518a40` — the same bytes the release page serves and the winget manifest names |
+| `setup.exe /S` | exit code 0; registry `DisplayVersion` 0.4.3; `%LOCALAPPDATA%\KestremDM\kestrem-app.exe` 20,033,024 B |
+| the tools the package carries | `sidecars\ffmpeg.exe` 139,525,120 B, `sidecars\ffprobe.exe` 139,305,472 B, `sidecars\yt-dlp.exe` 23,676,803 B |
+| first launch | window 1141x699 at 283,163 — compact, not the maximized 1721x1033 |
+| `/api/snapshot` | `ffmpegPath` and `ytDlpPath` both resolve inside `%LOCALAPPDATA%\KestremDM\sidecars`, `ytDlpAvailable` and `ffmpegAvailable` true |
+| a real YouTube URL | `POST /api/download` on `watch?v=jNQXAC9IVRw` → `completed`, 475,990 B, `Downloads\Videos\Me at the zoo.mp4` written 21:21 local, `ffprobe` `duration=19.006042` `format_name=mov,mp4` |
+| the bundled tools themselves | `ffmpeg version N-130592-g2f9b44c128-20261223`, `yt-dlp 2026.12.12` |
+| close button | `WM_CLOSE` → `IsWindowVisible` false, process alive on the same pid |
+| winget, at head `03200f34` | `08. Installation Validation`, `09. Installer Metadata Validation`, `10. Validation Completed` all `success` |
+
+Two corrections this measurement forces on the written record. The sidecar sizes
+in the release notes (139,506,176 / 139,287,040) describe the hand-built installer,
+not the CI one now on the page: the published installer carries 139,525,120 and
+139,305,472, fetched fresh by the CI run at 04:33. And the earlier download was
+reported `completed` with 475,990 B while the file on disk was still the previous
+day's copy — yt-dlp skips a file that already exists, so the row was telling the
+truth about a download that never happened. Deleting the file first is part of the
+test, not a nicety.
+
+### A second launch while the window was in the tray started a second engine
+
+Found by the check above, not by reading code. With pid 24548 hidden in the tray,
+starting the app again produced pid 25016: two `kestrem-app` processes, and
+`Get-NetTCPConnection -LocalPort 9420` showed the bridge still owned by 24548, so
+the second engine ran beside the first over the same SQLite file with no extension
+bridge of its own. `tauri-plugin-single-instance` had never been a dependency.
+
+The fix is the plugin plus one shared function. `open_compact` now owns "show the
+window the size a download manager is worth", and it runs from both `setup` and
+the single-instance callback — because `show()` on a window hidden from the tray
+came back at 1721x1033 at -7,-7, the maximized placement Win32 remembers from the
+window's creation, undoing the compact start on every tray restore.
+
+Measured on the rebuilt exe (20,020,224 B, sha256
+`9B72CAD7EF157EBEE3EC1B38C945F5E2C2D1F3721593CF2A461EB90593E39597`):
+
+| step | observable |
+| --- | --- |
+| fresh launch | 1141x699 at 283,163, pid 23456, `/health` `ok` |
+| `WM_CLOSE` | window hidden, pid 23456 alive |
+| launch again | still one process, same pid, window back at 1141x699 at 283,163 |
+
+This build was verified from `target\release`, beside the tree, so it reports
+`ytDlpAvailable: false` — the tools live in `%LOCALAPPDATA%\KestremDM\sidecars`
+next to the installed exe, and the installed 0.4.3 is the build that resolved them.
+The fix is not in the published 0.4.3 bytes and will not be: replacing a released
+installer is how the previous evidence was lost. It ships with the next version.
+
+### The same fix on Linux: it needs a session bus, and says nothing when there is none
+
+Clean clone of the branch on the cloud host, the two hunks re-applied, `cargo check
+-p kestrem-app` clean in 19.52 s once `libgtk-3-dev`, `libwebkit2gtk-4.1-dev` and
+`libayatana-appindicator3-dev` were installed and `app/dist` plus stub `vendor/`
+files existed (tauri-build refuses to run otherwise — those are build-system
+requirements, not the change).
+
+Release binary 27,575,392 B, run twice under `Xvfb :99`:
+
+| how it was launched | after first | after second |
+| --- | --- | --- |
+| plain, no session bus | 1 process | **2** — 13946 and 14045, and 14045 logged `bridge: port 9420 is already in use (another KestremDM instance?)` |
+| inside `dbus-run-session` | 1 process | 1 process, pid 14149 |
+
+The plugin's Linux implementation announces itself on the session bus, so with no
+`dbus-daemon` there is nothing to collide with and the second engine starts. Real
+desktops always have a session bus, which is why the mediated run is the one that
+describes a user's machine; the headless case is recorded because a duplicated
+engine over one SQLite file is exactly the failure the plugin exists to prevent,
+and today the engine only prints a line about the port and carries on. Left as an
+open item rather than a speculative change at this point in the cycle.
