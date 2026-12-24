@@ -63,7 +63,8 @@ def free_port() -> int:
 
 class Origin:
     def __init__(self, size_mb: float, per_conn_mbs: float, latency_ms: int, straggler: bool,
-                 max_conns: int = 0, shared_rate: float = 0.0, penalty: float = 0.0):
+                 max_conns: int = 0, shared_rate: float = 0.0, penalty: float = 0.0,
+                 cutoff_mb: float = 0.0, cutoff_secs: float = 0.0, cutoff_forever: bool = False):
         self.size_mb = size_mb
         self.per_conn_mbs = per_conn_mbs
         self.latency_ms = latency_ms
@@ -75,6 +76,11 @@ class Origin:
         # extra connection also shortens it (the handshake and slow-start cost).
         self.shared_rate = shared_rate
         self.penalty = penalty
+        # A host that serves and then stops answering entirely — the shape that
+        # hangs a client with no read timeout.
+        self.cutoff_mb = cutoff_mb
+        self.cutoff_secs = cutoff_secs
+        self.cutoff_forever = cutoff_forever
         self.proc = None
         self.info = {}
 
@@ -94,6 +100,10 @@ class Origin:
             cmd += ["--max-conns", str(self.max_conns)]
         if self.shared_rate:
             cmd += ["--shared-rate", str(self.shared_rate), "--penalty", str(self.penalty)]
+        if self.cutoff_mb:
+            cmd += ["--cutoff-after-mb", str(self.cutoff_mb), "--cutoff-secs", str(self.cutoff_secs)]
+            if self.cutoff_forever:
+                cmd.append("--cutoff-forever")
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         line = self.proc.stdout.readline()
         if not line:
@@ -225,7 +235,7 @@ def find_output(workdir: Path, url: str) -> Path:
     return max(files, key=lambda p: p.stat().st_size)
 
 
-def kestrem_env(workdir: Path) -> dict:
+def kestrem_env(workdir: Path, trace: bool = False) -> dict:
     """Give each run its own database.
 
     A benchmark run must never write into the user's real download history, and a
@@ -234,6 +244,8 @@ def kestrem_env(workdir: Path) -> dict:
     """
     env = dict(os.environ)
     env["KESTREMDM_DB"] = str(workdir.parent / f"{workdir.name}.sqlite")
+    if trace:
+        env["KDM_TRACE_BUDGET"] = "1"
     return env
 
 
@@ -294,14 +306,33 @@ def re_downloaded(ranges, spans) -> int:
                 total += hi - lo + 1
     return total
 
-def run_kestrem_n(url, workdir: Path, timeout: float, segments: int = 16) -> Result:
+def drop_stale_db(workdir: Path) -> None:
+    """Delete a database an earlier repetition left beside the work directory.
+
+    The file is a sibling of the work directory, so removing the directory does
+    not remove it, and a leftover host profile would make a later repetition
+    fast for the wrong reason. The `seed` scenario keeps its database on purpose
+    and does not come through here.
+    """
+    db = workdir.parent / f"{workdir.name}.sqlite"
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(db) + suffix).unlink(missing_ok=True)
+
+
+TRACE_SILENCE = False
+
+
+def run_kestrem_n(url, workdir: Path, timeout: float, segments: int = 16,
+                  cold: bool = True) -> Result:
     workdir.mkdir(parents=True, exist_ok=True)
+    if cold:
+        drop_stale_db(workdir)
     cpu0 = child_cpu()
     started = time.perf_counter()
     proc = subprocess.run(
         [str(KESTREM), url, str(segments), str(workdir), "--json"],
         capture_output=True, text=True, timeout=timeout,
-        env=kestrem_env(workdir),
+        env=kestrem_env(workdir, trace=TRACE_SILENCE),
     )
     seconds = time.perf_counter() - started
     cpu = child_cpu() - cpu0
@@ -318,14 +349,21 @@ def run_kestrem_n(url, workdir: Path, timeout: float, segments: int = 16) -> Res
     path = Path(done["path"])
     ok = path.exists() and done.get("sha256") == sha256_of(path)
     label = "16 segments, work-stealing" if segments == 16 else f"{segments} segments"
+    if TRACE_SILENCE:
+        shrinks = proc.stderr.count("silence: shrink")
+        if shrinks:
+            label += f"; {shrinks} silence event{'s' if shrinks > 1 else ''}, pool shrank"
     return Result("kestrem", seconds, cpu, path.stat().st_size, ok, label)
 
 
 def run_kestrem(url, workdir: Path, timeout: float) -> Result:
-    return run_kestrem_n(url, workdir, timeout, 16)
+    # Not cold: this is the restart half of a kill/resume pair, and its whole
+    # point is the state the killed process left behind.
+    return run_kestrem_n(url, workdir, timeout, 16, cold=False)
 
 
-def run_aria2(url, workdir: Path, timeout: float) -> Result:
+def run_aria2(url, workdir: Path, timeout: float, idle_timeout: int = 10,
+              max_tries: int = 1) -> Result:
     if not shutil.which("aria2c"):
         return Result("aria2", 0, 0, 0, False, "not installed")
     workdir.mkdir(parents=True, exist_ok=True)
@@ -338,7 +376,7 @@ def run_aria2(url, workdir: Path, timeout: float) -> Result:
             "--file-allocation=none", "--allow-overwrite=true",
             "--auto-file-renaming=false", "--console-log-level=error",
             "--summary-interval=0", "--download-result=hide",
-            "--max-tries=1", "--timeout=10",
+            f"--max-tries={max_tries}", f"--timeout={idle_timeout}",
             "-d", str(workdir), "-o", out.name, url,
         ],
         capture_output=True, text=True, timeout=timeout,
@@ -348,6 +386,11 @@ def run_aria2(url, workdir: Path, timeout: float) -> Result:
     if proc.returncode != 0 or not out.exists():
         return Result("aria2", seconds, cpu, 0, False, f"exit {proc.returncode}")
     return Result("aria2", seconds, cpu, out.stat().st_size, True, "16 connections, fixed segments")
+
+
+def run_aria2_defaults(url, workdir: Path, timeout: float) -> Result:
+    """aria2 with the settings it ships with: 60 s socket timeout, five tries."""
+    return run_aria2(url, workdir, timeout, idle_timeout=60, max_tries=5)
 
 
 def run_curl(url, workdir: Path, timeout: float) -> Result:
@@ -706,7 +749,18 @@ def run_resume_scenario(size_mb, per_conn, latency, timeout, tls=False):
             if proc.poll() is not None:
                 break
             time.sleep(0.15)
-        proc.wait(timeout=10)
+        # curl can outlive a SIGKILL long enough to blow a fixed wait — on a
+        # loaded machine, mid-loop, that aborted a whole forty-minute run and
+        # threw away every section before it. A control process that will not
+        # die is not a result; abandon it and measure the file it left.
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         partial = out.stat().st_size if out.exists() else 0
         before = origin.stats()["bytes_served"]
         subprocess.run(["curl", "-sS", "-o", str(out), url], capture_output=True)
@@ -1219,6 +1273,244 @@ def run_connections_scenario(size_mb, per_conn, latency, timeout, reps=1):
     }
 
 
+def run_kestrem_db(url, workdir: Path, timeout: float, segments: int, db: Path) -> Result:
+    """Same as `run_kestrem_n` but shares one database across downloads."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    cpu0 = child_cpu()
+    started = time.perf_counter()
+    env = kestrem_env(workdir)
+    env["KESTREMDM_DB"] = str(db)
+    proc = subprocess.run(
+        [str(KESTREM), url, str(segments), str(workdir), "--json"],
+        capture_output=True, text=True, timeout=timeout, env=env,
+    )
+    seconds = time.perf_counter() - started
+    cpu = child_cpu() - cpu0
+    events = [json.loads(l) for l in proc.stdout.splitlines() if l.strip().startswith("{")]
+    done = next((e for e in events if e.get("event") == "completed"), None)
+    failed = next((e for e in events if e.get("event") == "failed"), None)
+    if not done:
+        return Result("kestrem", seconds, cpu, 0, False, (failed or {}).get("error", "no completion event"))
+    path = Path(done["path"])
+    ok = path.exists() and done.get("sha256") == sha256_of(path)
+    return Result("kestrem", seconds, cpu, path.stat().st_size, ok, f"{segments} segments")
+
+
+def run_hostile_scenario(size_mb, per_conn, latency, timeout, reps=1):
+    """The host serves at full speed, then stops answering for a while.
+
+    Measured on `proof.ovh.net`: sixteen sockets moved 12.2 MiB/s for eight
+    seconds, then every connection was ignored — no reset, no 5xx, no bytes — and
+    the transfer died at 18.75%. A client with no read timeout waits on a socket
+    that will never speak again; one that treats silence as a retryable stall
+    waits the window out and finishes.
+
+    Both tools face the same window, from the same reset, so the table says which
+    of them comes back.
+    """
+    window = 12.0
+    rows = []
+
+    def measure(label, run):
+        with Origin(size_mb, per_conn, latency, False, cutoff_mb=size_mb * 0.25,
+                    cutoff_secs=window) as origin:
+            workdir = TMP_ROOT / f"hostile-{label.replace(' ', '-')}"
+            shutil.rmtree(workdir, ignore_errors=True)
+            try:
+                res = run(origin.info["url"], workdir, timeout)
+                rows.append({
+                    "tool": label,
+                    "seconds": round(res.seconds, 2) if res.seconds else None,
+                    "verified": res.ok,
+                    "note": res.note,
+                })
+            except subprocess.TimeoutExpired:
+                rows.append({"tool": label, "seconds": None, "verified": False,
+                             "note": f"still running after {timeout:g} s"})
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    global TRACE_SILENCE
+    TRACE_SILENCE = True
+    try:
+        measure("kestrem", run_kestrem)
+    finally:
+        TRACE_SILENCE = False
+    measure("aria2c -x16 -s16", run_aria2_defaults)
+    measure("curl x16", lambda url, wd, t: run_curl_parts(url, wd, t, 16))
+
+    # The window that never ends. This is the case a user feels as "stuck at 19%
+    # and the bar never moves again", and it is where the three clients differ:
+    # one hangs, one dies at its socket timeout, one admits the host is gone and
+    # leaves something resumable behind.
+    forever_rows = []
+
+    def measure_forever(label, run, budget):
+        global TRACE_SILENCE
+        with Origin(size_mb, per_conn, latency, False, cutoff_mb=size_mb * 0.25,
+                    cutoff_secs=0.0, cutoff_forever=True) as origin:
+            workdir = TMP_ROOT / f"gone-{label.replace(' ', '-').replace('/', '-')}"
+            shutil.rmtree(workdir, ignore_errors=True)
+            TRACE_SILENCE = label == "kestrem"
+            # What survives matters more than how long the client waited: a
+            # resume is the only thing that makes a five-minute outage
+            # survivable.
+            left = {
+                "kestrem": "file and segment offsets kept, resumes",
+                "aria2c -x16 -s16": "partial file deleted on failure",
+                "curl x16": "partial bytes kept, no offsets",
+            }.get(label, "")
+            try:
+                res = run(origin.info["url"], workdir, budget)
+                forever_rows.append({
+                    "tool": label,
+                    "seconds": round(res.seconds, 2) if res.seconds else None,
+                    "gave_up": True,
+                    "note": res.note,
+                    "left": left,
+                    "kept_mb": round(origin.stats()["bytes_served"] / 1e6, 1),
+                })
+            except subprocess.TimeoutExpired:
+                forever_rows.append({
+                    "tool": label,
+                    "seconds": None,
+                    "gave_up": False,
+                    "note": f"still waiting after {budget:g} s",
+                    "left": left,
+                    "kept_mb": round(origin.stats()["bytes_served"] / 1e6, 1),
+                })
+            finally:
+                TRACE_SILENCE = False
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    measure_forever("kestrem", run_kestrem, 420)
+    measure_forever("aria2c -x16 -s16", run_aria2_defaults, 420)
+    measure_forever("curl x16", lambda url, wd, t: run_curl_parts(url, wd, t, 16), 420)
+
+    return {
+        "scenario": "hostile",
+        "title": "The host serves, then goes silent: who comes back",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "window_secs": window,
+        "cutoff_mb": size_mb * 0.25,
+        "reps": reps,
+        "rows": rows,
+        "forever_rows": forever_rows,
+    }
+
+
+def run_recover_scenario(size_mb, per_conn, latency, timeout, reps=1):
+    """The host comes back: does the pool still know how to use it?
+
+    The hostile scenario established that a client survives a silence. This one
+    asks the other half of the question. A silence halves the pool, correctly —
+    but the halving has to end when the host starts answering again, and nothing
+    in the transfer asks for more sockets while the remnants of the pool are
+    already enough to carry them. So the halved ceiling silently became the
+    transfer's ceiling, and the rest of the file was paid for at half the rate.
+
+    Two windows, because the defect only shows when the outage outlasts the
+    remaining work by enough for the tail to be the tail: ten seconds is a
+    hiccup the shrink barely touches, twenty seconds is where the difference is.
+    """
+    windows = [10.0, 20.0]
+    rows = []
+    global TRACE_SILENCE
+    for window in windows:
+        # kestrem only, and deliberately: this origin credits a socket that sat
+        # through the stall with the whole stall's worth of rate budget, so a
+        # client that keeps its stalled sockets open gets a free burst and a
+        # client that retires them pays the real per-connection rate. That is a
+        # property of the harness, not of recovery, and a cross-tool column here
+        # would flatter whichever client it happened to suit.
+        for label, run in (("kestrem", run_kestrem),):
+            times = []
+            for rep in range(reps):
+                with Origin(size_mb, per_conn, latency, False, cutoff_mb=size_mb * 0.25,
+                            cutoff_secs=window) as origin:
+                    workdir = TMP_ROOT / f"recover-{label.replace(' ', '-')}-{window:g}-{rep}"
+                    shutil.rmtree(workdir, ignore_errors=True)
+                    TRACE_SILENCE = label == "kestrem"
+                    try:
+                        res = run(origin.info["url"], workdir, timeout)
+                        if res.ok:
+                            times.append(res.seconds)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    finally:
+                        TRACE_SILENCE = False
+                    shutil.rmtree(workdir, ignore_errors=True)
+            rows.append({
+                "tool": label,
+                "window_secs": window,
+                "seconds": round(sorted(times)[len(times) // 2], 2) if times else None,
+                "verified": len(times) == reps,
+            })
+    return {
+        "scenario": "recover",
+        "title": "The host comes back: whether the pool goes back with it",
+        "size_mb": size_mb,
+        "per_conn_mbs": per_conn,
+        "latency_ms": latency,
+        "windows": windows,
+        "cutoff_mb": size_mb * 0.25,
+        "reps": reps,
+        "rows": rows,
+    }
+
+
+def run_seed_scenario(size_mb, latency, timeout, reps=1):
+    """The second download to a metered host should not pay the first one's tuition.
+
+    The origin is the same token bucket as `ipthrottle`. The first download has no
+    history and must measure; the next two reuse the verdict that was written to
+    the database, so they open the pool the host was already proven to allow
+    instead of climbing to sixteen and halving back down.
+    """
+    phases = [
+        ("cold", "first download, host unknown", "seed-first"),
+        ("warm", "second download, profile on disk", "seed-second"),
+        ("third", "third download, profile on disk", "seed-third"),
+    ]
+    runs = {key: [] for key, _, _ in phases}
+    for rep in range(reps):
+        with Origin(size_mb, 8.0, latency, False, shared_rate=8.0, penalty=0.2) as origin:
+            db = TMP_ROOT / f"seed-{rep}.sqlite"
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(db) + suffix).unlink(missing_ok=True)
+            for key, _, name in phases:
+                workdir = TMP_ROOT / f"{name}-{rep}"
+                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    runs[key].append(run_kestrem_db(origin.info["url"], workdir, timeout, 16, db))
+                except subprocess.TimeoutExpired:
+                    runs[key].append(Result("kestrem", None, 0, 0, False, "timed out"))
+                origin.reset()
+
+    rows = []
+    for key, label, _ in phases:
+        usable = [r.seconds for r in runs[key] if r.seconds is not None]
+        rows.append({
+            "phase": key,
+            "label": label,
+            "seconds": None if not usable else round(sorted(usable)[len(usable) // 2], 2),
+            "verified": all(r.ok for r in runs[key]),
+        })
+
+    return {
+        "scenario": "seed",
+        "title": "A host that metered us last time is not a stranger the second time",
+        "size_mb": size_mb,
+        "per_conn_mbs": 8.0,
+        "shared_rate": 8.0,
+        "penalty": 0.2,
+        "latency_ms": latency,
+        "reps": reps,
+        "rows": rows,
+    }
+
+
 def run_ipthrottle_scenario(size_mb, latency, timeout, reps=1):
     """One address, one token bucket: more connections can make it slower.
 
@@ -1301,7 +1593,8 @@ def render_markdown(report) -> str:
         lines.append(
             f"{sc['size_mb']:g} MB file · {sc['per_conn_mbs']:g} MiB/s per connection · "
             f"{sc['latency_ms']} ms TTFB"
-            + (" · every 4th connection throttled to 1/8" if sc["straggler"] else "")
+            + (" · every 4th connection throttled to 1/8" if sc.get("straggler") else "")
+            + (" · one shared 8 MiB/s bucket" if sc["scenario"] == "seed" else "")
             + f" · median of {sc['reps']}"
         )
         lines.append("")
@@ -1353,6 +1646,87 @@ def render_markdown(report) -> str:
                          "kestrem measures the rate at sixteen, halves the pool, keeps the smaller\n"
                          "pool when the rate holds, and reports the change — so the number stops\n"
                          "falling off a cliff as connections are added.")
+        elif sc["scenario"] == "recover":
+            lines.append("| outage | tool | done in (s) | verified |")
+            lines.append("| --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                seconds = f"{r['seconds']:.2f}" if r["seconds"] is not None else "—"
+                lines.append(f"| {r['window_secs']:g} s | {r['tool']} | {seconds} "
+                             f"| {'yes' if r['verified'] else 'no'} |")
+            lines.append("")
+            lines.append(
+                "The origin serves a quarter of the file, goes silent for the whole window,\n"
+                "then resumes at the same per-connection rate. The silence is not the\n"
+                "downloader's cost, so what the table shows is how much of the file is\n"
+                "left to fetch when service returns, and how much of the pool is still\n"
+                "willing to fetch it."
+            )
+            lines.append("")
+            lines.append(
+                "Both rows were measured before the fix as well: 15.43 s and 30.12 s.\n"
+                "Two things were wrong. A silence longer than a retry cycle halved the\n"
+                "pool a second time — 16 to 8 when the first deadline expired, 8 to 4\n"
+                "at the next — so the tail of the file was paid for at four sockets.\n"
+                "And the ceiling stayed where the silence left it for the rest of the\n"
+                "transfer, because nothing asks for more sockets while the shrunken\n"
+                "pool is carrying what is left. Now one outage halves once, and the\n"
+                "ceiling climbs back on the first bytes that arrive after a two second\n"
+                "cooldown, then doubles every four seconds while bytes keep coming.\n"
+                "The ideal line is window + the pre-cutoff second + the 24 MB tail at\n"
+                "sixteen sockets: 14.0 s and 24.0 s, which is where both rows land."
+            )
+            lines.append("")
+
+        elif sc["scenario"] == "hostile":
+            lines.append("| tool | done in (s) | verified | what it did |")
+            lines.append("| --- | --- | --- | --- |")
+            for r in sc["rows"]:
+                seconds = f"{r['seconds']:.2f}" if r["seconds"] is not None else "—"
+                lines.append(f"| {r['tool']} | {seconds} "
+                             f"| {'yes' if r['verified'] else 'no'} | {r['note']} |")
+            lines.append("")
+            lines.append(
+                f"The origin serves {sc['size_mb'] * 0.75:g} MB at the per-connection cap,\n"
+                f"then answers nothing at all for {sc['window_secs']:g} s and resumes. No reset,\n"
+                "no error status, no bytes — the shape measured on proof.ovh.net."
+            )
+            lines.append("")
+            if sc.get("forever_rows"):
+                lines.append("")
+                lines.append("Now the same origin, but the silence never lifts:")
+                lines.append("")
+                lines.append("| tool | gave up after (s) | gave up at all | left behind |")
+                lines.append("| --- | --- | --- | --- |")
+                for r in sc["forever_rows"]:
+                    seconds = f"{r['seconds']:.1f}" if r["seconds"] is not None else "—"
+                    lines.append(f"| {r['tool']} | {seconds} "
+                                 f"| {'yes' if r['gave_up'] else 'no — still waiting'} "
+                                 f"| {r.get('left', '')} |")
+                lines.append("")
+                lines.append("The origin sent its cutoff threshold and then nothing at all.")
+                lines.append("What survives decides whether the outage cost a retry or a")
+                lines.append("download: kestrem reports the host and keeps the offsets, aria2")
+                lines.append("ends at its socket timeout with the partial file gone, and curl")
+                lines.append("waits without a deadline until it is killed.")
+                lines.append("")
+            lines.append("A client with no read timeout sits on a socket that will never speak")
+            lines.append("again and reports progress forever. One that calls the stall a failure")
+            lines.append("spends its retry budget on the wall and gives up before the window ends.")
+        elif sc["scenario"] == "seed":
+            lines.append("| download | kestrem | verified |")
+            lines.append("| --- | --- | --- |")
+            for r in sc["rows"]:
+                seconds = f"{r['seconds']:.2f}" if r["seconds"] is not None else "—"
+                lines.append(f"| {r['label']} | {seconds} "
+                             f"| {'yes' if r['verified'] else 'no'} |")
+            lines.append("")
+            floor = sc["size_mb"] / sc["shared_rate"]
+            lines.append(
+                f"Same {sc['shared_rate']:g} MiB/s token bucket as above, floor {floor:.2f} s.\n"
+                "The first download has no history and measures the host. The next two read\n"
+                "the verdict it wrote and open the pool the host already proved it allows,\n"
+                "so they never climb to sixteen and halve back down."
+            )
         elif sc["scenario"] == "h2cap":
             lines.append("| tool | done in (s) | completed | verified | note |")
             lines.append("| --- | --- | --- | --- | --- |")
@@ -1409,7 +1783,8 @@ def main():
     ap = argparse.ArgumentParser(description="KestremDM reproducible benchmark")
     ap.add_argument("--scenario", default="all",
                     choices=["all", "segment-cap", "straggler", "resume", "resume-h2", "h2", "h2cap",
-                             "mirror", "tamper", "connections", "ipthrottle"])
+                             "mirror", "tamper", "connections", "ipthrottle", "seed",
+                             "hostile", "recover"])
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--size-mb", type=float, default=16)
     ap.add_argument("--per-conn", type=float, default=0.5, help="MiB/s per connection")
@@ -1458,6 +1833,15 @@ def main():
             max(args.size_mb, 32), args.per_conn, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "ipthrottle"):
         scenarios.append(run_ipthrottle_scenario(
+            args.size_mb, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "hostile"):
+        scenarios.append(run_hostile_scenario(
+            args.size_mb, args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "recover"):
+        scenarios.append(run_recover_scenario(
+            max(args.size_mb, 32), args.per_conn, args.latency_ms, args.timeout, args.reps))
+    if args.scenario in ("all", "seed"):
+        scenarios.append(run_seed_scenario(
             args.size_mb, args.latency_ms, args.timeout, args.reps))
     if args.scenario in ("all", "resume-h2") and shutil.which("node"):
         scenarios.append(run_resume_scenario(

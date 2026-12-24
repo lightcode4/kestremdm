@@ -1,0 +1,113 @@
+/* Disk space in the library rail.
+
+   Its own file on purpose: theme.css and precision.css are the design surface and
+   are edited by hand; this block is a feature that only needs the rail's own
+   tokens, so it stays out of the way.
+
+   Two states matter and nothing else: enough room, and not enough. The second one
+   is the reason the block exists at all — a transfer that dies at 97% because the
+   volume filled is worse than one that never started. */
+
+.pu-disk {
+  /* Inside .pu-rail-foot, which sits at the rail's foot and carries the
+     rule. This block used to take the slack itself (margin: auto 0 0) while
+     the queue took it too, so the two split the free space and the card
+     ended up floating halfway up the column. */
+  margin: 0;
+  white-space: nowrap;
+  padding: 0 6px;
+}
+
+.pu-disk .pu-rail-label {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.pu-disk-line {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.25;
+  color: var(--pu-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.pu-disk-line b {
+  color: var(--pu-text);
+  font-weight: 600;
+}
+
+.pu-disk-total {
+  margin: 1px 0 0;
+  font-size: 11px;
+  color: var(--pu-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.pu-disk-bar {
+  margin: 8px 0 0;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--pu-line, rgba(255, 255, 255, 0.07));
+  overflow: hidden;
+}
+
+.pu-disk-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--pu-text-2, #a1a1aa);
+  transition: width 240ms ease;
+}
+
+.pu-disk-need {
+  white-space: normal;
+  line-height: 1.35;
+  margin: 7px 0 0;
+  font-size: 11px;
+  color: var(--pu-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.pu-disk[data-low] .pu-disk-bar i {
+  background: var(--pu-bad, #ff6b6b);
+}
+
+.pu-disk-need[data-over] {
+  color: #fb7185;
+}
+
+/* Add dialog: shown when the probed size will not fit the volume's free space.
+   The primary button stays live and reads "Download anyway" — the user may be
+   about to free space, or may want whatever fits. It just must not be a surprise
+   at 97%. */
+.dl-space-short {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 auto 0 0;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--pu-bad, #ff6b6b);
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-space-short::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: none;
+}
+
+/* The warning takes its own line above the buttons instead of squeezing them.
+   No :has() — WebKit versions older than 15.4 have to render this too. */
+.dl-foot {
+  flex-wrap: wrap;
+}
+
+.dl-space-short {
+  flex: 1 1 100%;
+  margin: 0;
+  padding: 0 2px 2px;
+}

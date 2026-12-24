@@ -15,11 +15,14 @@
 //! - A URL that fails is skipped for a while once it has failed twice in a row.
 //!   One failure is usually a transient reset; two in a row on the same host is
 //!   a pattern, and trying it twenty more times just burns the retry budget.
-//! - Nothing else is reordered. Throughput-weighted assignment was considered
-//!   and left out: mirror bandwidth is not stable over the length of a
-//!   transfer, and a rebalancing pass that measures it costs more segments than
-//!   it saves. Failover is the part that turns a dead mirror from a fatal error
-//!   into a slightly slower download, and that is the part worth having.
+//! - A URL that is demonstrably much slower than another live one stops being
+//!   chosen. This was left out at first, on the argument that mirror bandwidth
+//!   is not stable and a rebalancing pass costs more than it saves. Then it was
+//!   measured: 256 MiB over two 80 ms mirrors, one at 2 MiB/s and one at
+//!   0.25 MiB/s, took 22.81 s where the fast mirror alone took 12.62 s. Half the
+//!   bytes had been handed to the slow host at the start, and no amount of
+//!   stealing got the transfer back. The rule below only fires on a 2x measured
+//!   difference, which is a different class of host rather than jitter.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -33,14 +36,22 @@ const PARK_DURATION: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 struct MirrorStat {
     failures: u32,
+    served: u64,
     parked_until: Option<Instant>,
+    /// Smoothed bytes per second, or 0 before anything has been measured.
+    rate_bps: f64,
+    /// How many windows have contributed to `rate_bps`. One sample is noise.
+    rate_samples: u32,
 }
 
 impl Default for MirrorStat {
     fn default() -> Self {
         Self {
             failures: 0,
+            served: 0,
             parked_until: None,
+            rate_bps: 0.0,
+            rate_samples: 0,
         }
     }
 }
@@ -81,6 +92,18 @@ impl MirrorHealth {
             return 0;
         }
         let start = preferred % len;
+        // A live URL the caller asked for is normally the answer; it is only
+        // overruled by a peer that has been measured at twice its rate. Two
+        // samples minimum, because one window of a 250 ms sampler is noise, and
+        // `preferred` needs a sample of its own so an unmeasured URL is never
+        // judged against a measured one.
+        let live = |idx: usize| match stats[idx].parked_until {
+            None => true,
+            Some(until) => until <= now,
+        };
+        if let Some(target) = Self::faster_peer(&stats, start, len, &live) {
+            return target;
+        }
         let mut best_parked: Option<(usize, Instant)> = None;
         for step in 0..len {
             let idx = (start + step) % len;
@@ -96,13 +119,99 @@ impl MirrorHealth {
         best_parked.map(|(idx, _)| idx).unwrap_or(start)
     }
 
+    /// A live URL measured at least twice as fast as `from`, if there is one.
+    ///
+    /// The 2x gate is the whole safety argument: two peers on the same route
+    /// differ by a few percent, jitter moves a 250 ms sample by 3x, and only a
+    /// host that is genuinely slower lands on this side of it. Requiring two
+    /// samples on the winner and one on the loser keeps the decision out of the
+    /// first half-second of a transfer, when nothing is known.
+    fn faster_peer(
+        stats: &[MirrorStat],
+        from: usize,
+        len: usize,
+        live: &dyn Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let mine = &stats[from];
+        if mine.rate_samples == 0 || mine.rate_bps <= 0.0 {
+            return None;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for idx in 0..len {
+            if idx == from || !live(idx) {
+                continue;
+            }
+            let s = &stats[idx];
+            if s.rate_samples < 2 || s.rate_bps <= 0.0 {
+                continue;
+            }
+            if s.rate_bps < mine.rate_bps * 2.0 {
+                continue;
+            }
+            match best {
+                Some((_, rate)) if rate >= s.rate_bps => {}
+                _ => best = Some((idx, s.rate_bps)),
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    /// Would moving to another URL pay? Asked by a worker mid-segment, so it can
+    /// leave a host that is a tenth of a peer instead of spending the rest of
+    /// the transfer proving it.
+    pub fn switch_target(&self, from: usize) -> Option<usize> {
+        let stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let live = |idx: usize| match stats[idx].parked_until {
+            None => true,
+            Some(until) => until <= now,
+        };
+        let len = stats.len();
+        if len < 2 {
+            return None;
+        }
+        Self::faster_peer(&stats, from % len, len, &live)
+    }
+
     /// The URL worked. Clears the failure streak so a one-off reset does not
     /// accumulate into a parking.
+    /// How many segments each URL actually served, in pool order. Used to ask
+    /// which host the bytes really came from, which is not always the URL the
+    /// task was created with: a dead primary hands the whole file to a mirror,
+    /// and nothing about the bytes says so.
+    pub fn served_counts(&self) -> Vec<u64> {
+        self.stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| s.served)
+            .collect()
+    }
+
     pub fn record_success(&self, idx: usize) {
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = stats.get_mut(idx) {
             s.failures = 0;
+            s.served += 1;
             s.parked_until = None;
+        }
+    }
+
+    /// A worker measured this URL's throughput over one window.
+    ///
+    /// Smoothed like the per-segment speed is, and for the same reason: a raw
+    /// sample swings by 3x on a healthy link, and this number decides which host
+    /// receives the rest of a transfer.
+    pub fn record_rate(&self, idx: usize, bps: u64) {
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = stats.get_mut(idx) {
+            let instant = bps as f64;
+            s.rate_bps = if s.rate_samples == 0 {
+                instant
+            } else {
+                s.rate_bps * 0.6 + instant * 0.4
+            };
+            s.rate_samples = s.rate_samples.saturating_add(1);
         }
     }
 
@@ -131,6 +240,17 @@ impl MirrorHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_which_url_actually_served_the_bytes() {
+        let h = MirrorHealth::new(2);
+        h.record_failure(0);
+        h.record_failure(0);
+        for _ in 0..3 {
+            h.record_success(1);
+        }
+        assert_eq!(h.served_counts(), vec![0, 3]);
+    }
 
     #[test]
     fn keeps_the_preferred_url_when_it_is_healthy() {
@@ -186,6 +306,46 @@ mod tests {
         assert!(!h.has_live_mirror());
         let picked = h.pick(0);
         assert!(picked < 2, "must still return a real index");
+    }
+
+    #[test]
+    fn a_mirror_measured_at_half_the_rate_is_left_for_its_peer() {
+        let h = MirrorHealth::new(2);
+        // The slow host has been sampled; the fast one needs two samples before
+        // it can outrank anything, because one window is noise.
+        h.record_rate(0, 90_000);
+        h.record_rate(1, 750_000);
+        h.record_rate(1, 750_000);
+        assert_eq!(h.pick(0), 1, "a 8x slower host is not asked for the rest");
+        assert_eq!(h.switch_target(0), Some(1), "and the worker may leave it");
+    }
+
+    #[test]
+    fn equal_mirrors_keep_the_url_they_were_given() {
+        let h = MirrorHealth::new(2);
+        for _ in 0..3 {
+            h.record_rate(0, 740_000);
+            h.record_rate(1, 750_000);
+        }
+        assert_eq!(h.pick(0), 0);
+        assert_eq!(h.pick(1), 1);
+        assert_eq!(h.switch_target(0), None, "no 2x difference, no move");
+    }
+
+    #[test]
+    fn one_sample_is_not_enough_to_outrank_a_peer() {
+        let h = MirrorHealth::new(2);
+        h.record_rate(0, 90_000);
+        h.record_rate(1, 750_000);
+        assert_eq!(h.pick(0), 0, "unproven peers do not steal work");
+    }
+
+    #[test]
+    fn an_unmeasured_url_is_not_judged_against_a_measured_one() {
+        let h = MirrorHealth::new(2);
+        h.record_rate(1, 750_000);
+        h.record_rate(1, 750_000);
+        assert_eq!(h.pick(0), 0, "nothing is known about 0 yet");
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kestrem_engine::bridge::spawn_daemon_server;
@@ -25,7 +25,7 @@ const USAGE: &str = "\
 kestrem — segmented download manager (the KestremDM engine, headless)
 
 USAGE
-    kestrem <url> [segments] [output_dir] [--mirror <url>]... [--json]
+    kestrem <url> [segments] [output_dir] [--mirror <url>]... [--proxy <url>] [--json]
     kestrem --daemon [--port 9421] [--bind 0.0.0.0] [--json]
     kestrem --register-native-host
     kestrem --help | --version
@@ -36,8 +36,16 @@ ARGS
     [output_dir]    where to save it (default: engine default folder)
 
 OPTIONS
+    --route <url>   route this download only (http://, socks5h://, or 'direct')
+    --proxy <url>   route through a proxy: http://, https://, socks5://,
+                    socks5h://, or 'system'. Without it the saved setting is used
     --mirror <url>  another URL for the same file; repeatable, and workers fall
                     back to a healthy one instead of failing on a dead host
+    --check-route   test the route with one real request and exit; says which
+                    proxy, which host, how long, and why it failed
+    --doctor        check the things a bug report never mentions: route, store,
+                    write access, free space, sidecars, and what the OS says
+                    about the proxy. One table, exit 1 if anything failed
     --json          emit newline-delimited JSON events instead of a live line
     --daemon        run the headless server + remote web console
     --port <n>      daemon port (default 9421)
@@ -108,8 +116,278 @@ fn should_emit_json(last: &mut Instant, status: DownloadStatus) -> bool {
     }
 }
 
+
+
+/// One line of `kestrem --doctor`.
+///
+/// `Fail` means something is wrong now and a download will not work; `Warn`
+/// means it works but will not for long, or only partly; `Info` is context a
+/// bug report needs and nobody ever includes.
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    Pass,
+    Warn,
+    Info,
+    Fail,
+}
+
+impl Check {
+    fn label(self) -> &'static str {
+        match self {
+            Check::Pass => "PASS",
+            Check::Warn => "WARN",
+            Check::Info => "INFO",
+            Check::Fail => "FAIL",
+        }
+    }
+    fn word(self) -> &'static str {
+        match self {
+            Check::Pass => "pass",
+            Check::Warn => "warn",
+            Check::Info => "info",
+            Check::Fail => "fail",
+        }
+    }
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// `~` for the home folder, because the paths in a bug report are long enough
+/// to push the useful half off the right edge.
+fn short_path(path: &Path) -> String {
+    let home = dirs::home_dir();
+    match home.and_then(|h| path.strip_prefix(&h).ok().map(|p| p.to_path_buf())) {
+        Some(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    }
+}
+
+/// Can this process actually create a file in this folder, and take it away
+/// again? `available_space` says the volume is there; it does not say the folder
+/// is writable, unquarantined, or not a read-only mount.
+fn can_write(dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let probe = dir.join(format!(".kestrem-doctor-{}.tmp", std::process::id()));
+    let wrote = std::fs::write(&probe, b"kestrem");
+    match wrote {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(dir.to_path_buf())
+        }
+        Err(e) => Err(format!("cannot write in {}: {e}", dir.display())),
+    }
+}
+
+fn existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut probe = path.to_path_buf();
+    loop {
+        if probe.exists() {
+            return Some(probe);
+        }
+        probe = probe.parent()?.to_path_buf();
+    }
+}
+
+/// Everything, in the order that matters when a download fails: can it reach
+/// the network at all, can it store what it fetches, and does it have the tools
+/// for the link you are about to paste.
+async fn run_doctor(route: Option<&str>, json_out: bool) -> i32 {
+    let mut checks: Vec<(&'static str, Check, String)> = Vec::new();
+
+    let db_path = default_db_path().unwrap_or_else(|| PathBuf::from("kestremdm.sqlite"));
+    let engine = match DownloadEngine::with_saved_settings(db_path.clone(), None) {
+        Ok(e) => Some(e),
+        Err(e) => {
+            checks.push(("engine", Check::Fail, format!("could not start: {e}")));
+            None
+        }
+    };
+
+    let download_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
+
+    // 1. The route. This is the check that answers "it downloads nothing" nine
+    //    times out of ten, so it goes first and it is a real request.
+    if let Some(engine) = engine.as_ref() {
+        let result = engine.test_route(route).await;
+        let detail = match (result.ok, result.status) {
+            (true, Some(code)) => format!(
+                "{} — HTTP {code} in {} ms via {}",
+                result.via, result.ms, result.target
+            ),
+            (true, None) => format!("{} — answered in {} ms", result.via, result.ms),
+            (false, _) => format!(
+                "{} — {}",
+                result.via,
+                result.error.as_deref().unwrap_or("failed with no reason given")
+            ),
+        };
+        checks.push(("route", if result.ok { Check::Pass } else { Check::Fail }, detail));
+    }
+
+    // 2. What the OS says, which is not the same question as "does it work".
+    let sys = kestrem_engine::sysproxy::detect();
+    let detail = match (&sys.url, &sys.pac) {
+        (Some(url), _) => match sys.bypass.as_deref() {
+            Some(bypass) if !bypass.is_empty() => {
+                format!("{url} from {} · bypass {bypass}", sys.source)
+            }
+            _ => format!("{url} from {}", sys.source),
+        },
+        (None, Some(pac)) => format!("PAC only, cannot be executed: {pac}"),
+        (None, None) => "no proxy set in the OS or the environment".to_string(),
+    };
+    checks.push(("system", Check::Info, detail));
+
+    // 3. The store: history, settings and the bridge token all live beside it.
+    if let Some(engine) = engine.as_ref() {
+        let snap = engine.snapshot().await;
+        let count = snap.downloads.len();
+        let (status, detail) = match can_write(db_path.parent().unwrap_or(Path::new("."))) {
+            Ok(_) => (
+                Check::Pass,
+                format!(
+                    "{count} download{} · {} · {}",
+                    if count == 1 { "" } else { "s" },
+                    short_path(&db_path),
+                    match snap.settings_error.as_deref() {
+                        Some(err) => format!("settings could not be read: {err}"),
+                        None => "settings readable".to_string(),
+                    }
+                ),
+            ),
+            Err(e) => (Check::Fail, format!("{} — {e}", short_path(&db_path))),
+        };
+        checks.push(("store", status, detail));
+
+        // 4. Tools. A magnet link on a machine with no torrent backend is a
+        //    support ticket waiting to happen, so it is a warning, not a note.
+        let side = snap.sidecars.clone();
+        let detail = format!(
+            "yt-dlp {} · ffmpeg {} · torrent {}",
+            if side.yt_dlp_available { "yes" } else { "no" },
+            if side.ffmpeg_available { "yes" } else { "no" },
+            side.torrent_backend.as_deref().unwrap_or("none (magnet and .torrent will fail)")
+        );
+        checks.push((
+            "tools",
+            if side.torrent_backend.is_some() { Check::Info } else { Check::Warn },
+            detail,
+        ));
+
+        // 5. The settings a bug report never mentions but which explain
+        //    "it is slow" and "nothing starts".
+        let mut bits = vec![match snap.user_speed_limit_bps {
+            Some(bps) => format!("cap {}", human_bytes(bps) + "/s"),
+            None => "no cap".to_string(),
+        }];
+        bits.push(format!(
+            "{} at once, {} per host",
+            snap.queue_config.max_concurrent_downloads, snap.queue_config.max_per_host
+        ));
+        if snap.queue_held {
+            bits.push("queue held — nothing queued will start".to_string());
+        }
+        if snap.call_mode {
+            bits.push("call mode on".to_string());
+        }
+        checks.push(("settings", Check::Info, bits.join(" · ")));
+    }
+
+    // 6. Somewhere to put it.
+    match existing_ancestor(&download_dir) {
+        Some(existing) => match fs2::available_space(&existing) {
+            Ok(free) => {
+                let total = fs2::total_space(&existing).unwrap_or(0);
+                let detail = format!(
+                    "{} free of {} at {}",
+                    human_bytes(free),
+                    human_bytes(total),
+                    short_path(&download_dir)
+                );
+                checks.push(("disk", if free < 2_000_000_000 { Check::Warn } else { Check::Pass }, detail));
+            }
+            Err(e) => checks.push(("disk", Check::Fail, format!("space could not be read: {e}"))),
+        },
+        None => checks.push((
+            "disk",
+            Check::Fail,
+            format!("no existing folder above {}", download_dir.display()),
+        )),
+    }
+
+    match can_write(&download_dir) {
+        Ok(_) => checks.push((
+            "write",
+            Check::Pass,
+            format!("can create and remove files in {}", short_path(&download_dir)),
+        )),
+        Err(e) => checks.push(("write", Check::Fail, e)),
+    }
+
+    let fails = checks.iter().filter(|c| c.1 == Check::Fail).count();
+    let warns = checks.iter().filter(|c| c.1 == Check::Warn).count();
+
+    if json_out {
+        let payload = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+            "ok": fails == 0,
+            "failed": fails,
+            "warnings": warns,
+            "checks": checks
+                .iter()
+                .map(|(name, status, detail)| json!({
+                    "name": name,
+                    "status": status.word(),
+                    "detail": detail,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        outln!("{}", serde_json::to_string(&payload).unwrap_or_default());
+    } else {
+        outln!(
+            "kestrem doctor — KestremDM {} · {} {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        outln!("");
+        let width = checks.iter().map(|(n, _, _)| n.len()).max().unwrap_or(6);
+        for (name, status, detail) in &checks {
+            // One table, one stream. Splitting failures onto stderr would put
+            // them out of order as soon as anyone redirects a file.
+            outln!("  {:<4}  {:<width$}  {detail}", status.label(), name, width = width);
+        }
+        outln!("");
+        outln!(
+            "{} failed, {} warning{}",
+            fails,
+            warns,
+            if warns == 1 { "" } else { "s" }
+        );
+    }
+
+    if fails > 0 { EXIT_FAILED } else { EXIT_OK }
+}
+
 #[tokio::main]
 async fn main() {
+    // Starts the timeline clock, so everything after this is measured from the
+    // moment the process had its arguments rather than from its first socket.
+    kestrem_engine::segment::seg_trace(|| "cli start".to_string());
     let args: Vec<String> = env::args().skip(1).collect();
 
     // Launched by the browser as the extension's native-messaging host.
@@ -124,9 +402,17 @@ async fn main() {
     let mut bind = "0.0.0.0".to_string();
     let mut positional: Vec<String> = Vec::new();
     let mut mirrors: Vec<String> = Vec::new();
+    let mut proxy: Option<String> = None;
+    let mut route: Option<String> = None;
+    let mut check_route = false;
+    let mut doctor = false;
 
     let mut i = 0;
     while i < args.len() {
+        // Every branch below must consume its argument. One that forgets spins
+        // here forever with no output — which is exactly what `--doctor` did on
+        // its first build, so the loop now refuses instead of trusting.
+        let before = i;
         match args[i].as_str() {
             "-h" | "--help" => usage(EXIT_OK),
             "-V" | "--version" => {
@@ -171,6 +457,33 @@ async fn main() {
                 bind = v.clone();
                 i += 2;
             }
+            // One-shot only: the daemon keeps whatever the app has saved, because
+            // a proxy set in the GUI must not be silently overridden by a flag
+            // somebody typed weeks ago in a script.
+            "--proxy" => {
+                let Some(v) = args.get(i + 1) else {
+                    die_usage("--proxy needs a URL (http://, https://, socks5://, socks5h://, or 'system')");
+                };
+                proxy = Some(v.clone());
+                i += 2;
+            }
+            "--doctor" => {
+                doctor = true;
+                i += 1;
+            }
+            "--check-route" => {
+                check_route = true;
+                i += 1;
+            }
+            // This download only, independent of the saved setting: `direct` forces
+            // no proxy even when Settings has one.
+            "--route" => {
+                let Some(v) = args.get(i + 1) else {
+                    die_usage("--route needs a URL (or 'direct')");
+                };
+                route = Some(v.clone());
+                i += 2;
+            }
             other if other.starts_with('-') => {
                 die_usage(&format!("unknown option: {other}"));
             }
@@ -178,6 +491,9 @@ async fn main() {
                 positional.push(other.to_string());
                 i += 1;
             }
+        }
+        if i == before {
+            die_usage(&format!("{} was not consumed by any branch", args[i]));
         }
     }
 
@@ -254,6 +570,48 @@ async fn main() {
         return;
     }
 
+    if doctor {
+        let code = run_doctor(route.as_deref().or(proxy.as_deref()), json_out).await;
+        std::process::exit(code);
+    }
+
+    // One request, then exit: the answer to "is my proxy actually working"
+    // without starting a download that fails twenty seconds later.
+    if check_route {
+        let engine = match DownloadEngine::with_saved_settings(
+            default_db_path().unwrap_or_else(|| std::path::PathBuf::from("kestremdm.sqlite")),
+            None,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                errln!("kestrem: failed to initialize the engine: {e}");
+                std::process::exit(EXIT_FAILED);
+            }
+        };
+        // `--route` wins over `--proxy`, and both win over the saved setting.
+        let wanted = route.as_deref().or(proxy.as_deref());
+        let result = engine.test_route(wanted).await;
+        if json_out {
+            outln!("{}", serde_json::to_string(&result).unwrap_or_default());
+        } else {
+            outln!("Route: {}", result.via);
+            match (result.ok, result.status) {
+                (true, Some(code)) => outln!(
+                    "Test: HTTP {code} in {} ms via {}",
+                    result.ms,
+                    result.target
+                ),
+                (true, None) => outln!("Test: answered in {} ms via {}", result.ms, result.target),
+                (false, _) => errln!(
+                    "Test: FAILED after {} ms — {}",
+                    result.ms,
+                    result.error.as_deref().unwrap_or("no reason given")
+                ),
+            }
+        }
+        std::process::exit(if result.ok { EXIT_OK } else { EXIT_FAILED });
+    }
+
     if positional.is_empty() {
         die_usage("no URL given");
     }
@@ -278,6 +636,53 @@ async fn main() {
         }
     };
 
+    if let Some(p) = proxy.clone() {
+        if let Err(e) = engine.set_proxy(Some(p.clone())).await {
+            errln!("kestrem: {e}");
+            std::process::exit(EXIT_USAGE);
+        }
+        // The engine drops a value it cannot use and falls back to the system
+        // setting. On the command line that would look like the flag worked, so
+        // say so instead of quietly downloading direct.
+        if engine.proxy().await.is_none() {
+            die_usage(&format!(
+                "--proxy {p} is not a URL the engine can use (http://, https://, socks5://, socks5h://, or 'system')"
+            ));
+        }
+    }
+
+    // A per-download route wins over the setting, so say that instead of printing
+    // the setting and leaving the reader to wonder which one is in force.
+    if !json_out {
+        if let Some(r) = route.as_deref() {
+            let shown = if r.eq_ignore_ascii_case("direct") {
+                "direct (no proxy), for this download only".to_string()
+            } else {
+                format!("{r}, for this download only")
+            };
+            errln!("Route: {shown}");
+        }
+    }
+
+    // Say what "system" resolved to. Without this the flag looks like it worked
+    // whether or not the machine had anything configured.
+    if !json_out {
+        let detected = kestrem_engine::sysproxy::detect();
+        if route.is_some() {
+            // Already reported above.
+        } else {
+        match (engine.proxy().await.as_deref(), detected.url.as_deref()) {
+            (Some(explicit), _) if explicit != "system" => {}
+            (_, Some(url)) => errln!("Route: {url} ({})", detected.source),
+            (_, None) if detected.pac.is_some() => errln!(
+                "Route: direct — a proxy auto-config file is set ({}) and cannot be executed",
+                detected.pac.as_deref().unwrap_or_default()
+            ),
+            _ => errln!("Route: direct — no proxy in the system settings or environment"),
+        }
+        }
+    }
+
     if !json_out {
         errln!("Probing {url}...");
     }
@@ -292,6 +697,7 @@ async fn main() {
             expected_sha256: None,
             headers: HashMap::new(),
             format_id: None,
+            proxy: route.clone(),
             stream: false,
         })
         .await
@@ -419,6 +825,7 @@ async fn main() {
                 } else {
                     outln!("\nDone! SHA-256: {sha}");
                 }
+                kestrem_engine::segment::seg_trace(|| "status completed".to_string());
                 std::process::exit(EXIT_OK);
             }
             DownloadStatus::Failed => {
@@ -432,5 +839,44 @@ async fn main() {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_are_rounded_the_way_a_report_reads() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(1000), "1.0 KB");
+        assert_eq!(human_bytes(15_000_000), "15.0 MB");
+        assert_eq!(human_bytes(225_200_000_000), "225.2 GB");
+    }
+
+    /// A bug report's paths are long enough that the useful half falls off the
+    /// right edge; `~` buys back eleven characters per line.
+    #[test]
+    fn home_is_written_as_a_tilde() {
+        let home = dirs::home_dir().expect("a machine running tests has a home");
+        assert_eq!(short_path(&home.join("Downloads")), "~/Downloads");
+        // A path outside the home folder is shown as it is, not mangled.
+        assert_eq!(short_path(std::path::Path::new("/var/tmp")), "/var/tmp");
+    }
+
+    /// Writing a probe file and removing it is the whole point: `available_space`
+    /// answering does not mean the folder accepts a create.
+    #[test]
+    fn write_probe_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("kestrem-doctor-{}", std::process::id()));
+        can_write(&dir).expect("temp dir must be writable");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("probe dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".kestrem-doctor-"))
+            .collect();
+        assert!(leftovers.is_empty(), "the probe must clean up after itself");
+        let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy policy — KestremDM Companion</title>
+<meta name="description" content="KestremDM Companion sends your data nowhere. It talks to one address: your own computer.">
+<style>
+  :root {
+    --ink-0: #0b0d11;
+    --ink-1: #12151b;
+    --ink-2: #171b22;
+    --line: rgba(255, 255, 255, 0.09);
+    --text-0: #eef2f7;
+    --text-1: #a9b2c6;
+    --text-2: #6b7488;
+    --acc: #1fd6f2;
+    --acc-dim: rgba(31, 214, 242, 0.14);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(900px 420px at 12% -8%, rgba(31, 214, 242, 0.10), transparent 70%),
+      radial-gradient(760px 380px at 88% -12%, rgba(77, 141, 255, 0.10), transparent 72%),
+      var(--ink-0);
+    color: var(--text-0);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 72px 24px 96px; }
+
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 48px; }
+  header img { height: 42px; width: auto; }
+  header .who { display: flex; flex-direction: column; }
+  header b { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+  header span { font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--text-2); }
+
+  h1 { font-size: clamp(30px, 4.4vw, 42px); line-height: 1.15; letter-spacing: -0.025em; margin: 0 0 18px; font-weight: 680; }
+  .lede { font-size: 19px; color: var(--text-1); margin: 0 0 8px; }
+  .lede strong { color: var(--text-0); font-weight: 600; }
+  .date { color: var(--text-2); font-size: 14px; margin: 0 0 44px; }
+
+  h2 { font-size: 13px; letter-spacing: 0.13em; text-transform: uppercase; color: var(--text-2); margin: 44px 0 14px; font-weight: 600; }
+  p, li { color: var(--text-1); }
+  p { margin: 0 0 14px; }
+  strong { color: var(--text-0); font-weight: 600; }
+  a { color: var(--acc); text-decoration: none; border-bottom: 1px solid rgba(31, 214, 242, 0.35); }
+  a:hover { border-bottom-color: var(--acc); }
+  ul { margin: 0 0 16px; padding-left: 20px; }
+  li { margin-bottom: 8px; }
+
+  .card {
+    background: linear-gradient(180deg, var(--ink-2), var(--ink-1));
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 20px 22px;
+    margin: 0 0 18px;
+  }
+  .card p:last-child { margin-bottom: 0; }
+
+  table { width: 100%; border-collapse: collapse; margin: 6px 0 18px; font-size: 14.5px; }
+  th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--text-2); font-weight: 600; font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; }
+  td code { font-family: var(--mono); font-size: 0.92em; color: var(--text-0); background: rgba(255, 255, 255, 0.05); padding: 1px 5px; border-radius: 4px; }
+  td:last-child { color: var(--text-1); width: 62%; }
+
+  footer { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--text-2); font-size: 13.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <img src="kestrel-mark.png" alt="">
+    <div class="who">
+      <b>KestremDM Companion</b>
+      <span>Privacy policy</span>
+    </div>
+  </header>
+
+  <h1>It sends your data nowhere.</h1>
+  <p class="lede">The extension talks to <strong>one address: your own computer</strong>.</p>
+  <p class="date">Last updated 20 December 2026</p>
+
+  <div class="card">
+    <p>This extension exists to hand downloads from your browser to the KestremDM desktop
+    application on the same machine. That application listens on <code>127.0.0.1:9420</code>,
+    the loopback interface. The extension contacts no other host — there is no analytics
+    service, no telemetry endpoint, no account, and no server of ours that could receive
+    your data even if we wanted it to.</p>
+  </div>
+
+  <h2>What it reads</h2>
+  <ul>
+    <li><strong>The address of the file you download</strong>, and the page it came from.</li>
+    <li><strong>Cookies for that address</strong>, when you send a download to KestremDM. Many
+      files are served only to a signed-in session; without the cookie the application would
+      receive a login page instead of your file. They are read for that one URL, passed over
+      loopback, and not stored by the extension.</li>
+    <li><strong>Response headers</strong>, so it can tell a video or an archive from a web page.
+      Headers only — never response bodies, never the content of a page you are reading.</li>
+  </ul>
+
+  <h2>What it stores, and where</h2>
+  <p>Three things, all in <code>chrome.storage</code> on your machine: your settings, the
+  bridge port, and a pairing token issued by the application so that other software on your
+  machine cannot drive it. Per-tab state lives in <code>chrome.storage.session</code> and
+  disappears when the browser closes. Uninstalling deletes all of it.</p>
+
+  <h2>What it never does</h2>
+  <ul>
+    <li>Send data to us, to advertisers, or to any third party.</li>
+    <li>Sell, share, or transfer data to anyone.</li>
+    <li>Use data to determine creditworthiness or for lending.</li>
+    <li>Read page content, keystrokes, or files — only the URLs, headers and cookies above,
+      and only to start a download you asked for.</li>
+  </ul>
+
+  <h2>Permissions, and why each one is needed</h2>
+  <table>
+    <thead><tr><th>Permission</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td><code>downloads</code></td><td>Catch the download you started, and cancel the browser's copy once KestremDM has it.</td></tr>
+      <tr><td><code>cookies</code></td><td>Attach your session for that one URL so protected files can be fetched.</td></tr>
+      <tr><td><code>storage</code></td><td>Remember your settings and the pairing token.</td></tr>
+      <tr><td><code>activeTab</code></td><td>Read the current tab's address when you click the toolbar button.</td></tr>
+      <tr><td><code>webRequest</code></td><td>Read response headers to recognise media files; no bodies.</td></tr>
+      <tr><td><code>nativeMessaging</code></td><td>Ask the desktop application for a pairing token.</td></tr>
+      <tr><td><code>&lt;all_urls&gt;</code></td><td>A download can begin on any site, and the header check has to see it to decide.</td></tr>
+      <tr><td><code>127.0.0.1:9420</code></td><td>The local bridge — the only address it talks to.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Removing your data</h2>
+  <p>Uninstall the extension, or clear its data from <code>chrome://extensions</code>. The
+  desktop application keeps its own download history in
+  <code>~/Library/Application Support/kestremdm/</code> on macOS; delete that folder to remove
+  it.</p>
+
+  <h2>Contact</h2>
+  <p>Questions: open an issue at
+  <a href="https://github.com/lightcode4/kestremdm/issues">github.com/lightcode4/kestremdm</a>.</p>
+
+  <footer>
+    The extension and the application are open source —
+    <a href="https://github.com/lightcode4/kestremdm">read the code</a> before you trust it.
+  </footer>
+
+</div>
+</body>
+</html>

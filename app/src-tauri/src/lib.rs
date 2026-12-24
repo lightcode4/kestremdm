@@ -33,6 +33,42 @@ async fn probe_stream(
     state.engine.probe_stream(&url).await
 }
 
+/// Free and total space on the volume a download would land on.
+///
+/// The path may not exist yet (a routing rule can point at a folder the user has
+/// not created), so it walks up to the first ancestor that does before asking.
+#[derive(serde::Serialize)]
+struct DiskUsage {
+    free: u64,
+    total: u64,
+    path: String,
+}
+
+#[tauri::command]
+fn disk_usage(path: Option<String>) -> Result<DiskUsage, String> {
+    let wanted = match path {
+        Some(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => dirs::download_dir().ok_or("No download directory on this system")?,
+    };
+    let mut probe = wanted.clone();
+    loop {
+        if probe.exists() {
+            break;
+        }
+        match probe.parent() {
+            Some(parent) => probe = parent.to_path_buf(),
+            None => return Err(format!("No existing folder above {}", wanted.display())),
+        }
+    }
+    let free = fs2::available_space(&probe).map_err(|e| format!("Space check failed: {e}"))?;
+    let total = fs2::total_space(&probe).map_err(|e| format!("Capacity check failed: {e}"))?;
+    Ok(DiskUsage {
+        free,
+        total,
+        path: wanted.to_string_lossy().into_owned(),
+    })
+}
+
 #[tauri::command]
 fn get_sidecar_status(state: State<'_, AppState>) -> SidecarStatus {
     state.engine.sidecar_status()
@@ -54,6 +90,27 @@ async fn pause_download(state: State<'_, AppState>, id: String) -> Result<(), St
 #[tauri::command]
 async fn resume_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.engine.resume(&id).await
+}
+
+/// One real request through a route: the answer to "is this proxy working"
+/// without starting a download that fails later.
+#[tauri::command]
+async fn test_route(
+    state: State<'_, AppState>,
+    proxy: Option<String>,
+) -> Result<kestrem_engine::RouteTest, String> {
+    Ok(state.engine.test_route(proxy.as_deref()).await)
+}
+
+/// Change a download's route. Refused while it is transferring: the segments in
+/// flight already hold a client for the old route.
+#[tauri::command]
+async fn set_task_route(
+    state: State<'_, AppState>,
+    id: String,
+    proxy: Option<String>,
+) -> Result<Option<String>, String> {
+    state.engine.reroute(&id, proxy.as_deref()).await
 }
 
 #[tauri::command]
@@ -164,8 +221,42 @@ async fn set_speed_limit(state: State<'_, AppState>, bps: Option<u64>) -> Result
 }
 
 #[tauri::command]
+async fn set_proxy(state: State<'_, AppState>, proxy: Option<String>) -> Result<(), String> {
+    state.engine.set_proxy(proxy).await
+}
+
+/// One object rather than two positional args: a nested struct cannot be mistaken
+/// for the wrong argument when the two names have different letter cases.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamOptions {
+    cookie_browser: Option<String>,
+    playlist: bool,
+}
+
+#[tauri::command]
+async fn set_stream_options(state: State<'_, AppState>, options: StreamOptions) -> Result<(), String> {
+    state
+        .engine
+        .set_stream_options(options.cookie_browser, options.playlist)
+        .await
+}
+
+/// What "system" currently resolves to. Read-only: Settings shows this so the
+/// word stops being a promise with no answer behind it.
+#[tauri::command]
+async fn detect_system_proxy() -> kestrem_engine::sysproxy::SystemProxy {
+    kestrem_engine::sysproxy::detect()
+}
+
+#[tauri::command]
 async fn set_auto_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.engine.set_auto_call_mode(enabled).await
+}
+
+#[tauri::command]
+async fn set_queue_held(state: State<'_, AppState>, held: bool) -> Result<(), String> {
+    state.engine.set_queue_held(held).await
 }
 
 #[tauri::command]
@@ -235,6 +326,37 @@ async fn poll_rss_feeds(state: State<'_, AppState>) -> Result<usize, String> {
     Ok(state.engine.poll_rss_feeds().await)
 }
 
+/// Bring the main window up the size a download manager is worth: a list you glance at,
+/// not a canvas you live in. Called on first launch and again whenever a second launch
+/// asks the running instance to show itself.
+///
+/// Windows only needs the correction, and every fact below was measured on this box at
+/// 150% scaling on a 2560x1600 panel:
+///   * the configured size came up MAXIMIZED — `is_maximized()` true inside `setup`,
+///     outer 2582x1550 device px — so the geometry has to be applied after un-maximizing,
+///     not left to tauri.conf;
+///   * `set_size(LogicalSize)` lands 1:1 as device pixels here (asked 1120x660, got
+///     1135x697 outer), so the target is computed in device pixels from the monitor;
+///   * `show()` alone on a window that was hidden in the tray came back at 1721x1033 at
+///     -7,-7 — the maximized placement Win32 remembers from creation — which is why this
+///     runs after `show()` too, and not only in `setup`.
+fn open_compact(win: &tauri::WebviewWindow) {
+    let _ = win.unminimize();
+    let _ = win.show();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.unmaximize();
+        if let Ok(Some(mon)) = win.current_monitor() {
+            let size = mon.size();
+            let w = (size.width as f64 * 0.66).round() as u32;
+            let h = (size.height as f64 * 0.62).round() as u32;
+            let _ = win.set_size(tauri::PhysicalSize::new(w, h));
+        }
+        let _ = win.center();
+    }
+    let _ = win.set_focus();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = dirs::data_local_dir()
@@ -248,6 +370,15 @@ pub fn run() {
     let setup_engine = engine.clone();
 
     tauri::Builder::default()
+        // Must be the first plugin: it decides whether this process is the instance at all.
+        // A second launch is refused and instead shown the window that is already running —
+        // otherwise a tray-hidden manager starts a second engine over the same database and
+        // only the first one owns the extension bridge.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                open_compact(&win);
+            }
+        }))
         .manage(AppState { engine })
         .setup(move |app| {
             // 1. Start engine scheduler/telemetry loop + localhost browser-extension bridge (:9420)
@@ -273,7 +404,26 @@ pub fn run() {
                 }
             });
 
+            // 1b. Open compact — see `open_compact`, which the single-instance callback shares
+            // so a relaunch from the tray lands at the same size instead of the remembered
+            // maximized placement.
+            if let Some(win) = app.get_webview_window("main") {
+                open_compact(&win);
+            }
+
             // 2. Build native Menubar / System Tray icon + menu
+            // A downloader that dies when its window closes is a downloader that cannot
+            // finish a download the user walked away from. Close hides the window and
+            // leaves the engine running; quitting is the tray's Quit, or ⌘Q.
+            if let Some(win) = app.get_webview_window("main") {
+                let hide_me = win.clone();
+                win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = hide_me.hide();
+                    }
+                });
+            }
             let show_i = MenuItem::with_id(app, "show", "Show KestremDM", true, None::<&str>)?;
             let call_i = MenuItem::with_id(
                 app,
@@ -335,8 +485,25 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
+            // The tray is where the app lives once its window is closed, so it needs a bitmap on
+            // every platform. `default_window_icon()` only returns something when the config gives
+            // the window its own icon, which this app does not — on Windows that produced a tray
+            // entry that existed as a window but drew nothing in the notification area. The
+            // bundle's own PNG is embedded as the fallback, measured at 32px so 100–200% scaling
+            // has real pixels instead of an upscaled one.
+            let tray_icon = app.default_window_icon().cloned().or_else(|| {
+                tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+                    .map_err(|e| eprintln!("[KestremDM] tray icon decode failed: {e}"))
+                    .ok()
+            });
+            if let Some(icon) = tray_icon {
                 tray_builder = tray_builder.icon(icon);
+            }
+            // A left click on a tray icon means "show me the window", not "open a menu"; the menu
+            // stays on right click. macOS keeps its own convention, where the menu is the click.
+            #[cfg(target_os = "windows")]
+            {
+                tray_builder = tray_builder.show_menu_on_left_click(false);
             }
             let tray = tray_builder.build(app)?;
 
@@ -391,6 +558,7 @@ pub fn run() {
             probe_url,
             probe_stream,
             get_sidecar_status,
+            disk_usage,
             add_download,
             pause_download,
             resume_download,
@@ -401,6 +569,12 @@ pub fn run() {
             pause_all,
             set_call_mode,
             set_auto_call_mode,
+            set_proxy,
+            set_stream_options,
+            detect_system_proxy,
+            set_task_route,
+            test_route,
+            set_queue_held,
             set_speed_limit,
             check_duplicate,
             get_rules,
@@ -414,6 +588,23 @@ pub fn run() {
             save_rss_feeds,
             poll_rss_feeds
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running KestremDM");
+        .build(tauri::generate_context!())
+        .expect("error while building KestremDM")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                reopen_window(_app);
+            }
+        });
+}
+
+/// Clicking the dock icon after the window was hidden brings it back, the way a
+/// background app is expected to behave. Kept next to `run` because it is the
+/// other half of the close-hides-instead-of-quits rule.
+#[cfg(target_os = "macos")]
+fn reopen_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 }

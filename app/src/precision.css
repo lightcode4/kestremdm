@@ -1,0 +1,1279 @@
+/* Precision Utility — the main view.
+   Charcoal (or paper) canvas, 1px hairlines, one electric-cyan accent that
+   only ever means "this is moving" or "this has focus". Everything is scoped
+   under .pu so the telemetry view keeps its own system. */
+
+.pu {
+  --pu-bg: #0b0c0f;
+  --pu-bg-2: #101115;
+  --pu-raised: #15171c;
+  --pu-hover: rgba(255, 255, 255, 0.035);
+  --pu-select: rgba(255, 255, 255, 0.06);
+  --pu-line: rgba(255, 255, 255, 0.07);
+  --pu-line-2: rgba(255, 255, 255, 0.12);
+  --pu-text: #ebedf0;
+  --pu-text-2: #9198a3; /* 6.6:1 on bg */
+  --pu-text-3: #5d636d; /* 3.2:1 — labels, status words, secondary figures */
+  --pu-acc: #1fd6f2;
+  --pu-acc-ink: #1fd6f2;
+  --pu-acc-soft: rgba(31, 214, 242, 0.14);
+  --pu-acc-glow: transparent;
+  /* focus + the one filled action; the accent is state only (live, progress) */
+  --pu-focus: #ebedf0;
+  --pu-focus-ring: rgba(255, 255, 255, 0.14);
+  --pu-action: #ebedf0;
+  --pu-action-fg: #0b0c0f;
+  --pu-bad: #ff6b6b;
+  /* the icon's lightning bolt: used only where a fast connection took over work */
+  --pu-bolt: #f5a524;
+  --pu-track: rgba(255, 255, 255, 0.07);
+  --pu-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 8px 24px -12px rgba(0, 0, 0, 0.6);
+  --pu-wash: none;
+  /* same radius scale as theme.css: sm = chips/icon buttons, md = controls + rows */
+  --pu-r-sm: 4px;
+  --pu-r-md: 6px;
+  --pu-r-lg: 8px;
+  --pu-r-xl: 8px;
+  color-scheme: dark;
+}
+
+.pu[data-theme="light"] {
+  --pu-bg: #f6f7f9;
+  --pu-bg-2: #ffffff;
+  --pu-raised: #ffffff;
+  --pu-hover: rgba(15, 18, 24, 0.03);
+  --pu-select: rgba(15, 18, 24, 0.055);
+  --pu-line: rgba(15, 18, 24, 0.08);
+  --pu-line-2: rgba(15, 18, 24, 0.14);
+  --pu-text: #0e1116;
+  --pu-text-2: #5a616c; /* 6.1:1 on bg */
+  /* 3.24:1. It is not decoration: the rail's section labels ("Library",
+     "Disk", "Queue"), the status column and the type sizes all read in this
+     step. At #a2a8b1 it measured 2.23:1 on #f6f7f9 — a third weaker than the
+     same step in dark (3.24:1) and under the 3:1 floor for 12px text. */
+  --pu-text-3: #848a94;
+  --pu-acc: #06b6d4;
+  --pu-acc-ink: #0e7490; /* accent as text needs the darker step: 5.4:1 */
+  --pu-acc-soft: rgba(6, 182, 212, 0.12);
+  --pu-acc-glow: transparent;
+  --pu-focus: #0e1116;
+  --pu-focus-ring: rgba(14, 17, 22, 0.10);
+  --pu-action: #12151a;
+  --pu-action-fg: #ffffff;
+  --pu-bad: #d92d2d;
+  --pu-bolt: #c27803; /* 3.4:1 on white, enough for a mark that is never text */
+  --pu-track: rgba(15, 18, 24, 0.08);
+  --pu-shadow: 0 1px 2px rgba(15, 18, 24, 0.06);
+  --pu-wash: none;
+  color-scheme: light;
+}
+
+.pu {
+  height: 100vh;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  background: var(--pu-bg);
+  color: var(--pu-text);
+  font: 13px/1.45 var(--sans);
+  font-feature-settings: "cv11", "ss01";
+  letter-spacing: -0.005em;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* One key style for the whole view. Without it every <kbd> in the main view —
+   the footer legend, the search hint, the dialog hints — was bare text, while
+   the telemetry view drew its keys as chips. */
+.pu kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--pu-line-2);
+  border-radius: var(--pu-r-sm);
+  background: transparent;
+  color: var(--pu-text-2);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.pu button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.pu :focus-visible {
+  outline: 1px solid var(--pu-focus);
+  outline-offset: 1px;
+}
+
+/* ---------- top bar ---------- */
+
+.pu-bar {
+  display: grid;
+  /* side columns never shrink below their contents, so the bar can't collide with them */
+  grid-template-columns: minmax(max-content, 1fr) minmax(240px, 560px) minmax(max-content, 1fr);
+  align-items: center;
+  gap: 16px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--pu-line);
+}
+
+.pu-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.pu-brand img {
+  /* Height only: the mark is 788x1113, so width:18px here squashed it square. */
+  height: 20px;
+  width: auto;
+}
+
+.pu-command {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  /* 30px so the field sits level with the 28px controls beside it; the old 34
+     read as a different kind of object in the same row. No shadow: the token
+     already carries a 1px ring in the light theme, which doubled the border. */
+  height: 30px;
+  padding: 0 8px 0 11px;
+  border-radius: var(--pu-r-md);
+  background: var(--pu-bg-2);
+  box-shadow: none;
+  border: 1px solid var(--pu-line);
+  color: var(--pu-text-3);
+  transition: border-color 120ms, box-shadow 120ms;
+}
+.pu-command:focus-within {
+  border-color: var(--pu-line-2);
+}
+.pu-command[data-link] {
+  color: var(--pu-acc-ink);
+  border-color: var(--pu-focus);
+  box-shadow: 0 0 0 3px var(--pu-focus-ring);
+}
+.pu-command input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--pu-text);
+  font: inherit;
+}
+.pu-command input::placeholder {
+  color: var(--pu-text-3);
+}
+/* The command field shows its own focus state; a second ring would double it. */
+.pu-command input:focus-visible {
+  outline: none;
+}
+.pu-hint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--pu-text-2);
+}
+.pu-hint kbd + kbd,
+.pu-hint kbd:not(:first-child) {
+  margin-left: 6px;
+}
+
+.pu-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.pu-chip,
+.pu-switch,
+.pu-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-sm);
+  background: transparent;
+  color: var(--pu-text-2);
+  white-space: nowrap;
+  transition: background 100ms, border-color 100ms, color 100ms;
+}
+.pu-chip:hover,
+.pu-switch:hover,
+.pu-icon:hover {
+  color: var(--pu-text);
+  background: var(--pu-select);
+}
+.pu-switch[data-on] {
+  color: var(--pu-text);
+}
+/* Add: the one filled control in the bar, so the way in is never hidden */
+.pu-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-sm);
+  background: var(--pu-action);
+  color: var(--pu-action-fg);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: none;
+}
+/* .pu button { color: inherit } outranks .pu-add, so state the ink twice. */
+.pu .pu-add {
+  color: var(--pu-action-fg);
+}
+.pu-add:hover {
+  filter: brightness(1.06);
+}
+.pu-add kbd {
+  margin-left: 2px;
+  color: rgba(4, 22, 26, 0.62);
+  background: rgba(4, 22, 26, 0.1);
+  border-color: rgba(4, 22, 26, 0.14);
+}
+.pu-chip {
+  padding: 0 9px;
+  font-size: 12px;
+}
+.pu-chip[data-on] {
+  color: var(--pu-text);
+  border-color: var(--pu-line-2);
+}
+.pu-icon {
+  width: 28px;
+  justify-content: center;
+}
+.pu-switch {
+  padding: 0 6px 0 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--pu-text);
+  background: transparent;
+}
+.pu-switch kbd {
+  margin-left: 2px;
+}
+.pu-chip:hover,
+.pu-icon:hover,
+.pu-switch:hover {
+  background: var(--pu-hover);
+  color: var(--pu-text);
+}
+
+/* ---------- body: library rail + list ---------- */
+
+.pu-body {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  min-height: 0;
+}
+/* The list and whatever bar sits above it share the leftover height. It used
+   to be an explicit two-row grid, which quietly broke the moment a third child
+   (the selection bar) existed: the bar took the 1fr row, the list fell into an
+   implicit auto row, and the two painted over each other — the bar's text
+   landed on top of "Yesterday 46 · 16.09 GB". A column that hands its slack to
+   the list cannot be surprised by a new sibling. */
+.pu-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.pu-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 12px 14px 16px;
+  border-right: 1px solid var(--pu-line);
+}
+.pu-rail-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 0 6px;
+}
+.pu-rail-head span,
+.pu-rail-label {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--pu-text-3);
+}
+.pu-rail-head b {
+  font: 500 12px var(--mono);
+  color: var(--pu-text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The storage strip: the library's bytes by type, drawn like a segment ribbon. */
+.pu-strip {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+  margin: -6px 6px 0;
+}
+.pu-strip i {
+  flex: 1 1 0;
+  min-width: 3px;
+  border-radius: 2px;
+  background: var(--pu-text-3);
+  opacity: 0.55;
+  transition: background 120ms, opacity 120ms;
+}
+.pu-strip i[data-on] {
+  background: var(--pu-text);
+  opacity: 1;
+}
+
+/* The file-type branch. The five rows used to sit as equals under "All
+   downloads", so the rail never said which of them the first one contained.
+   The caret, the indent and the hairline are the whole change: the root's
+   glyph and every child's glyph still start at the same x, so the labels and
+   the byte/count columns did not move. */
+.pu-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.pu-tree-head {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: center;
+  height: 30px;
+  border-radius: var(--pu-r-sm);
+}
+.pu-tree-head:hover {
+  background: var(--pu-hover);
+}
+.pu-tree-head[data-on] {
+  background: var(--pu-select);
+}
+.pu-caret {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--pu-text-3);
+  cursor: pointer;
+}
+.pu-caret svg {
+  width: 10px;
+  height: 10px;
+  transition: transform 120ms;
+}
+.pu-caret[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.pu-tree-head:hover .pu-caret,
+.pu-caret:hover {
+  color: var(--pu-text-2);
+}
+.pu-kinds {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 20px;
+}
+/* The guide runs down the caret column and stops at the last row's middle,
+   the way a tree line should, rather than to the bottom of the block. */
+.pu-kinds::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 0;
+  bottom: 15px;
+  width: 1px;
+  background: var(--pu-line);
+}
+
+.pu-tree-all,
+.pu-kinds button {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--pu-r-sm);
+  background: transparent;
+  color: var(--pu-text-2);
+  text-align: left;
+  font-size: 13px;
+  cursor: pointer;
+}
+/* The caret owns the first column, so the root's own padding carries the
+   20px indent and its glyph lands where its children's do: 26.
+   Three columns, not four: the children have a byte column the root does not,
+   and a bare four-column template leaves an empty auto column whose gap pushes
+   the root's count 8px left of theirs — measured at 389 against 404 device. */
+.pu-tree-all {
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  padding-left: 12px;
+}
+.pu-tree-all svg,
+.pu-kinds button svg {
+  width: 15px;
+  height: 15px;
+}
+.pu-tree-all span,
+.pu-kinds button span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pu-kinds small {
+  font: 11px var(--mono);
+  color: var(--pu-text-3);
+  font-variant-numeric: tabular-nums;
+}
+.pu-tree-all em,
+.pu-kinds em {
+  min-width: 18px;
+  font-style: normal;
+  font-size: 11px;
+  text-align: right;
+  color: var(--pu-text-2);
+  font-variant-numeric: tabular-nums;
+}
+.pu-tree-all:hover,
+.pu-kinds button:hover {
+  background: var(--pu-hover);
+  color: var(--pu-text);
+}
+.pu-tree-all[aria-pressed="true"],
+.pu-kinds button[aria-pressed="true"] {
+  background: var(--pu-select);
+  color: var(--pu-text);
+}
+.pu-tree-all[aria-pressed="true"] svg,
+.pu-kinds button[aria-pressed="true"] svg {
+  color: var(--pu-text);
+}
+
+.pu-queue {
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--pu-text-2);
+}
+
+/* The rail's foot: disk, then the queue. Both used to take the rail's slack
+   with `margin-top: auto`, and two auto margins divide free space in half —
+   measured, the library's last row stopped at 229px, "Disk" started at 449
+   and "Queue" at 726, two voids of 220 and 213 with the disk card floating
+   between them and neither rule belonging to anything. Now the pair takes
+   the slack and carries the one rule; the halves sit 14 apart, the same gap
+   the rail puts between its other blocks. (Not .pu-foot: that is the app's
+   status bar at the bottom of the window.) */
+.pu-rail-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--pu-line);
+}
+.pu-queue p {
+  margin: 4px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+.pu-queue p[data-closed] {
+  color: var(--pu-text);
+}
+.pu-queue p[data-closed]::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--pu-bolt);
+  vertical-align: 1px;
+}
+.pu-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+/* Hold: a small switch whose knob is the bolt colour while the queue is held */
+.pu-hold {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 22px;
+  padding: 0 2px 0 6px;
+  border: 0;
+  border-radius: var(--pu-r-sm);
+  background: transparent;
+  color: var(--pu-text-2);
+  font-size: 11px;
+}
+.pu-hold:hover {
+  background: var(--pu-hover);
+  color: var(--pu-text);
+}
+.pu-hold i {
+  position: relative;
+  width: 24px;
+  height: 14px;
+  border-radius: var(--pu-r-sm);
+  background: var(--pu-track);
+  box-shadow: inset 0 0 0 1px var(--pu-line-2);
+  transition: background 120ms;
+}
+.pu-hold i::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pu-text-2);
+  transition: transform 120ms, background 120ms;
+}
+.pu-hold[aria-checked="true"] {
+  color: var(--pu-text);
+}
+.pu-hold[aria-checked="true"] i {
+  background: color-mix(in srgb, var(--pu-bolt) 22%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pu-bolt) 55%, transparent);
+}
+.pu-hold[aria-checked="true"] i::after {
+  transform: translateX(10px);
+  background: var(--pu-bolt);
+}
+.pu-queue .pu-link {
+  margin: 4px 0 0 -4px;
+}
+/* A text row, on the block's left edge. It carried a broom whose head was
+   three short strokes: at 16px the whole thing read as a pencil over a line,
+   and the 7px gap after it put this row's words 17px right of every other
+   row in the rail (measured: 40px against 23px). "Clear 46 finished" says
+   what it does without a picture. */
+.pu-clear {
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-sm);
+  background: transparent;
+  color: var(--pu-text-2);
+  font-size: 12px;
+  text-align: left;
+}
+.pu-clear:hover {
+  color: var(--pu-text);
+  background: var(--pu-hover);
+}
+/* .pu button { color: inherit } is a class plus a type, so it outranks both
+   .pu-clear and .pu-link: "Clear 46 finished" was painting in --pu-text
+   (17.6:1 on the light rail) while the "Change" link beside it sat at 5.8.
+   Two actions in one block, two inks, neither by design. */
+.pu .pu-clear,
+.pu .pu-link {
+  color: var(--pu-text-2);
+}
+
+/* ---------- day headings ---------- */
+
+.pu-day {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 12px 8px 6px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--pu-text-3);
+}
+.pu-day small {
+  font: 500 11px var(--mono);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--pu-text-3);
+}
+.pu-day::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  align-self: center;
+  background: var(--pu-line);
+}
+
+/* ---------- summary + filters ---------- */
+
+.pu-filters {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px 8px;
+}
+.pu-sort {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-sm);
+  color: var(--pu-text-2);
+}
+.pu-sort:hover {
+  border-color: var(--pu-line-2);
+  color: var(--pu-text);
+}
+.pu-sort svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.pu-sort select {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 12px var(--sans);
+  padding: 0 4px;
+  cursor: pointer;
+  outline: none;
+}
+.pu-sort:focus-within {
+  border-color: var(--pu-focus);
+  box-shadow: 0 0 0 3px var(--pu-focus-ring);
+}
+.pu-bulk svg {
+  width: 13px;
+  height: 13px;
+}
+
+.pu-sub {
+  display: grid;
+  grid-template-columns: max-content minmax(120px, 1fr) max-content;
+  /* Baselines, not box bottoms: the filter chips are 28px boxes with centred
+     12px text, so aligning their bottom edge to this line's raised the whole
+     chip row 5.5px above "Idle · 46 done" (measured 238 against 249 at 2x). */
+  align-items: baseline;
+  gap: 20px;
+  padding: 18px 20px 12px;
+}
+.pu-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  white-space: nowrap;
+  color: var(--pu-text-2);
+  font-size: 12px;
+}
+.pu-summary > span::before {
+  content: "·";
+  margin-right: 7px;
+  color: var(--pu-text-3);
+}
+.pu-figure,
+.pu-idle {
+  font: 600 13px/1.2 var(--sans);
+  letter-spacing: 0;
+  color: var(--pu-text-2);
+  font-variant-numeric: tabular-nums;
+}
+.pu-figure small {
+  margin-left: 6px;
+  font: 500 12px var(--sans);
+  letter-spacing: 0;
+  color: var(--pu-text-2);
+}
+.pu-idle {
+  color: var(--pu-text-3);
+}
+
+/* The hover line: total speed over the last 90 seconds, drawn like an altimeter. */
+.pu-hover {
+  position: relative;
+  height: 40px;
+  margin-bottom: 3px;
+}
+.pu-hover svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.pu-hover-base {
+  stroke: var(--pu-line-2);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.pu-hover-line {
+  fill: none;
+  stroke: var(--pu-acc);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.pu-hover:not([data-live]) .pu-hover-line {
+  stroke: var(--pu-text-3);
+}
+.pu-hover-area {
+  color: var(--pu-acc);
+}
+
+.pu-hover:not([data-live]) .pu-hover-area {
+  color: var(--pu-text-3);
+}
+.pu-hover-cap {
+  stroke: var(--pu-text-3);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+  vector-effect: non-scaling-stroke;
+}
+.pu-hover-caplabel {
+  position: absolute;
+  left: 0;
+  transform: translateY(-120%);
+  font: 500 11px var(--sans);
+  letter-spacing: 0;
+  color: var(--pu-text-2);
+}
+.pu-hover-dot {
+  position: absolute;
+  right: -3px;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--pu-text-3);
+}
+.pu-hover[data-live] .pu-hover-dot {
+  background: var(--pu-acc);
+}
+
+.pu-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0;
+}
+.pu-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--pu-r-sm);
+  background: transparent;
+  color: var(--pu-text-2);
+  font-size: 12px;
+}
+.pu-tabs button:hover {
+  color: var(--pu-text);
+}
+.pu-tabs button[aria-selected="true"] {
+  color: var(--pu-text);
+  background: var(--pu-select);
+}
+.pu-tabs span {
+  font-size: 11px;
+  color: var(--pu-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- list ---------- */
+
+.pu-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 0 16px;
+  outline: none;
+}
+
+/* Shows up only for a range, and only carries verbs the range can perform.
+   Aligned to the same 20px as the summary line it appears under. */
+.pu-selbar {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 16px;
+  height: 34px;
+  padding: 0 20px;
+  border-top: 1px solid var(--pu-line);
+  border-bottom: 1px solid var(--pu-line);
+  font-size: 12px;
+  color: var(--pu-text-2);
+  background: var(--pu-hover);
+}
+.pu-selbar b {
+  font-weight: 500;
+  color: var(--pu-text);
+  font-variant-numeric: tabular-nums;
+}
+.pu-selbar-acts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.pu-selbar-acts button {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--pu-r-sm);
+  background: none;
+  color: var(--pu-text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.pu-selbar-acts button:hover:not(:disabled) {
+  background: var(--pu-select);
+  color: var(--pu-text);
+}
+.pu-selbar-acts button:disabled {
+  color: var(--pu-text-3);
+  opacity: 0.5;
+  cursor: default;
+}
+
+.pu-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) 92px 100px;
+  align-items: center;
+  gap: 12px;
+  min-height: 42px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--pu-line);
+  scroll-margin-top: 40px; /* keyboard scrolling clears the sticky day heading */
+  cursor: default;
+  user-select: none;
+}
+.pu-row:hover {
+  background: var(--pu-hover);
+}
+
+.pu-row[aria-selected="true"] {
+  background: var(--pu-select);
+}
+
+.pu-glyph {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--pu-text-3);
+}
+.pu-row[data-status="active"] .pu-glyph {
+  color: var(--pu-text-2);
+}
+
+.pu-text {
+  min-width: 0;
+}
+.pu-name,
+.pu-meta {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pu-name {
+  font-weight: 500;
+  /* filenames are data: let people select and copy them */
+  user-select: text;
+}
+.pu-meta {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--pu-text-2);
+  font-variant-numeric: tabular-nums;
+}
+.pu-row[data-status="failed"] .pu-meta {
+  color: var(--pu-bad);
+}
+
+.pu-status {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--pu-text-3);
+  text-align: right;
+}
+.pu-status[data-tone="acc"] {
+  color: var(--pu-text);
+  font-weight: 500;
+}
+.pu-status[data-tone="bad"] {
+  color: var(--pu-bad);
+}
+
+.pu-rowacts {
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 80ms;
+}
+.pu-row:hover .pu-rowacts,
+.pu-row[aria-selected="true"] .pu-rowacts,
+.pu-rowacts:focus-within {
+  opacity: 1;
+}
+.pu-rowacts button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: var(--pu-r-sm);
+  background: transparent;
+  color: var(--pu-text-2);
+}
+.pu-rowacts button:hover {
+  background: var(--pu-select);
+  color: var(--pu-text);
+}
+
+/* The anchor: every row's bottom hairline doubles as its progress meter. */
+.pu-meter {
+  position: absolute;
+  left: 46px;
+  right: 8px;
+  bottom: 0;
+  height: 1px;
+  background: var(--pu-line);
+}
+.pu-meter span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--pu-text-3);
+  transition: width 300ms linear;
+}
+.pu-row[data-status="active"] .pu-meter span,
+.pu-row[data-status="verifying"] .pu-meter span {
+  background: var(--pu-acc);
+}
+/* a bright tip marks the moving edge */
+.pu-row[data-status="active"] .pu-meter span::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: -1px;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--pu-acc);
+}
+.pu-row[data-status="paused"] .pu-meter span,
+.pu-row[data-status="queued"] .pu-meter span {
+  background: var(--pu-acc);
+  opacity: 0.35;
+}
+.pu-row[data-status="failed"] .pu-meter span {
+  background: var(--pu-bad);
+  opacity: 0.6;
+}
+.pu-row[data-status="completed"] .pu-meter span {
+  background: transparent;
+}
+
+/* ---------- the segment ribbon ----------
+   One cell per connection, as wide as its share of the file. Filled cells are
+   settled; the bright edge is where a live connection is writing; amber is a
+   connection that split off to help a slower one. */
+
+.pu-ribbon {
+  display: flex;
+  gap: 2px;
+  height: 4px;
+  margin-top: 7px;
+}
+.pu-ribbon i {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 2px;
+  border-radius: 2px;
+  background: var(--pu-track);
+  overflow: hidden;
+}
+.pu-ribbon b {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--pu-acc);
+  opacity: 0.85;
+  transition: width 600ms linear;
+}
+.pu-ribbon i[data-done] b {
+  opacity: 0.45;
+}
+.pu-ribbon i[data-live] b {
+  opacity: 1;
+  box-shadow: 1px 0 0 0 #fff;
+}
+.pu[data-theme="light"] .pu-ribbon i[data-live] b {
+  box-shadow: 1px 0 0 0 var(--pu-text);
+}
+.pu-ribbon i[data-stolen] b {
+  background: var(--pu-bolt);
+}
+.pu-ribbon i[data-stolen][data-live] b {
+  box-shadow: 1px 0 0 0 #fff, 0 0 8px var(--pu-bolt);
+}
+.pu-ribbon i[data-err] {
+  background: color-mix(in oklab, var(--pu-bad) 35%, transparent);
+}
+/* waiting or stopped: the map stays, the colour goes */
+.pu-row:is([data-status="paused"], [data-status="queued"]) .pu-ribbon b {
+  background: var(--pu-text-3);
+  box-shadow: none;
+}
+.pu-row[data-status="failed"] .pu-ribbon b {
+  background: var(--pu-text-3);
+  box-shadow: none;
+}
+
+/* empty state: the same map, idle, sweeping once */
+.pu-ribbon--idle {
+  width: 220px;
+  margin: 0 auto 18px;
+}
+.pu-ribbon--idle i {
+  animation: pu-cell 1.6s cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+.pu-ribbon--idle b {
+  width: 100%;
+  opacity: 0;
+}
+@keyframes pu-cell {
+  0% { background: var(--pu-track); }
+  30% { background: var(--pu-acc); }
+  100% { background: var(--pu-track); }
+}
+
+/* ---------- empty ---------- */
+
+.pu-empty {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 12px;
+  height: 100%;
+  min-height: 240px;
+  color: var(--pu-text-2);
+  text-align: center;
+}
+.pu-empty p {
+  margin: 0;
+}
+.pu-keycaps {
+  display: flex;
+  gap: 6px;
+}
+.pu-keycaps kbd {
+  min-width: 40px;
+  height: 40px;
+  font-size: 15px;
+  border-radius: 8px;
+  border-bottom-width: 3px;
+  color: var(--pu-text);
+  box-shadow: var(--pu-shadow);
+}
+.pu-link {
+  border: 0;
+  background: none;
+  padding: 2px 4px;
+  color: var(--pu-text-2);
+  font-size: 12px;
+}
+.pu-link:hover {
+  text-decoration: underline;
+}
+
+/* ---------- footer ---------- */
+
+.pu-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  height: 32px;
+  padding: 0 16px;
+  border-top: 1px solid var(--pu-line);
+  font-size: 12px;
+  color: var(--pu-text-2);
+}
+.pu-bridge {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pu-bridge i {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--pu-text-3);
+}
+.pu-bridge[data-tone="ok"] i {
+  background: var(--pu-acc);
+}
+.pu-bridge[data-tone="bad"] {
+  color: var(--pu-bad);
+}
+.pu-bridge[data-tone="bad"] i {
+  background: var(--pu-bad);
+}
+.pu-keys {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--pu-text-3);
+}
+
+.pu-keys > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.pu-keys kbd {
+  height: 16px;
+  min-width: 16px;
+}
+.pu-keys kbd + kbd {
+  margin-left: -1px;
+}
+
+@media (max-width: 1440px) {
+  .pu-sub {
+    grid-template-columns: max-content minmax(0, 1fr);
+  }
+  .pu-hover {
+    grid-column: 1 / -1;
+    order: 3;
+  }
+}
+
+/* the header gives up its key hints before it runs out of room; tooltips still name them */
+@media (max-width: 1100px) {
+  .pu-add kbd,
+  .pu-switch kbd {
+    display: none;
+  }
+}
+
+@media (max-width: 860px) {
+  .pu-bar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .pu-brand span,
+  .pu-chip,
+  .pu-switch kbd,
+  .pu-keys {
+    display: none;
+  }
+  .pu-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pu-rail {
+    display: none;
+  }
+  /* the trace drops under the readout and the filters, full width */
+  .pu-sub {
+    grid-template-columns: max-content minmax(0, 1fr);
+  }
+  .pu-hover {
+    grid-column: 1 / -1;
+    order: 3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pu * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* ==========================================================================
+   Dialogs, toasts and the command palette, shared by both views.
+   The layer carries the theme tokens; dialogs.css draws the surfaces.
+   ========================================================================== */
+
+.pu-layer {
+  --pu-acc: #1fd6f2;
+  --pu-acc-ink: #1fd6f2;
+  --pu-acc-soft: rgba(31, 214, 242, 0.16);
+  --pu-on-acc: #031418;
+  --pu-focus: #ebedf0;
+  --pu-focus-ring: rgba(255, 255, 255, 0.14);
+  --pu-action: #ebedf0;
+  --pu-action-fg: #0b0c0f;
+  --pu-sheet: #131418;
+  --pu-well: #0d0e11;
+  /* Sheets had no selection step: the palette fell back to --pu-line, and
+     anything naming --pu-select here resolved to nothing. */
+  --pu-select: rgba(255, 255, 255, 0.06);
+  --pu-line: rgba(255, 255, 255, 0.08);
+  --pu-line-2: rgba(255, 255, 255, 0.14);
+  --pu-text: #ebedf0;
+  --pu-text-2: #9198a3;
+  --pu-scrim: rgba(5, 6, 8, 0.6);
+  --pu-sheet-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+
+  color: var(--pu-text);
+  font-family: var(--sans);
+  color-scheme: dark;
+}
+
+.pu-layer[data-theme="light"] {
+  --pu-acc: #0891b2;
+  --pu-acc-ink: #0e7490; /* 5.4:1 on white for accent text */
+  --pu-acc-soft: rgba(8, 145, 178, 0.14);
+  --pu-on-acc: #ffffff;
+  --pu-focus: #0e1116;
+  --pu-focus-ring: rgba(14, 17, 22, 0.10);
+  --pu-action: #12151a;
+  --pu-action-fg: #ffffff;
+  --pu-sheet: #ffffff;
+  --pu-well: #f6f7f9;
+  --pu-select: rgba(15, 18, 24, 0.055);
+  --pu-line: rgba(15, 18, 24, 0.09);
+  --pu-line-2: rgba(15, 18, 24, 0.16);
+  --pu-text: #0e1116;
+  --pu-text-2: #5a616c;
+  --pu-scrim: rgba(24, 28, 36, 0.28);
+  --pu-sheet-shadow: 0 24px 64px -18px rgba(15, 18, 24, 0.28), 0 0 0 1px rgba(15, 18, 24, 0.04);
+
+  color-scheme: light;
+}

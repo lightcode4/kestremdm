@@ -5,12 +5,54 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      # A dispatch never creates or updates the release by itself. Linux bundles
+      # are uploaded only when this is ticked, because that step writes over the
+      # file the winget manifest hashes.
+      publish:
+        description: 'Attach the Linux bundles to the existing release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  # The macOS bundle ships yt-dlp plus our own LGPL ffmpeg, and both mac targets
+  # need it: build the universal pair once here instead of twice in the matrix,
+  # and instead of downloading a 44 MB asset that a flaky link can leave stuck
+  # in "starter" (which is exactly what happened to the release asset).
+  ffmpeg-lgpl:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build LGPL ffmpeg and ffprobe (arm64 + x86_64)
+        run: tools/build-ffmpeg-lgpl.sh --universal --out "$GITHUB_WORKSPACE/.ffmpeg"
+      # The first run of this job reported success while building into TMPDIR, and
+      # only the upload step noticed the directory was empty. Check the two files
+      # by name and size so a silent miss fails here, with the sizes in the log.
+      - name: Prove the pair is on disk
+        run: |
+          ls -l "$GITHUB_WORKSPACE/.ffmpeg/ffmpeg" "$GITHUB_WORKSPACE/.ffmpeg/ffprobe"
+          for f in ffmpeg ffprobe; do
+            size=$(stat -f%z "$GITHUB_WORKSPACE/.ffmpeg/$f")
+            [ "$size" -gt 20000000 ] || { echo "::error::$f is only $size B"; exit 1; }
+            "$GITHUB_WORKSPACE/.ffmpeg/$f" -version >/dev/null
+            echo "$f $size B runs"
+          done
+      - name: Upload the pair
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-lgpl
+          path: ${{ github.workspace }}/.ffmpeg/
+          # upload-artifact v4 skips hidden files unless told otherwise, and the
+          # drop directory's own name starts with a dot, so without this the two
+          # files it just proved exist are reported as "No files were found".
+          include-hidden-files: true
+          if-no-files-found: error
+
   build-desktop:
+    needs: ffmpeg-lgpl
     strategy:
       fail-fast: false
       matrix:
@@ -19,15 +61,8 @@ jobs:
             args: '--target aarch64-apple-darwin'
           - platform: macos-latest
             args: '--target x86_64-apple-darwin'
-          - platform: ubuntu-22.04
-            args: ''
-          - platform: windows-latest
-            args: ''
 
     runs-on: ${{ matrix.platform }}
-    env:
-      # Empty unless the repository defines the secret; used to gate signing.
-      WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -41,11 +76,222 @@ jobs:
         with:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Run Rust engine tests
+        run: cargo test -p kestrem-engine
+
+      # Only export the Apple credentials when signing is switched on, by setting
+      # the repository variable APPLE_SIGNING=true. Passing them as empty strings
+      # makes the macOS bundler try to import an empty PKCS#12 and fail the whole
+      # build with "Unable to decode the provided data".
+      - name: Configure macOS signing
+        id: macsign
+        if: matrix.platform == 'macos-latest' && vars.APPLE_SIGNING == 'true'
+        run: |
+          {
+            echo "APPLE_CERTIFICATE=${{ secrets.APPLE_CERTIFICATE }}"
+            echo "APPLE_CERTIFICATE_PASSWORD=${{ secrets.APPLE_CERTIFICATE_PASSWORD }}"
+            echo "APPLE_SIGNING_IDENTITY=${{ secrets.APPLE_SIGNING_IDENTITY }}"
+            echo "APPLE_ID=${{ secrets.APPLE_ID }}"
+            echo "APPLE_PASSWORD=${{ secrets.APPLE_PASSWORD }}"
+            echo "APPLE_TEAM_ID=${{ secrets.APPLE_TEAM_ID }}"
+          } >> "$GITHUB_ENV"
+          # tauri.conf.json pins signingIdentity to "-" (ad-hoc) so that an
+          # unsigned build still gets a valid bundle seal. When a real
+          # certificate is configured, override it here rather than editing the
+          # config, so the two builds differ by exactly one flag.
+          printf '{"bundle":{"macOS":{"signingIdentity":"%s"}}}' \
+            "${{ secrets.APPLE_SIGNING_IDENTITY }}" > app/src-tauri/tauri.mac-sign.json
+          cat app/src-tauri/tauri.mac-sign.json
+          echo "flag=--config src-tauri/tauri.mac-sign.json" >> "$GITHUB_OUTPUT"
+
+      # Everything the installer ships must exist before tauri bundles it: the
+      # macOS config and the Windows config both map vendor/ into sidecars/.
+      - name: Download the LGPL ffmpeg pair
+        if: matrix.platform == 'macos-latest'
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-lgpl
+          path: .ffmpeg
+
+      - name: Fetch bundled media tools (macOS)
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: KESTREM_FFMPEG_DIR="$PWD/.ffmpeg" tools/fetch-sidecars.sh
+
+      - name: Build Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        with:
+          projectPath: app
+          # A dispatch builds and verifies without touching the release page: an
+          # empty tagName means tauri-action publishes nothing, so a rerun cannot
+          # replace published installers (a Windows rerun did exactly that, and
+          # left the winget manifest hashing a file the page no longer served).
+          tagName: ${{ github.ref_type == 'tag' && 'v__VERSION__' || '' }}
+          releaseName: 'KestremDM v__VERSION__'
+          releaseBody: 'KestremDM — segmented download manager with verified, resumable transfers. Every byte, accounted for.'
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }} ${{ steps.winsign.outputs.flag }} ${{ steps.macsign.outputs.flag }}
+
+      # A bundle whose seal does not validate is what makes macOS say the app
+      # "is damaged" instead of offering the right-click Open path, so this one
+      # is a gate. spctl and stapler are recorded as evidence, not gates: while
+      # the build is ad-hoc signed they are expected to reject.
+      - name: Verify macOS bundle seal
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        env:
+          # both macOS matrix jobs run this step; the record has to say which arch it covers
+          SIG_ARCH: ${{ contains(matrix.args, 'aarch64') && 'arm64' || 'x64' }}
+        run: |
+          set -uo pipefail
+          app=$(find . -name 'KestremDM.app' -type d -not -path '*/dmg/*' | head -1)
+          if [ -z "$app" ]; then echo 'no .app bundle produced'; exit 1; fi
+          out="app/src-tauri/checksums-macos-$SIG_ARCH.txt"
+          {
+            echo "bundle: $app"
+            echo
+            echo "== codesign --verify --deep --strict"
+            if codesign --verify --deep --strict "$app" 2>&1; then
+              echo "result: PASS"
+            else
+              echo "result: FAIL"
+            fi
+            echo
+            echo "== codesign -dv"
+            codesign -dv "$app" 2>&1 | grep -E 'Identifier|Signature|TeamIdentifier|flags|Runtime' || true
+            echo
+            echo "== spctl (expected to reject until notarized)"
+            spctl_rc=0
+            spctl_out=$(spctl -a -vvv -t exec "$app" 2>&1) || spctl_rc=$?
+            echo "$spctl_out"
+            echo "spctl exit: $spctl_rc"
+            echo
+            echo "== stapler"
+            stapler_out=$(xcrun stapler validate "$app" 2>&1) || true
+            echo "$stapler_out"
+            echo
+            echo "== sha256"
+            find . -path '*/bundle/dmg/*.dmg' -exec shasum -a 256 {} \; || true
+          } > "$out"
+          cat "$out"
+          if ! codesign --verify --deep --strict "$app" 2>/dev/null; then
+            echo "::error::The macOS bundle seal does not validate; downloads would be reported as damaged."
+            exit 1
+          fi
+
+      - name: Upload macOS signature record
+        if: matrix.platform == 'macos-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-checksums-${{ contains(matrix.args, 'aarch64') && 'arm64' || 'x64' }}
+          path: app/src-tauri/checksums-macos-*.txt
+          if-no-files-found: error
+
+  # Linux and Windows are separate jobs, not matrix rows: the macOS ffmpeg pair is
+  # built by ffmpeg-lgpl on a macOS runner, and while everything shared one matrix
+  # a mac minute shortage held the Linux and Windows installers hostage. Now a
+  # cancelled or throttled mac job costs only the mac bundles.
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Run Rust engine tests
+        run: cargo test -p kestrem-engine
+
+      - name: Fetch bundled media tools (Linux)
+        shell: bash
+        run: tools/fetch-sidecars.sh
+
+      # No tagName here on purpose: this job attaches to the existing release
+      # instead of letting tauri-action create one. A v0.4.3 that already exists
+      # would otherwise be flipped back to a draft by a second creator.
+      - name: Build Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: app
+          args: '--bundles deb,appimage'
+
+      # What the .deb actually contains, printed from the package rather than
+      # assumed: the engine looks in /usr/lib/<product>/sidecars, and a silent
+      # miss there is an installer that cannot download from any platform.
+      # The listing is written to a file first. GitHub's bash steps run with
+      # `-o pipefail`, so the obvious `dpkg-deb -c | grep -q` reports failure:
+      # grep stops at the first match, dpkg-deb takes SIGPIPE, and the pipeline
+      # exits 141 — the run that produced this comment "failed" on three files
+      # that were in the deb all along.
+      - name: Prove the deb carries the media tools
+        shell: bash
+        run: |
+          # tauri-action runs with projectPath: app but leaves the cargo target at
+          # the repository root, so the bundles are in target/release/bundle — the
+          # path its own log prints. Looking under app/src-tauri/target found
+          # nothing and failed the step on a 169.11 MiB deb that existed.
+          deb=$(find . -path '*/bundle/deb/*.deb' | head -1)
+          [ -n "$deb" ] || { echo '::error::no deb produced'; exit 1; }
+          ls -l "$deb"
+          dpkg-deb -c "$deb" > /tmp/deb-contents.txt
+          grep -E 'sidecars|usr/bin/kestrem-app' /tmp/deb-contents.txt | awk '{print $3, $6}'
+          for f in ffmpeg ffprobe yt-dlp; do
+            grep -q "usr/lib/KestremDM/sidecars/$f$" /tmp/deb-contents.txt \
+              || { echo "::error::$f is not in the deb"; exit 1; }
+            echo "proved  $f"
+          done
+
+      - name: Attach the Linux bundles to the release
+        if: github.ref_type == 'tag' || inputs.publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="v$(node -p "require('./app/package.json').version")"
+          shopt -s nullglob
+          # Only the product-named deb: tauri also emits a kestrem-dm_*.deb copy.
+          for f in target/release/bundle/deb/KestremDM_*.deb target/release/bundle/appimage/*.AppImage; do
+            gh release upload "$tag" "$f" --clobber
+          done
+          gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+
+  build-windows:
+    runs-on: windows-latest
+    env:
+      # Empty unless the repository defines the secret; used to gate signing.
+      WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install frontend dependencies
         working-directory: app
@@ -59,7 +305,7 @@ jobs:
       # Without the secret this step is skipped and the build stays unsigned.
       - name: Configure Windows code signing
         id: winsign
-        if: matrix.platform == 'windows-latest' && env.WINDOWS_CERTIFICATE_BASE64 != ''
+        if: env.WINDOWS_CERTIFICATE_BASE64 != ''
         shell: pwsh
         run: |
           $signCommand = 'pwsh -NoProfile -ExecutionPolicy Bypass -File "' +
@@ -77,31 +323,53 @@ jobs:
           Write-Host $cfg
           "flag=--config src-tauri/tauri.win-sign.json" >> $env:GITHUB_OUTPUT
 
+      - name: Fetch bundled media tools (Windows)
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/fetch-sidecars.ps1
+
+      # The Linux bundle ships the same three tools, fetched as yt-dlp_linux plus
+      # BtbN's linux64 LGPL ffmpeg/ffprobe. tauri.linux.conf.json maps them into
+      # /usr/lib/KestremDM/sidecars, which is where the engine looks first on
+      # Linux — /usr/bin is full of the distribution's own 301,544 B ffmpeg stub.
       - name: Build Tauri bundles
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           projectPath: app
-          tagName: v__VERSION__
+          # A dispatch builds and verifies without touching the release page: an
+          # empty tagName means tauri-action publishes nothing, so a rerun cannot
+          # replace published installers (a Windows rerun did exactly that, and
+          # left the winget manifest hashing a file the page no longer served).
+          tagName: ${{ github.ref_type == 'tag' && 'v__VERSION__' || '' }}
           releaseName: 'KestremDM v__VERSION__'
           releaseBody: 'KestremDM — segmented download manager with verified, resumable transfers. Every byte, accounted for.'
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }} ${{ steps.winsign.outputs.flag }}
+          args: ${{ steps.winsign.outputs.flag }}
+
+      # The v0.4.0 and v0.4.1 installers shipped NSIS's default MUI icon while
+      # the repo listed icons/icon.ico in bundle.icon, and nothing caught it.
+      # Comparing the compiled resource against the file we ship is the only
+      # check that sees what a user actually gets.
+      - name: Verify Windows installer icon
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pefile
+          $exe = Get-ChildItem -Path . -Recurse -Filter '*-setup.exe' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like '*bundle*' } | Select-Object -First 1
+          if (-not $exe) { Write-Error 'no Windows installer found to verify'; exit 1 }
+          python tools/check_exe_icon.py $exe.FullName app/src-tauri/icons/icon.ico
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error 'The installer does not carry the icon in app/src-tauri/icons/icon.ico.'
+            exit 1
+          }
 
       # Publish checksums so a download can be verified independently of the
       # signature. Never blocks a release; it is evidence, not a gate.
       - name: Record artifact checksums
-        if: matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
           $files = Get-ChildItem -Path app/src-tauri/target/release/bundle -Recurse -Include *.exe, *.msi -ErrorAction SilentlyContinue
@@ -123,7 +391,6 @@ jobs:
           }
 
       - name: Upload checksums
-        if: matrix.platform == 'windows-latest'
         uses: actions/upload-artifact@v4
         with:
           name: windows-checksums
@@ -142,3 +409,58 @@ jobs:
         with:
           name: kestremdm-extension
           path: kestremdm-extension.zip
+
+  # tauri-action only uploads what Tauri bundles. The extension zip, the Windows
+  # checksum manifest and the release notes have to be attached afterwards,
+  # otherwise the README tells people to download a file that is not there.
+  attach-extras:
+    needs: [build-desktop, build-linux, build-windows, package-extension]
+    if: always() && needs.build-desktop.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.package-extension.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kestremdm-extension
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: windows-checksums
+          path: checksums
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: macos-checksums-*
+          path: checksums
+          merge-multiple: true
+      - name: Resolve version
+        id: v
+        run: |
+          tag="${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+          if [ -z "$tag" ]; then
+            tag="v$(node -p "require('./app/package.json').version")"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Wait for the draft release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in $(seq 1 60); do
+            if gh release view "${{ steps.v.outputs.tag }}" >/dev/null 2>&1; then
+              echo "draft ${{ steps.v.outputs.tag }} is up"; exit 0
+            fi
+            sleep 5
+          done
+          echo "release never appeared"; exit 1
+      - name: Attach extension zip and checksums
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ steps.v.outputs.tag }}" kestremdm-extension.zip --clobber
+          if [ -f checksums/checksums-windows.csv ]; then
+            gh release upload "${{ steps.v.outputs.tag }}" checksums/checksums-windows.csv --clobber
+          fi
+          for f in checksums/checksums-macos-*.txt; do
+            [ -e "$f" ] && gh release upload "${{ steps.v.outputs.tag }}" "$f" --clobber
+          done
+          gh release view "${{ steps.v.outputs.tag }}" --json assets --jq '.assets[].name'

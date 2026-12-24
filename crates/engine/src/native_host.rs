@@ -110,6 +110,39 @@ pub fn handle_message(msg: &Value, ctx: &HostContext) -> Value {
                 }),
             }
         }
+        // Bridge proxy: the extension cannot reach 127.0.0.1 itself. Chrome's Local Network
+        // Access check rejects an extension service worker's fetch to loopback ("Permission was
+        // denied for this request to access the `unknown` address space") and no manifest
+        // permission clears it, so every bridge call is tunnelled through this host process,
+        // which is an ordinary application and carries no such restriction.
+        Some("bridge") => {
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("GET").to_uppercase();
+            if method != "GET" && method != "POST" {
+                return json!({ "ok": false, "error": format!("Unsupported method: {method}") });
+            }
+            let Some(path) = msg.get("path").and_then(Value::as_str) else {
+                return json!({ "ok": false, "error": "Missing bridge path" });
+            };
+            if !path.starts_with('/') {
+                return json!({ "ok": false, "error": "Bridge path must start with /" });
+            }
+            let token = std::fs::read_to_string(ctx.data_dir.join("bridge.token"))
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .or_else(|| msg.get("token").and_then(Value::as_str).map(str::to_string));
+            let Some(token) = token else {
+                return json!({ "ok": false, "error": "KestremDM has not been opened yet." });
+            };
+            let body = msg.get("body").filter(|v| !v.is_null()).map(|v| v.to_string());
+            match bridge_call(ctx.bridge_port, &method, path, &token, body.as_deref()) {
+                Ok((status, text)) => {
+                    let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+                    json!({ "ok": true, "status": status, "body": parsed })
+                }
+                Err(e) => json!({ "ok": false, "error": format!("Bridge unreachable: {e}") }),
+            }
+        }
         Some(other) => json!({ "ok": false, "error": format!("Unknown request type: {other}") }),
         None => json!({ "ok": false, "error": "Missing request type" }),
     }
@@ -118,6 +151,98 @@ pub fn handle_message(msg: &Value, ctx: &HostContext) -> Value {
 fn bridge_is_listening(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+/// One HTTP/1.1 exchange with the local bridge. Returns `(status, body)`.
+///
+/// The request is one-shot: `Connection: close` plus a `Content-Length`, so reading to EOF is
+/// enough. Chunked responses are decoded anyway, because a proxy or a future bridge may switch.
+fn bridge_call(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&str>,
+) -> io::Result<(u16, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    let payload = body.unwrap_or("");
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         X-Kestrem-Token: {token}\r\n\
+         Content-Type: application/json\r\n\
+         Accept: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    if !payload.is_empty() {
+        stream.write_all(payload.as_bytes())?;
+    }
+    stream.flush()?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            // The bridge writes its response then closes; Windows reports that close as a
+            // reset once every byte is already in hand. Whatever arrived is the response.
+            Err(e)
+                if e.kind() == io::ErrorKind::ConnectionReset
+                    || e.kind() == io::ErrorKind::ConnectionAborted =>
+            {
+                break
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no header terminator"))?;
+    let headers = String::from_utf8_lossy(&raw[..split]).to_string();
+    let mut body_bytes = raw[split + 4..].to_vec();
+
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no status line"))?;
+
+    let chunked = headers.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if chunked {
+        body_bytes = decode_chunked(&body_bytes);
+    }
+    Ok((status, String::from_utf8_lossy(&body_bytes).to_string()))
+}
+
+fn decode_chunked(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        let Some(rel) = input[i..].windows(2).position(|w| w == b"\r\n") else { break };
+        let size_line = String::from_utf8_lossy(&input[i..i + rel]).to_string();
+        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        i += rel + 2;
+        if size == 0 {
+            break;
+        }
+        let end = (i + size).min(input.len());
+        out.extend_from_slice(&input[i..end]);
+        i = end + 2;
+    }
+    out
 }
 
 /// Serve requests on stdio until the browser closes the pipe. Returns a process exit code.
@@ -342,9 +467,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A one-shot HTTP server that answers with `response` and records the request it saw.
+    fn stub_bridge(response: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                // Read until the request is complete: TCP may hand the headers and the body
+                // over in separate reads.
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    if let Some(idx) = text.find("\r\n\r\n") {
+                        let want = text
+                            .lines()
+                            .find_map(|l| {
+                                let lower = l.to_ascii_lowercase();
+                                lower.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= idx + 4 + want {
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&req).to_string());
+                let _ = s.write_all(response.as_bytes());
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        (port, rx)
+    }
+
     #[test]
-    fn manifest_lists_allowed_origins() {
-        let m = host_manifest(Path::new("/Applications/KestremDM.app/Contents/MacOS/kestremdm"));
+    fn bridge_call_sends_token_and_parses_json() {
+        let (port, rx) = stub_bridge(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"ok\":true,\"a\":1}",
+        );
+        let (status, body) = bridge_call(port, "POST", "/download", "ks_test", Some(r#"{"url":"u"}"#)).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], true);
+        let seen = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(seen.starts_with("POST /download HTTP/1.1"));
+        assert!(seen.contains("X-Kestrem-Token: ks_test"));
+        assert!(seen.contains(r#"{"url":"u"}"#));
+    }
+
+    #[test]
+    fn bridge_call_reports_error_status_and_decodes_chunks() {
+        let (port, _rx) = stub_bridge(
+            "HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"err\r\n2\r\n\"}\r\n0\r\n\r\n",
+        );
+        let (status, body) = bridge_call(port, "GET", "/health", "ks_x", None).unwrap();
+        assert_eq!(status, 401);
+        assert_eq!(body, r#"{"err"}"#);
+    }
+
+    #[test]
+    fn bridge_request_message_refuses_bad_shapes() {
+        let dir = std::env::temp_dir().join(format!("kestrem-bridge-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bridge.token"), "ks_abc123\n").unwrap();
+        // Port 1 never listens here, so an allowed call reports the bridge unreachable.
+        let ctx = HostContext { data_dir: dir.clone(), bridge_port: 1 };
+        assert_eq!(
+            handle_message(&json!({"type": "bridge", "method": "DELETE", "path": "/health"}), &ctx)["ok"],
+            false
+        );
+        assert_eq!(handle_message(&json!({"type": "bridge", "path": "health"}), &ctx)["ok"], false);
+        let unreachable = handle_message(&json!({"type": "bridge", "method": "GET", "path": "/health"}), &ctx);
+        assert_eq!(unreachable["ok"], false);
+        assert!(unreachable["error"].as_str().unwrap().contains("Bridge unreachable"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_lists_allowed_origins() {        let m = host_manifest(Path::new("/Applications/KestremDM.app/Contents/MacOS/kestremdm"));
         assert_eq!(m["name"], HOST_NAME);
         assert_eq!(m["type"], "stdio");
         assert_eq!(

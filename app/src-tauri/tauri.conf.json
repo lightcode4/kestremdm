@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "KestremDM",
-  "version": "0.3.0",
+  "version": "0.4.3",
   "identifier": "dev.kestremdm.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -13,10 +13,11 @@
     "windows": [
       {
         "title": "KestremDM",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 940,
-        "minHeight": 600,
+        "width": 1120,
+        "height": 660,
+        "minWidth": 900,
+        "minHeight": 520,
+        "center": true,
         "resizable": true
       }
     ],
@@ -53,7 +54,7 @@
     "targets": "all",
     "category": "Utility",
     "shortDescription": "Fast, segmented download manager with verified, resumable transfers.",
-    "longDescription": "KestremDM is a cross-platform multi-segment download manager with dynamic work-stealing, Call Mode throttling, smart routing pipelines, streams, and BitTorrent support.",
+    "longDescription": "KestremDM is a cross-platform multi-segment download manager with dynamic work-stealing, Call Mode throttling, smart routing pipelines, streams, and magnet links through an installed BitTorrent backend.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -61,6 +62,16 @@
       "icons/icon.icns",
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "macOS": {
+      "signingIdentity": "-",
+      "hardenedRuntime": true
+    },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      }
+    }
   }
 }

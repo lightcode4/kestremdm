@@ -17,6 +17,7 @@ uuid.workspace = true
 chrono.workspace = true
 url.workspace = true
 futures-util.workspace = true
+fs2 = "0.4"
 tracing.workspace = true
 dirs.workspace = true
 

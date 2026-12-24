@@ -135,6 +135,10 @@ pub struct DownloadTask {
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// This download's own route, kept so a resumed task does not silently change
+    /// networks halfway through.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +158,10 @@ pub struct AddDownloadRequest {
     /// (e.g. a page with an embedded player detected by the browser extension).
     #[serde(default)]
     pub stream: bool,
+    /// Route for this download only: `None` follows Settings, `"direct"` forces no
+    /// proxy even when Settings has one, and a URL routes just this task.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -221,7 +229,12 @@ pub struct StreamProbeResult {
 #[serde(rename_all = "camelCase")]
 pub struct SidecarStatus {
     pub yt_dlp_available: bool,
+    /// Where it was found, so "missing" can be told apart from "the wrong copy".
+    #[serde(default)]
+    pub yt_dlp_path: Option<String>,
     pub ffmpeg_available: bool,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
     pub torrent_backend: Option<String>,
 }
 
@@ -233,12 +246,40 @@ pub enum BridgeStatus {
     Failed(String),
 }
 
+/// One decision the throughput probe made on a host, newest last.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeEventView {
+    /// `engage`, `keep` or `revert`.
+    pub kind: String,
+    pub from: u32,
+    pub to: u32,
+    pub bw_bps: u64,
+}
+
+/// The throughput probe's state on one host: whether it is measuring, and what it
+/// concluded the last few times. The UI uses this to answer "why four sockets?".
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeView {
+    /// `warm`, `baseline`, `probing` or `trusted`.
+    pub phase: String,
+    pub yield_cap: u32,
+    pub probes: u8,
+    pub ceiling: u32,
+    pub max: u32,
+    pub bw_bps: u64,
+    pub history: Vec<ProbeEventView>,
+}
+
 /// A per-host connection budget as the UI sees it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostBudgetView {
     pub limit: u32,
     pub in_flight: u32,
+    /// Present once the probe has looked at this host at least once.
+    pub probe: Option<ProbeView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +304,18 @@ pub struct TelemetrySnapshot {
     /// why the cap and schedule are back to their defaults.
     #[serde(default)]
     pub settings_error: Option<String>,
+    /// Queued downloads wait until the user releases the queue.
+    pub queue_held: bool,
+    /// The proxy in force: `None`/`"system"` means system settings, otherwise the
+    /// proxy URL. Shown in the UI so a silent corporate proxy is never a mystery.
+    #[serde(default)]
+    pub proxy: Option<String>,
+    /// Browser yt-dlp borrows cookies from (`chrome`, `firefox`, …), or `None`.
+    #[serde(default)]
+    pub stream_cookie_browser: Option<String>,
+    /// Whether a playlist URL means the whole list.
+    #[serde(default)]
+    pub stream_playlist: bool,
     pub bridge_token: String,
     pub sidecars: SidecarStatus,
     pub queue_config: QueueConfig,
@@ -278,4 +331,43 @@ pub struct TelemetrySnapshot {
     /// slow" and "the server is refusing us".
     #[serde(default)]
     pub host_budgets: HashMap<String, HostBudgetView>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The React side is typed against these exact names (`types.ts`,
+    /// `ProbeView`). A silent rename here would compile on both sides and show
+    /// nothing in the inspector.
+    #[test]
+    fn a_probe_view_serialises_to_the_names_the_ui_reads() {
+        let view = HostBudgetView {
+            limit: 4,
+            in_flight: 3,
+            probe: Some(ProbeView {
+                phase: "baseline".into(),
+                yield_cap: 4,
+                probes: 2,
+                ceiling: 4,
+                max: 64,
+                bw_bps: 5_000_000,
+                history: vec![ProbeEventView {
+                    kind: "keep".into(),
+                    from: 8,
+                    to: 4,
+                    bw_bps: 5_000_000,
+                }],
+            }),
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["limit"], 4);
+        assert_eq!(json["inFlight"], 3);
+        let probe = &json["probe"];
+        assert_eq!(probe["yieldCap"], 4);
+        assert_eq!(probe["bwBps"], 5_000_000);
+        assert_eq!(probe["history"][0]["kind"], "keep");
+        assert_eq!(probe["history"][0]["from"], 8);
+        assert_eq!(probe["history"][0]["to"], 4);
+    }
 }

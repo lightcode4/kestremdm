@@ -22,6 +22,11 @@ struct BridgeDownloadPayload {
     /// Send through the yt-dlp stream pipeline (video pages, HLS/DASH manifests).
     #[serde(default)]
     stream: bool,
+    /// Route for this download only: an explicit proxy URL, or `direct`. Absent
+    /// means "whatever the app's Settings say", which is what the extension sends
+    /// unless the user picked something in its popup.
+    #[serde(default)]
+    proxy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,6 +39,23 @@ struct IdPayload {
 struct SpeedLimitPayload {
     /// Bytes per second; null or 0 removes the cap.
     bps: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamOptionsPayload {
+    /// Browser whose cookies yt-dlp may read; null clears it.
+    #[serde(default, rename = "cookieBrowser")]
+    cookie_browser: Option<String>,
+    #[serde(default)]
+    playlist: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RoutePayload {
+    id: String,
+    /// `null`/absent means "follow Settings"; `direct` or a proxy URL otherwise.
+    #[serde(default)]
+    proxy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,6 +277,7 @@ async fn handle_connection(mut stream: TcpStream, engine: DownloadEngine, expect
                             headers,
                             format_id: None,
                             stream: payload.stream,
+                            proxy: payload.proxy,
                         })
                         .await;
 
@@ -287,12 +310,45 @@ async fn handle_connection(mut stream: TcpStream, engine: DownloadEngine, expect
             }
             write_response(&mut stream, 200, "OK", "application/json", r#"{"ok":true}"#).await;
         }
+        ("POST", "/api/route") => match serde_json::from_str::<RoutePayload>(body) {
+            Ok(p) => match engine.reroute(&p.id, p.proxy.as_deref()).await {
+                Ok(applied) => {
+                    let json = serde_json::json!({ "ok": true, "proxy": applied }).to_string();
+                    write_response(&mut stream, 200, "OK", "application/json", &json).await;
+                }
+                // Refusals are the point here — a mid-transfer task, or a value the
+                // engine cannot use. A 200 would read as "it worked".
+                Err(e) => {
+                    let json = serde_json::json!({ "error": e }).to_string();
+                    write_response(&mut stream, 409, "Conflict", "application/json", &json).await;
+                }
+            },
+            Err(e) => {
+                let json = serde_json::json!({ "error": format!("Invalid JSON: {e}") }).to_string();
+                write_response(&mut stream, 400, "Bad Request", "application/json", &json).await;
+            }
+        },
         ("POST", "/api/call-mode") => {
             if let Ok(p) = serde_json::from_str::<CallModePayload>(body) {
                 engine.set_call_mode(p.enabled);
             }
             write_response(&mut stream, 200, "OK", "application/json", r#"{"ok":true}"#).await;
         }
+        ("POST", "/api/stream-options") => match serde_json::from_str::<StreamOptionsPayload>(body) {
+            Ok(p) => match engine.set_stream_options(p.cookie_browser, p.playlist).await {
+                Ok(()) => {
+                    write_response(&mut stream, 200, "OK", "application/json", r#"{"ok":true}"#).await;
+                }
+                Err(e) => {
+                    let json = serde_json::json!({ "ok": true, "warning": e }).to_string();
+                    write_response(&mut stream, 200, "OK", "application/json", &json).await;
+                }
+            },
+            Err(e) => {
+                let json = serde_json::json!({ "error": format!("Invalid JSON: {e}") }).to_string();
+                write_response(&mut stream, 400, "Bad Request", "application/json", &json).await;
+            }
+        },
         ("POST", "/api/speed-limit") => match serde_json::from_str::<SpeedLimitPayload>(body) {
             Ok(p) => match engine.set_speed_limit_bps(p.bps.filter(|v| *v > 0)).await {
                 Ok(()) => {
@@ -463,6 +519,26 @@ mod tests {
         );
         client.write_all(head.as_bytes()).await.unwrap();
         assert!(matches!(read_http_request(&mut server).await, ReadOutcome::TooLarge));
+    }
+
+    /// The extension sends `proxy` only when the user picked a route in its
+    /// popup; anything else must mean "follow the app's Settings", so an absent
+    /// field cannot turn into an empty string that the engine then has to guess at.
+    #[test]
+    fn route_is_optional_and_kept_verbatim() {
+        let bare: BridgeDownloadPayload =
+            serde_json::from_str(r#"{"url":"https://example.com/a.bin"}"#).unwrap();
+        assert_eq!(bare.proxy, None);
+
+        for (json, want) in [
+            (r#""direct""#, Some("direct")),
+            (r#""socks5h://127.0.0.1:1080""#, Some("socks5h://127.0.0.1:1080")),
+            (r#""""#, Some("")),
+        ] {
+            let body = format!(r#"{{"url":"https://example.com/a.bin","proxy":{json}}}"#);
+            let p: BridgeDownloadPayload = serde_json::from_str(&body).unwrap();
+            assert_eq!(p.proxy.as_deref(), want, "for {json}");
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
 import type { Diagnosis, DownloadTask, SegmentState, TelemetrySnapshot } from './types';
 
 const MiB = 1024 * 1024;
+const GiB = 1024 * MiB;
 
 function segments(count: number, size: number, done: number, opts: { stolen?: number[]; retries?: Record<number, number> } = {}) {
   const per = Math.floor(size / count);
@@ -68,6 +69,7 @@ const tasks: DownloadTask[] = [
     segments: httpSegs,
     formatId: null,
     matchedRuleId: 'r1 · Images',
+    proxy: 'socks5h://127.0.0.1:1080',
     pipelineNote: null,
     peers: null,
     sha256: null,
@@ -153,6 +155,48 @@ const tasks: DownloadTask[] = [
   },
 ];
 
+// A library that spans a few days and file types, so the rail, the day headings and the
+// queue positions have something to show. Dates are relative, so "Today" stays true.
+const ago = (hours: number) => new Date(Date.now() - hours * 3600_000).toISOString();
+const library: [string, number, number, DownloadTask['status']][] = [
+  ['quarterly-report-q4.pdf', 3.2, 2, 'completed'],
+  ['Kestrel field recordings.flac', 412, 5, 'completed'],
+  ['node-v22.12.0.pkg', 76, 26, 'completed'],
+  ['wallpapers-4k.zip', 1310, 29, 'completed'],
+  ['Interstellar.Trailer.2160p.mp4', 880, 52, 'completed'],
+  ['IMG_2041.heic', 4.1, 75, 'completed'],
+  ['debian-12.8.0-amd64-netinst.iso', 631, 0.3, 'queued'],
+  ['ubuntu-25.10-live-server.iso', 2900, 0.0, 'queued'],
+  ['blender-4.3-macos-arm64.dmg', 402, 0.2, 'queued'],
+  ['lecture-07-distributed-systems.mp4', 1240, 0.1, 'queued'],
+];
+for (const [i, [filename, mib, hours, status]] of library.entries()) {
+  tasks.push({
+    ...tasks[3],
+    id: `lib${i}`,
+    filename,
+    url: `https://files.example.net/${encodeURIComponent(filename)}`,
+    host: 'files.example.net',
+    destination: `/Users/Apple/Downloads/${filename}`,
+    fileExists: status === 'completed',
+    totalBytes: Math.round(mib * MiB),
+    downloadedBytes: status === 'completed' ? Math.round(mib * MiB) : 0,
+    status,
+    segments: [],
+    sha256: null,
+    expectedSha256: null,
+    createdAt: ago(hours),
+    updatedAt: ago(Math.max(0, hours - 0.2)),
+    // One seed row demonstrates the engine holding a task for space, so the
+    // design has a case to look at instead of a state only reachable by filling
+    // a volume by hand.
+    error:
+      filename === 'ubuntu-25.10-live-server.iso'
+        ? 'Waiting for space: 2.9 GB needed, 1.1 GB free after what is already running'
+        : null,
+  });
+}
+
 const diagnosis: Diagnosis = {
   bottleneck: 'perConnectionCap',
   headline: 'The server allows 12 sockets, so sixteen segments queue behind them.',
@@ -164,6 +208,8 @@ const diagnosis: Diagnosis = {
   diskPct: 4,
   throttlePct: 8,
 };
+
+let mockQueueHeld = false;
 
 function snapshot(wander = 1): TelemetrySnapshot {
   const live = tasks.filter((t) => t.status === 'active');
@@ -184,20 +230,51 @@ function snapshot(wander = 1): TelemetrySnapshot {
       ? 'Saved settings were unreadable (expected value at line 1 column 3); using defaults. The old file was kept as ~/Library/Application Support/kestremdm/settings.json.corrupt.'
       : null,
     bridgeToken: 'ks_mock_token_for_preview_only',
+    queueHeld: mockQueueHeld,
     sidecars: { ytDlpAvailable: true, ffmpegAvailable: true, torrentBackend: 'libtorrent 2.0' },
     queueConfig: {
       maxConcurrentDownloads: 4,
       maxPerHost: 4,
-      scheduleStartHour: null,
-      scheduleEndHour: null,
+      // `?mock=1&hours=1` previews the queue outside its active hours (opens in two hours)
+      scheduleStartHour: new URLSearchParams(window.location.search).has('hours') ? (new Date().getHours() + 2) % 24 : null,
+      scheduleEndHour: new URLSearchParams(window.location.search).has('hours') ? (new Date().getHours() + 8) % 24 : null,
     },
     rules: [],
     rssFeeds: [],
-    downloads: tasks,
+    downloads: [...tasks],
     diagnoses: { t1: diagnosis, t2: diagnosis, t3: diagnosis, t4: diagnosis },
     hostBudgets: {
-      'cdn.example.org': { limit: 12, inFlight: 12 },
-      'slow.example.com': { limit: 4, inFlight: 0 },
+      'cdn.example.org': {
+        limit: 12,
+        inFlight: 12,
+        probe: {
+          phase: 'baseline',
+          yieldCap: 0,
+          probes: 2,
+          ceiling: 12,
+          max: 64,
+          bwBps: 12.6 * MiB,
+          history: [
+            { kind: 'engage', from: 24, to: 12, bwBps: 0 },
+            { kind: 'keep', from: 24, to: 12, bwBps: 12.1 * MiB },
+            { kind: 'engage', from: 12, to: 6, bwBps: 0 },
+            { kind: 'revert', from: 6, to: 12, bwBps: 7.4 * MiB },
+          ],
+        },
+      },
+      'slow.example.com': {
+        limit: 4,
+        inFlight: 0,
+        probe: {
+          phase: 'trusted',
+          yieldCap: 0,
+          probes: 0,
+          ceiling: 4,
+          max: 64,
+          bwBps: 0,
+          history: [{ kind: 'keep', from: 8, to: 4, bwBps: 8.8 * MiB }],
+        },
+      },
     },
   };
 }
@@ -244,6 +321,23 @@ export function installMockBridge() {
         return args?.handler ?? 1;
       }
       if (cmd === 'plugin:event|unlisten') return null;
+      if (cmd === 'disk_usage') {
+        return { free: 512 * GiB - 178 * GiB, total: 512 * GiB, path: '/Users/you/Downloads' };
+      }
+      if (cmd === 'set_proxy') return null;
+      if (cmd === 'detect_system_proxy') {
+        // `?sysproxy=1` shows the branch where the machine does have one; the
+        // default is a machine with nothing configured.
+        if (new URLSearchParams(window.location.search).has('sysproxy')) {
+          return {
+            url: 'http://proxy.corp.example:3128',
+            bypass: '*.local,169.254/16',
+            pac: null,
+            source: 'macOS network settings',
+          };
+        }
+        return { url: null, bypass: '*.local,169.254/16', pac: null, source: 'macOS network settings' };
+      }
       if (cmd === 'check_update') return { currentVersion: '0.3.0', latestVersion: '0.3.0', updateAvailable: false, releaseUrl: '' };
       if (cmd === 'check_duplicate') return null;
       if (cmd === 'probe_url')
@@ -256,7 +350,123 @@ export function installMockBridge() {
           contentType: 'application/octet-stream',
           isStream: false,
         };
-      if (cmd === 'expand_batch') return [String(args?.input ?? '')];
+      if (cmd === 'expand_batch') {
+        // Same shape as the engine: one link per line, [001-120] counts up with its padding.
+        const out: string[] = [];
+        for (const line of String(args?.input ?? '').split('\n').map((l) => l.trim()).filter(Boolean)) {
+          const m = line.match(/\[(\d+)-(\d+)\]/);
+          if (!m) {
+            out.push(line);
+            continue;
+          }
+          const [from, to] = [Number(m[1]), Number(m[2])];
+          for (let n = from; n <= Math.min(to, from + 499); n++) out.push(line.replace(m[0], String(n).padStart(m[1].length, '0')));
+        }
+        return out;
+      }
+      if (cmd === 'grab_page_links') {
+        await new Promise((r) => setTimeout(r, 600));
+        const base = 'https://releases.example.com/v2/';
+        return [
+          ['kestrem-2.0-arm64.dmg', 'dmg', 'Apps'],
+          ['kestrem-2.0-x64.msi', 'msi', 'Apps'],
+          ['kestrem-2.0.tar.gz', 'gz', 'Archives'],
+          ['release-notes.pdf', 'pdf', 'Documents'],
+          ['demo-1080p.mp4', 'mp4', 'Video'],
+          ['SHA256SUMS', '', 'Other'],
+        ].map(([filename, extension, category]) => ({ url: base + filename, filename, extension, category }));
+      }
+      if (cmd === 'probe_stream') {
+        await new Promise((r) => setTimeout(r, 500));
+        return {
+          url: args?.url,
+          title: 'Launch day keynote: full recap',
+          host: 'youtube.com',
+          durationSecs: 2843,
+          formats: [
+            { formatId: '401', label: '2160p', ext: 'mp4', resolution: '3840x2160', filesizeApprox: 3.1 * 1024 * MiB },
+            { formatId: '137', label: '1080p', ext: 'mp4', resolution: '1920x1080', filesizeApprox: 940 * MiB },
+            { formatId: '136', label: '720p', ext: 'mp4', resolution: '1280x720', filesizeApprox: 410 * MiB },
+            { formatId: '140', label: 'Audio only', ext: 'm4a', resolution: null, filesizeApprox: 44 * MiB },
+          ],
+        };
+      }
+      const byId = (id: unknown) => tasks.find((t) => t.id === id);
+      if (cmd === 'pause_download') {
+        const t = byId(args?.id);
+        if (t && t.status === 'active') t.status = 'paused';
+        return null;
+      }
+      if (cmd === 'resume_download') {
+        const t = byId(args?.id);
+        if (t && (t.status === 'paused' || t.status === 'failed')) t.status = 'active';
+        return null;
+      }
+      if (cmd === 'test_route') {
+        const proxy = (args?.proxy as string | null) ?? null;
+        await new Promise((r) => setTimeout(r, 420));
+        // `?routefail=1` makes the mock show the failure state, so both can be
+        // reviewed without a proxy that actually refuses connections.
+        if (new URLSearchParams(window.location.search).get('routefail') === '1') {
+          return {
+            via: proxy ?? 'direct',
+            target: 'http://cp.cloudflare.com/generate_204',
+            ok: false,
+            status: null,
+            ms: 0,
+            error: 'client error (Connect): tcp connect error: Connection refused (os error 61)',
+          };
+        }
+        return {
+          via: proxy ?? 'direct',
+          target: 'http://cp.cloudflare.com/generate_204',
+          ok: true,
+          status: 204,
+          ms: 312,
+          error: null,
+        };
+      }
+      if (cmd === 'set_task_route') {
+        const t = byId(args?.id);
+        if (t) t.proxy = (args?.proxy as string | null) ?? null;
+        return t?.proxy ?? null;
+      }
+      if (cmd === 'set_queue_held') {
+        mockQueueHeld = Boolean(args?.held);
+        return null;
+      }
+      if (cmd === 'pause_all') {
+        tasks.forEach((t) => {
+          if (t.status === 'active') t.status = 'paused';
+        });
+        return null;
+      }
+      if (cmd === 'remove_download') {
+        const i = tasks.findIndex((t) => t.id === args?.id);
+        if (i >= 0) tasks.splice(i, 1);
+        return null;
+      }
+      if (cmd === 'add_download') {
+        const req = (args?.req ?? {}) as { url?: string };
+        const url = String(req.url ?? '');
+        const name = decodeURIComponent(url.split(/[?#]/)[0].split('/').pop() || 'download.bin');
+        const task: DownloadTask = {
+          ...tasks[tasks.length - 1],
+          id: `mock_${Date.now()}`,
+          url,
+          filename: name,
+          host: (() => { try { return new URL(url).hostname; } catch { return 'unknown'; } })(),
+          status: 'queued',
+          downloadedBytes: 0,
+          speedBps: 0,
+          sha256: null,
+          expectedSha256: null,
+          segments: [],
+          createdAt: new Date().toISOString(),
+        };
+        tasks.unshift(task);
+        return task;
+      }
       return null;
     },
   };

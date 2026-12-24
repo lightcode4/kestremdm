@@ -8,17 +8,30 @@
   --ink-3: #161a23;
   --line: rgba(255, 255, 255, 0.07);
   --line-strong: rgba(255, 255, 255, 0.13);
+  /* washes: hover, selected, empty track */
+  --wash-1: rgba(255, 255, 255, 0.04);
+  --wash-2: rgba(255, 255, 255, 0.07);
+  --track: rgba(255, 255, 255, 0.05);
+  /* input wells: a dark well on the dark canvas, a white one on the light */
+  --field: rgba(0, 0, 0, 0.4);
   --text-0: #f4f6fb;
   --text-1: #a9b2c6;
   --text-2: #6b7488;
-  --text-3: #474e5e;
-  --acc: #38e1d0;
+  /* tertiary ink: axis labels, "done", hints. #474e5e measured 2.33:1 on the
+     canvas, under the 3:1 floor the spec sets for secondary ink; #5f6779 reads
+     3.43:1 on ink-1 and 3.28:1 on ink-2 and still sits below --text-2 (4.15). */
+  --text-3: #5f6779;
+  --acc: #1fd6f2;
   --acc-2: #4d8dff;
-  --acc-glow: rgba(56, 225, 208, 0.35);
+  --acc-glow: rgba(31, 214, 242, 0.35);
   --warn: #f5b14c;
   --bad: #ff6b81;
   --good: #57e39b;
-  --r: 12px;
+  /* one radius scale, shared with precision.css:
+     sm = chips/kbd/icon buttons, md = controls + rows, lg = cards/sheets */
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Roboto Mono", Menlo, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
 }
@@ -42,28 +55,23 @@ body {
 
 .k-app {
   position: relative;
+  /* The main view is a 100vh grid that scrolls its own panes; this one was a
+     min-height page, so on a short window the pointer wheel scrolled the whole
+     document and carried the header and the KPI strip off the top instead of
+     scrolling the queue. */
+  height: 100vh;
   min-height: 100vh;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  background:
-    radial-gradient(900px 420px at 12% -8%, rgba(56, 225, 208, 0.1), transparent 70%),
-    radial-gradient(760px 380px at 88% -12%, rgba(77, 141, 255, 0.11), transparent 72%),
-    linear-gradient(180deg, #0a0c11 0%, var(--ink-0) 42%);
-  isolation: isolate;
+  background: var(--ink-0);
+  /* Every child inherits this; without it the light theme came out white on white. */
+  color: var(--text-0);
+  color-scheme: dark;
 }
 
-.k-app::before {
-  /* 1px grid, barely there — gives the panel depth without noise */
-  content: "";
-  position: fixed;
-  inset: 0;
-  background-image:
-    linear-gradient(to right, rgba(255, 255, 255, 0.022) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
-  background-size: 64px 64px;
-  mask-image: radial-gradient(1200px 600px at 50% 0%, #000 0%, transparent 78%);
-  pointer-events: none;
-  z-index: -1;
+.k-app[data-theme="light"] {
+  color-scheme: light;
 }
 
 .k-top {
@@ -72,8 +80,7 @@ body {
   gap: 18px;
   padding: 12px 18px;
   border-bottom: 1px solid var(--line);
-  background: linear-gradient(180deg, rgba(16, 19, 26, 0.86), rgba(11, 13, 18, 0.6));
-  backdrop-filter: blur(18px) saturate(140%);
+  background: var(--ink-0);
   position: sticky;
   top: 0;
   z-index: 20;
@@ -87,25 +94,24 @@ body {
 }
 
 .k-brand img {
-  height: 26px;
-  width: 26px;
-  border-radius: 8px;
-  border: 1px solid var(--line-strong);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5), 0 6px 18px rgba(56, 225, 208, 0.12);
+  /* The mark, not the tile: it is 788x1113, so a square box squashes it 41%
+     wide. Height only, width follows. No frame either — the border and shadow
+     below were for the old opaque tile and just drew a box around transparency. */
+  height: 30px;
+  width: auto;
 }
 
 .k-brand b {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 650;
   letter-spacing: -0.015em;
 }
 
 .k-brand span {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.14em;
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0;
   color: var(--text-3);
-  text-transform: uppercase;
 }
 
 /* ---------- controls ---------- */
@@ -117,16 +123,16 @@ body {
   flex: 0 1 300px;
   padding: 0 10px;
   height: 30px;
-  border-radius: 8px;
+  border-radius: var(--r-md);
   border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--wash-1);
   transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
 
 .k-search:focus-within {
-  border-color: rgba(56, 225, 208, 0.5);
-  background: rgba(56, 225, 208, 0.05);
-  box-shadow: 0 0 0 3px rgba(56, 225, 208, 0.08);
+  border-color: rgba(31, 214, 242, 0.5);
+  background: rgba(31, 214, 242, 0.05);
+  box-shadow: 0 0 0 3px rgba(31, 214, 242, 0.08);
 }
 
 .k-search input {
@@ -144,13 +150,14 @@ body {
 }
 
 .k-search kbd {
+  /* matches .pu kbd: an outline, no fill */
   font-family: var(--mono);
   font-size: 10px;
+  line-height: 1;
   color: var(--text-2);
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.04);
-  border-radius: 5px;
-  padding: 1px 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  padding: 2px 5px;
 }
 
 .k-btn {
@@ -159,13 +166,13 @@ body {
   gap: 6px;
   height: 30px;
   padding: 0 11px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.03);
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-1);
-  font-family: var(--mono);
-  font-size: 11px;
-  letter-spacing: 0.04em;
+  font-family: var(--sans);
+  font-size: 12px;
+  letter-spacing: 0;
   white-space: nowrap;
   cursor: pointer;
   transition: color 0.15s, border-color 0.15s, background 0.15s, transform 0.12s;
@@ -173,8 +180,7 @@ body {
 
 .k-btn:hover {
   color: var(--text-0);
-  border-color: var(--line-strong);
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--wash-2);
 }
 
 .k-btn:active {
@@ -182,38 +188,35 @@ body {
 }
 
 .k-btn[data-on="true"] {
-  color: var(--acc);
-  border-color: rgba(56, 225, 208, 0.45);
-  background: rgba(56, 225, 208, 0.1);
+  color: var(--text-0);
+  background: var(--wash-2);
 }
 
 .k-btn[data-tone="warn"] {
   color: var(--warn);
-  border-color: rgba(245, 177, 76, 0.42);
-  background: rgba(245, 177, 76, 0.09);
+  /* A recovery action is still a button; as bare amber text beside an input
+     it read as the field's label. */
+  border-color: color-mix(in oklab, var(--warn) 38%, transparent);
 }
 
-.k-btn[data-tone="good"] {
-  color: var(--good);
-  border-color: rgba(87, 227, 155, 0.4);
-  background: rgba(87, 227, 155, 0.08);
+.k-btn[data-tone="warn"]:hover {
+  background: color-mix(in oklab, var(--warn) 12%, transparent);
 }
 
 .k-btn--accent {
-  color: #04120f;
-  font-weight: 650;
+  color: var(--ink-0);
+  font-weight: 600;
   font-family: var(--sans);
   font-size: 12px;
   letter-spacing: 0;
   border-color: transparent;
-  background: linear-gradient(180deg, #5ff0e0, var(--acc));
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.4) inset, 0 6px 18px rgba(56, 225, 208, 0.22);
+  background: var(--text-0);
 }
 
 .k-btn--accent:hover {
-  background: linear-gradient(180deg, #7bf6e8, #46e8d7);
-  color: #04120f;
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.5) inset, 0 8px 24px rgba(56, 225, 208, 0.3);
+  background: var(--text-0);
+  color: var(--ink-0);
+  filter: brightness(0.94);
 }
 
 .k-dot {
@@ -221,7 +224,6 @@ body {
   height: 6px;
   border-radius: 50%;
   background: currentColor;
-  box-shadow: 0 0 8px currentColor;
 }
 
 /* ---------- telemetry strip ---------- */
@@ -230,39 +232,29 @@ body {
   display: grid;
   align-items: stretch;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2.4fr);
-  gap: 12px;
-  padding: 14px 18px;
+  gap: 0;
+  padding: 10px 0;
   border-bottom: 1px solid var(--line);
 }
 
 .k-stat {
-  position: relative;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  min-height: 78px;
-  padding: 10px 12px 11px;
-  border-radius: var(--r);
-  border: 1px solid var(--line);
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.012)),
-    var(--ink-1);
-  overflow: hidden;
+  gap: 2px;
+  min-height: 60px;
+  padding: 4px 18px;
+  border-left: 1px solid var(--line);
 }
 
-.k-stat::after {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto 0;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.18), transparent);
+.k-stats > :first-child {
+  border-left: 0;
 }
 
 .k-stat__k {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0;
   color: var(--text-2);
 }
 
@@ -277,30 +269,28 @@ body {
 }
 
 .k-stat__v small {
-  font-size: 11px;
+  /* The denominator sat at 11px against a 21px value, so "0 / 4" collapsed
+     into "0/4" — a slashed zero with a stray slash beside it. */
+  font-size: 13px;
   font-weight: 500;
   color: var(--text-2);
-  margin-left: 3px;
+  margin-left: 5px;
 }
 
-.k-stat__v[data-tone="acc"] {
-  color: var(--acc);
-  text-shadow: 0 0 24px rgba(56, 225, 208, 0.35);
+.k-stat__v[data-tone="warn"] {
+  color: var(--warn);
 }
 
-.k-stat__v[data-tone="good"] {
-  color: var(--good);
+.k-stat__v[data-tone="bad"] {
+  color: var(--bad);
 }
 
 .k-chart {
   position: relative;
   height: 78px;
   min-height: 78px;
-  border-radius: var(--r);
-  border: 1px solid var(--line);
-  background:
-    radial-gradient(120% 140% at 50% 120%, rgba(56, 225, 208, 0.08), transparent 60%),
-    var(--ink-1);
+  border-left: 1px solid var(--line);
+  background: transparent;
   overflow: hidden;
 }
 
@@ -310,14 +300,29 @@ body {
   height: 100%;
 }
 
+/* With no sample in the window the canvas keeps only its floor hairline, so
+   the word goes inside the plot instead of leaving an unexplained void. */
+.k-chart__idle {
+  position: absolute;
+  /* Second line of the same caption block; at the plot floor it read as a
+     fourth KPI value on the strip's number baseline. */
+  top: 31px;
+  right: 18px;
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+
 .k-chart__tag {
   position: absolute;
-  top: 7px;
-  right: 12px;
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
+  /* Sits on the same line as the KPI labels beside it (measured 7px low/short
+     against .k-stat__k at the same padding). */
+  top: 14px;
+  right: 18px;
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0;
   color: var(--text-3);
 }
 
@@ -338,14 +343,16 @@ body {
   justify-content: space-between;
   gap: 16px;
   overflow-y: auto;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.015), transparent 40%);
+  /* A grid item is min-height: auto, so it grew to its content and the rail
+     never scrolled: on a short window the scheduler, sidecar and extension
+     controls sat below the fold with no way to reach them. */
+  min-height: 0;
 }
 
 .k-side__label {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0;
   color: var(--text-3);
   padding: 0 8px 8px;
 }
@@ -358,7 +365,7 @@ body {
   width: 100%;
   padding: 7px 8px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--r-md);
   background: transparent;
   color: var(--text-1);
   font-size: 12px;
@@ -367,50 +374,52 @@ body {
   transition: color 0.15s, background 0.15s;
 }
 
+.k-filter:focus {
+  /* Mouse/JS focus inherited the UA ring, which in dark mode paints a black
+     rounded box on a dark row — it read as a notch, not a selection. */
+  outline: none;
+}
+
+.k-filter:focus-visible {
+  outline: 1px solid var(--line-strong);
+  outline-offset: -1px;
+}
+
 .k-filter:hover {
   color: var(--text-0);
-  background: rgba(255, 255, 255, 0.045);
+  background: var(--wash-1);
 }
 
 .k-filter[data-active="true"] {
   color: var(--text-0);
-  background: linear-gradient(90deg, rgba(56, 225, 208, 0.14), rgba(56, 225, 208, 0.02));
-  box-shadow: inset 2px 0 0 var(--acc);
+  background: var(--wash-2);
+}
+
+/* The 2px white inset bar made the selected row read as a bracket ("["),
+   because the rail's own background is near-black and the bar was the only
+   high-contrast edge in the column. The persistent fill already carries
+   selection; hovering must not brighten it further. */
+.k-filter[data-active="true"]:hover {
+  background: var(--wash-2);
 }
 
 .k-filter[data-active="true"] .k-filter__count {
-  color: var(--acc);
-  border-color: rgba(56, 225, 208, 0.35);
-  background: rgba(56, 225, 208, 0.1);
-}
-
-.k-filter__dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0.55;
-}
-
-.k-filter[data-active="true"] .k-filter__dot {
-  opacity: 1;
-  box-shadow: 0 0 8px currentColor;
+  color: var(--text-0);
 }
 
 .k-filter__name {
   flex: 1;
-  letter-spacing: 0.01em;
+  letter-spacing: 0;
 }
 
 .k-filter__count {
+  /* A count is a number, not a badge: the padded outline made every filter
+     row read as a pill. */
   font-family: var(--mono);
   font-size: 10px;
   color: var(--text-2);
-  min-width: 20px;
-  text-align: center;
-  border: 1px solid transparent;
-  border-radius: 20px;
-  padding: 0 5px;
+  min-width: 18px;
+  text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
@@ -439,8 +448,45 @@ body {
   color: var(--text-1);
 }
 
-.k-health__val[data-tone="good"] {
-  color: var(--good);
+/* The rail had four full-width bordered buttons stacked under nine plain
+   text rows — a control panel bolted onto a status list. Anything you can
+   click is now the same row, with the wash only on hover. */
+.k-health__act {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  /* 100% of the padding box, then widened by the horizontal padding so the
+     negative margins land the text on the same right edge as the passive
+     rows: at plain 100% the controls' values sat 10px short of them. */
+  width: calc(100% + 10px);
+  padding: 3px 5px;
+  margin: -3px -5px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  font-family: var(--mono);
+  font-size: 10px;
+  /* One step brighter than a passive row: everything else in this block is a
+     reading, these two are controls, and at one weight they read the same. */
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.k-health__act:hover {
+  background: var(--wash-1);
+  color: var(--text-0);
+}
+
+.k-health__act:focus-visible {
+  outline: 1px solid var(--line-strong);
+  outline-offset: -1px;
+}
+
+.k-health__act[data-tone="warn"] .k-health__val {
+  color: var(--warn);
 }
 
 .k-health__val[data-tone="bad"] {
@@ -449,6 +495,155 @@ body {
 
 .k-health__val[data-tone="warn"] {
   color: var(--warn);
+}
+
+/* ---------- library and scheduler ---------- */
+
+.k-side__label--row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.k-side__label--row span:last-child {
+  letter-spacing: 0;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Kind colours: the same tones the status list uses, one per type of file */
+[data-k="video"] { --k: var(--acc); }
+[data-k="music"] { --k: #a78bfa; }
+[data-k="archives"] { --k: var(--warn); }
+[data-k="apps"] { --k: var(--acc-2); }
+[data-k="documents"] { --k: #a9b2c6; }
+[data-k="images"] { --k: var(--good); }
+[data-k="other"] { --k: var(--text-2); }
+
+/* Storage strip: one tick per type, sized by bytes, drawn like the segment bars */
+.k-strip {
+  display: flex;
+  gap: 2px;
+  height: 4px;
+  margin: 0 8px 8px;
+}
+.k-strip span {
+  flex-basis: 0;
+  border-radius: 2px;
+  /* One tone. Seven category colours with no legend to read them by was a
+     rainbow, not data; the bar says how the library splits, the list says into
+     what. The type you filtered to stays solid, the rest recede. */
+  background: var(--text-3);
+  transition: opacity 0.15s;
+}
+.k-strip span[data-dim] {
+  opacity: 0.18;
+  box-shadow: none;
+}
+
+.k-filter--kind {
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+.k-filter--kind[data-active="true"] {
+  /* Same treatment as the queue filters above: fill only, no inset bar —
+     the kind rows kept a 2px bracket the queue rows had dropped. */
+  background: var(--wash-2);
+}
+.k-filter__size {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.k-health__sep {
+  height: 1px;
+  margin: 4px 0 2px;
+  background: var(--line);
+}
+
+/* ---------- list bar and day headings ---------- */
+
+.k-listbar {
+  position: sticky;
+  top: -10px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: -10px -12px 0;
+  padding: 8px 14px;
+  background: var(--ink-0);
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0;
+  color: var(--text-3);
+}
+.k-listbar > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.k-listbar__chip {
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid rgba(31, 214, 242, 0.35);
+  border-radius: var(--r-sm);
+  background: rgba(31, 214, 242, 0.1);
+  color: var(--acc);
+  font: inherit;
+  letter-spacing: 0;
+  cursor: pointer;
+}
+.k-listbar__sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.k-listbar__sort select {
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--wash-1);
+  color: var(--text-1);
+  font: 500 12px var(--sans);
+  letter-spacing: 0.01em;
+  cursor: pointer;
+}
+.k-listbar__sort select:hover {
+  border-color: var(--line-strong);
+}
+.k-listbar__sort option {
+  background: var(--ink-2);
+}
+
+.k-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.k-day {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px 0;
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0;
+  color: var(--text-2);
+}
+.k-day span:last-child {
+  color: var(--text-3);
+  letter-spacing: 0;
+}
+.k-day::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
 }
 
 /* ---------- queue ---------- */
@@ -464,30 +659,23 @@ body {
 
 .k-row {
   position: relative;
-  padding: 12px 14px 11px;
-  border-radius: var(--r);
-  border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.018);
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
   cursor: pointer;
-  transition: background 0.16s, border-color 0.16s, transform 0.16s;
+  transition: background 0.16s;
 }
 
 .k-row:hover {
-  background: rgba(255, 255, 255, 0.038);
-  border-color: var(--line);
+  background: var(--wash-1);
 }
 
 .k-row[data-sel="true"] {
-  background:
-    linear-gradient(90deg, rgba(56, 225, 208, 0.09), rgba(56, 225, 208, 0.01) 60%),
-    rgba(255, 255, 255, 0.03);
-  border-color: rgba(56, 225, 208, 0.28);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  background: var(--wash-2);
 }
 
 .k-row[data-failed="true"] {
-  background: linear-gradient(90deg, rgba(255, 107, 129, 0.07), transparent 55%);
-  border-color: rgba(255, 107, 129, 0.18);
+  background: rgba(255, 107, 129, 0.05);
 }
 
 .k-row__head {
@@ -499,7 +687,7 @@ body {
 }
 
 .k-row__name {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 550;
   letter-spacing: -0.005em;
   white-space: nowrap;
@@ -510,54 +698,38 @@ body {
 
 .k-badge {
   flex: none;
-  font-family: var(--mono);
-  font-size: 9px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  padding: 2px 6px;
-  border-radius: 5px;
-  border: 1px solid var(--line-strong);
-  color: var(--text-1);
-  background: rgba(255, 255, 255, 0.03);
+  font-family: var(--sans);
+  font-size: 10px;
+  letter-spacing: 0;
+  padding: 0;
+  color: var(--text-3);
 }
 
-.k-badge[data-kind="http"] {
-  color: #8fd8ff;
-  border-color: rgba(143, 216, 255, 0.3);
-  background: rgba(143, 216, 255, 0.08);
-}
 
-.k-badge[data-kind="torrent"] {
-  color: var(--good);
-  border-color: rgba(87, 227, 155, 0.3);
-  background: rgba(87, 227, 155, 0.08);
-}
 
-.k-badge[data-kind="stream"] {
-  color: var(--warn);
-  border-color: rgba(245, 177, 76, 0.32);
-  background: rgba(245, 177, 76, 0.08);
-}
 
 .k-row__speed {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
-  color: var(--acc);
-  letter-spacing: -0.01em;
+  color: var(--text-0);
 }
 
 .k-row__speed[data-state="idle"] {
   color: var(--text-2);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: 0;
+  font-size: 10px;
+}
+
+.k-row__speed[data-state="held"] {
+  color: var(--warn);
+  letter-spacing: 0;
   font-size: 10px;
 }
 
 .k-row__speed[data-state="failed"] {
   color: var(--bad);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: 0;
   font-size: 10px;
 }
 
@@ -567,9 +739,9 @@ body {
   justify-content: center;
   width: 26px;
   height: 26px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.03);
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-1);
   font-family: var(--mono);
   font-size: 10px;
@@ -587,7 +759,7 @@ body {
 .k-iconbtn:hover {
   color: var(--text-0);
   border-color: var(--line-strong);
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--wash-2);
 }
 
 .k-iconbtn[data-tone="bad"]:hover {
@@ -600,56 +772,56 @@ body {
   border-color: rgba(87, 227, 155, 0.45);
 }
 
-/* segmented progress: one continuous track, per-segment ticks */
+/* segmented progress: one track, the segment seams fall away */
 .k-bar {
   display: flex;
-  gap: 2px;
-  height: 5px;
-  margin-bottom: 9px;
+  /* 1px between ticks: at gap 0 a 64-segment row painted one unbroken rule
+     across the row and read as a divider. */
+  gap: 1px;
+  /* 2px, not 3: a finished row's bar is texture, not a rule. At 3px in --text-3
+     it read as a divider across the row. */
+  height: 2px;
+  /* It is the row's last child now, sitting on the row's bottom padding as a
+     floor rail rather than a line above the metadata. */
+  margin-top: 9px;
+  margin-bottom: 1px;
+}
+
+.k-bar[data-quiet="true"] {
+  display: none;
 }
 
 .k-bar__seg {
   flex: 1;
-  min-width: 2px;
-  border-radius: 3px;
-  background: rgba(255, 255, 255, 0.055);
+  min-width: 1px;
+  border-radius: 0;
+  background: var(--track);
   overflow: hidden;
 }
 
 .k-bar__fill {
   display: block;
   height: 100%;
-  border-radius: 3px;
-  background: linear-gradient(90deg, rgba(56, 225, 208, 0.65), var(--acc));
-  box-shadow: 0 0 10px rgba(56, 225, 208, 0.35);
+  border-radius: 0;
+  background: var(--acc);
   transition: width 0.35s ease;
 }
 
 .k-bar__fill[data-s="done"] {
-  background: linear-gradient(90deg, rgba(87, 227, 155, 0.6), var(--good));
-  box-shadow: 0 0 10px rgba(87, 227, 155, 0.28);
+  /* quiet: only what is moving gets weight */
+  background: color-mix(in srgb, var(--text-3) 55%, transparent);
 }
 
 .k-bar__fill[data-s="stolen"] {
-  background: linear-gradient(90deg, rgba(245, 177, 76, 0.6), var(--warn));
-  box-shadow: 0 0 10px rgba(245, 177, 76, 0.3);
+  background: var(--warn);
 }
 
 .k-bar__fill[data-s="retried"] {
-  background: linear-gradient(90deg, rgba(255, 107, 129, 0.6), var(--bad));
-  box-shadow: 0 0 10px rgba(255, 107, 129, 0.3);
+  background: var(--bad);
 }
 
 .k-bar[data-live="true"] .k-bar__fill[data-s="live"] {
-  background-image: linear-gradient(
-    90deg,
-    rgba(56, 225, 208, 0.65),
-    var(--acc),
-    rgba(255, 255, 255, 0.85),
-    var(--acc)
-  );
-  background-size: 200% 100%;
-  animation: sheen 2.4s linear infinite;
+  background: var(--acc);
 }
 
 @keyframes sheen {
@@ -667,7 +839,7 @@ body {
   justify-content: space-between;
   gap: 12px;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
@@ -714,23 +886,25 @@ body {
 .k-insp {
   border-left: 1px solid var(--line);
   overflow-y: auto;
+  /* Third of the same bug: as a grid item the auto minimum let the column
+     size to its content, so overflow-y never engaged and the 32-connection
+     table ran off the bottom of a short window. */
+  min-height: 0;
   padding: 14px 16px 28px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), transparent 30%);
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
 .k-eyebrow {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0;
   color: var(--text-3);
 }
 
 .k-insp__title {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 1.35;
@@ -740,66 +914,48 @@ body {
 
 .k-insp__host {
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-2);
   margin-top: 4px;
 }
 
 .k-card {
-  border-radius: var(--r);
+  border-radius: var(--r-md);
   border: 1px solid var(--line);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.012));
+  background: transparent;
   padding: 12px;
 }
 
 .k-card--accent {
-  border-color: rgba(56, 225, 208, 0.24);
-  background:
-    radial-gradient(120% 120% at 0% 0%, rgba(56, 225, 208, 0.1), transparent 60%),
-    linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.012));
+  border-color: var(--line-strong);
 }
 
 .k-card--warn {
-  border-color: rgba(245, 177, 76, 0.28);
-  background:
-    radial-gradient(120% 120% at 0% 0%, rgba(245, 177, 76, 0.09), transparent 60%),
-    linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.01));
+  border-color: rgba(245, 177, 76, 0.35);
 }
 
 .k-pill {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  padding: 3px 7px;
-  border-radius: 20px;
-  border: 1px solid var(--line-strong);
-  color: var(--text-1);
+  /* Same call as the badges: state is a colour, not a lozenge. */
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0;
+  padding: 0;
+  border: 0;
+  color: var(--text-2);
   white-space: nowrap;
-}
-
-.k-pill[data-tone="acc"] {
-  color: var(--acc);
-  border-color: rgba(56, 225, 208, 0.4);
-  background: rgba(56, 225, 208, 0.1);
-}
-
-.k-pill[data-tone="good"] {
-  color: var(--good);
-  border-color: rgba(87, 227, 155, 0.4);
-  background: rgba(87, 227, 155, 0.09);
 }
 
 .k-pill[data-tone="warn"] {
   color: var(--warn);
-  border-color: rgba(245, 177, 76, 0.4);
-  background: rgba(245, 177, 76, 0.09);
 }
 
 .k-pill[data-tone="bad"] {
   color: var(--bad);
-  border-color: rgba(255, 107, 129, 0.4);
-  background: rgba(255, 107, 129, 0.09);
+}
+
+.k-pill[data-tone="good"] {
+  color: var(--good);
 }
 
 .k-kv {
@@ -807,15 +963,14 @@ body {
   grid-template-columns: 88px minmax(0, 1fr);
   gap: 6px 10px;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   align-items: baseline;
 }
 
 .k-kv dt {
   color: var(--text-3);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  font-size: 9.5px;
+  letter-spacing: 0;
+  font-size: 11px;
 }
 
 .k-kv dd {
@@ -826,11 +981,25 @@ body {
 }
 
 .k-seglist {
-  max-height: 208px;
+  /* Was max-height: 208px with rows sized by whatever line-height the mono
+     face produced (about 19.2px here), so the box ended a few pixels into a
+     row and sheared the digits of the last one. Height is now the header plus
+     nine rows of exactly 20px, so at rest the edge always falls in a gap. */
+  max-height: 200px;
   overflow-y: auto;
+  /* The overlay scrollbar is drawn on top of the content, so the RT column used
+     to end under the thumb: digits to 2525 device px, thumb at 2514-2523. The
+     gutter keeps the numbers off the bar and leaves the panel edge to the bar. */
+  padding-right: 12px;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+
+.k-seghead {
+  height: 20px;
+  padding-bottom: 0;
+  align-items: center;
 }
 
 .k-segrow {
@@ -838,34 +1007,49 @@ body {
   grid-template-columns: 20px 58px minmax(0, 1fr) 42px 16px;
   gap: 8px;
   align-items: center;
+  box-sizing: border-box;
+  height: 20px;
+  line-height: 14px;
   padding: 3px 0;
   color: var(--text-1);
 }
 
 .k-segrow[data-done="true"] {
-  color: var(--good);
-  opacity: 0.75;
+  color: var(--text-2);
+  opacity: 0.8;
 }
 
 .k-segrow__bar {
   height: 3px;
-  border-radius: 3px;
-  background: rgba(255, 255, 255, 0.07);
+  border-radius: 4px;
+  background: var(--wash-2);
   overflow: hidden;
 }
 
 .k-segrow__bar i {
   display: block;
   height: 100%;
-  border-radius: 3px;
-  background: var(--acc);
+  border-radius: 4px;
+  background: var(--text-2);
+}
+
+/* A finished piece is 100% of itself, so its bar said nothing and the
+   32 of them stacked into what read as table rules down the widest column
+   in the panel. The word "done" in the col before it already carries the
+   state; the bar is kept for pieces still in flight, where its length is
+   progress and its colour is the exception. Hidden rather than removed so
+   the row's grid columns do not shift between states. */
+.k-segrow[data-done="true"] .k-segrow__bar {
+  visibility: hidden;
 }
 
 .k-segmap {
   position: relative;
+  /* matches the list's 200px so the two columns end on the same line */
+  height: 200px;
   width: 8px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--wash-2);
   overflow: hidden;
   flex: none;
 }
@@ -874,6 +1058,40 @@ body {
   position: absolute;
   left: 0;
   right: 0;
+}
+
+.k-app[data-theme="light"] {
+  --field: #ffffff;
+  --ink-0: #f6f7f9;
+  --ink-1: #ffffff;
+  --ink-2: #f1f3f6;
+  --ink-3: #e8eaee;
+  --line: rgba(16, 19, 26, 0.09);
+  --line-strong: rgba(16, 19, 26, 0.17);
+  --text-0: #10131a;
+  --text-1: #3c4350;
+  --text-2: #666d7a;
+  --text-3: #7b8290;
+  --acc: #0b8fa8;
+  --acc-2: #2f6bdc;
+  --warn: #9a6200;
+  --bad: #c22a3a;
+  --good: #137a46;
+  --wash-1: rgba(16, 19, 26, 0.035);
+  --wash-2: rgba(16, 19, 26, 0.06);
+  --track: rgba(16, 19, 26, 0.07);
+}
+
+.k-app[data-theme="light"] [data-k="music"] {
+  --k: #6d4fd0;
+}
+
+.k-app[data-theme="light"] .k-scrim {
+  background: rgba(240, 242, 246, 0.72);
+}
+
+.k-app[data-theme="light"] .k-sheet {
+  box-shadow: 0 24px 60px rgba(16, 19, 26, 0.18);
 }
 
 /* ---------- overlays ---------- */
@@ -892,12 +1110,10 @@ body {
 
 .k-sheet {
   width: 100%;
-  border-radius: 16px;
+  border-radius: 8px;
   border: 1px solid var(--line-strong);
-  background:
-    radial-gradient(120% 100% at 50% 0%, rgba(56, 225, 208, 0.07), transparent 55%),
-    var(--ink-1);
-  box-shadow: 0 32px 90px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  background: var(--ink-1);
+  box-shadow: 0 32px 90px rgba(0, 0, 0, 0.7);
   animation: rise 0.2s cubic-bezier(0.2, 0.9, 0.3, 1);
   overflow: auto;
 }
@@ -931,22 +1147,19 @@ body {
 
 .k-tabs {
   display: inline-flex;
-  padding: 3px;
+  padding: 0;
   gap: 2px;
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: rgba(0, 0, 0, 0.35);
 }
 
 .k-tab {
   padding: 5px 11px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--text-2);
-  font-family: var(--mono);
-  font-size: 10px;
-  letter-spacing: 0.08em;
+  font-family: var(--sans);
+  font-size: 12px;
+  letter-spacing: 0;
   cursor: pointer;
   transition: color 0.15s, background 0.15s;
 }
@@ -956,27 +1169,26 @@ body {
 }
 
 .k-tab[data-on="true"] {
-  color: #04120f;
-  background: linear-gradient(180deg, #6cf1e2, var(--acc));
-  font-weight: 700;
+  color: var(--text-0);
+  background: var(--wash-2);
+  font-weight: 600;
 }
 
 .k-field {
   width: 100%;
   padding: 8px 11px;
-  border-radius: 8px;
+  border-radius: var(--r-md);
   border: 1px solid var(--line);
-  background: rgba(0, 0, 0, 0.4);
+  background: var(--field);
   color: var(--text-0);
-  font-family: var(--mono);
-  font-size: 11.5px;
+  font-family: var(--sans);
+  font-size: 13px;
   outline: 0;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
 .k-field:focus {
-  border-color: rgba(56, 225, 208, 0.5);
-  box-shadow: 0 0 0 3px rgba(56, 225, 208, 0.09);
+  border-color: var(--line-strong);
 }
 
 .k-field::placeholder {
@@ -984,12 +1196,41 @@ body {
 }
 
 .k-label {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0;
   color: var(--text-3);
 }
+
+/* ---------- the app's own colour names ---------- */
+
+/* Tailwind's palette used to stop at this file's edge: the inspector was
+   written with zinc- and emerald- literals, which are a different grey ramp
+   from the tokens above and, worse, do not follow the theme — zinc-100 body
+   text on the light theme's #f6f7f9 is invisible, and border-white/10 draws
+   nothing on white. These map those names onto the tokens so one palette
+   drives both themes. */
+
+.tc-0 { color: var(--text-0); }
+.tc-1 { color: var(--text-1); }
+.tc-2 { color: var(--text-2); }
+.tc-3 { color: var(--text-3); }
+.tc-good { color: var(--good); }
+.tc-bad { color: var(--bad); }
+.tc-warn { color: var(--warn); }
+.tc-acc { color: var(--acc); }
+
+.bg-t2 { background: var(--text-2); }
+.bg-bad { background: var(--bad); }
+.bg-warn { background: var(--warn); }
+.bg-acc { background: var(--acc); }
+.bg-wash1 { background: var(--wash-1); }
+
+.bd-line { border-color: var(--line); }
+.bd-strong { border-color: var(--line-strong); }
+.bd-good { border-color: color-mix(in oklab, var(--good) 50%, transparent); }
+.bd-bad { border-color: color-mix(in oklab, var(--bad) 50%, transparent); }
+.bd-warn { border-color: color-mix(in oklab, var(--warn) 50%, transparent); }
 
 /* scrollbars */
 ::-webkit-scrollbar {
@@ -1002,14 +1243,14 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
-  border-radius: 9px;
+  background: var(--line-strong);
+  border-radius: 8px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.26);
   background-clip: padding-box;
 }
 
@@ -1017,5 +1258,109 @@ body {
   * {
     animation-duration: 0.001ms !important;
     transition-duration: 0.001ms !important;
+  }
+}
+
+/* ==========================================================================
+   Narrower windows (the window can go down to 940 px)
+   ========================================================================== */
+
+.k-brand,
+.k-top .k-btn {
+  flex: none;
+  white-space: nowrap;
+}
+.k-search {
+  min-width: 150px;
+}
+.k-insp__close,
+.k-insp-scrim {
+  display: none;
+}
+.k-meta {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+.k-meta__l {
+  flex: 1 1 auto;
+}
+.k-meta__l > * {
+  flex: none;
+}
+
+@media (max-width: 1360px) {
+  .k-work {
+    grid-template-columns: 190px minmax(0, 1fr) 340px;
+  }
+}
+
+/* the inspector becomes a drawer that slides over the list */
+@media (max-width: 1180px) {
+  .k-work {
+    grid-template-columns: 186px minmax(0, 1fr);
+  }
+  .k-insp {
+    position: fixed;
+    z-index: 40;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(400px, 88vw);
+    padding-top: 18px;
+    border-left: 1px solid var(--line-strong);
+    background: var(--ink-1);
+    box-shadow: -24px 0 60px rgba(0, 0, 0, 0.5);
+    transform: translateX(104%);
+    visibility: hidden;
+    transition: transform 320ms cubic-bezier(0.2, 0.9, 0.25, 1), visibility 0s linear 320ms;
+  }
+  .k-insp[data-open] {
+    transform: none;
+    visibility: visible;
+    transition: transform 320ms cubic-bezier(0.2, 0.9, 0.25, 1);
+  }
+  .k-insp__close {
+    display: inline-flex;
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    opacity: 1;
+  }
+  .k-insp-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 39;
+    background: rgba(4, 6, 10, 0.45);
+    backdrop-filter: blur(2px);
+    animation: k-fade 180ms ease-out;
+  }
+}
+@keyframes k-fade {
+  from { opacity: 0; }
+}
+
+/* header and strip compact: short labels, the chart takes its own row */
+@media (max-width: 1100px) {
+  .k-wide,
+  .k-brand span {
+    display: none;
+  }
+  .k-top {
+    gap: 12px;
+    padding-inline: 14px;
+  }
+  .k-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .k-stat {
+    min-height: 58px;
+  }
+  .k-chart {
+    grid-column: 1 / -1;
+    height: 64px;
+    min-height: 64px;
   }
 }

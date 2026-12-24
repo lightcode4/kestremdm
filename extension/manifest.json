@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "KestremDM Companion",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Catch downloads and videos in your browser and send them to KestremDM.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlZrnRe6JASZzZ97NRPhBB6tbSR2kRu/cIUvoJYWMbOpB9kxaT8+FxR2mQP2ANeET9z5EIaofXZTUpLS27Z52LUcTM2oJdy4Slv647H77Y28VsuSAfSI49e7wtbhLIWVyQZUvqOOqIscGZZpuKRue6jS37+zOU/0kbeRYUdPbtzjwE0Rhn9YMIPJcKHQnjQVaGSvzyEH2olyn5RtMs7m4CZBFmG9hD4bTbsctEexFD5Fi3l4eBqvczL2qoga009/oUjxsYmHnk7nLda9TAA1FAPFOSRhSByUay8jRuztFpXRInV4cJMVIg6gMciDwTlE6SMpPfsqmSGgOIqqG4U4o2wIDAQAB",
   "icons": {

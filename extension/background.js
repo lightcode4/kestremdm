@@ -21,6 +21,29 @@ function bridgeBase(cfg) {
 }
 
 /**
+ * Every bridge call goes through the native-messaging host, never through fetch().
+ * Chrome's Local Network Access check refuses an extension service worker reaching
+ * 127.0.0.1 — "Permission was denied for this request to access the `unknown` address
+ * space" — and no manifest permission lifts it, so the host process (a plain app, not a
+ * web origin) does the HTTP hop for us. Resolves to { status, body }, body already parsed.
+ */
+async function bridgeCall(method, path, body) {
+  let res;
+  try {
+    res = await chrome.runtime.sendNativeMessage(NATIVE_HOST, {
+      type: 'bridge',
+      method,
+      path,
+      body: body ?? null,
+    });
+  } catch (err) {
+    throw new Error('KestremDM is not running');
+  }
+  if (!res || res.ok === false) throw new Error(res?.error || 'KestremDM is not running');
+  return { status: res.status, body: res.body };
+}
+
+/**
  * Ask the KestremDM app (through Chrome's native-messaging host) for the bridge token.
  * Resolves to { token, port, running } or { error, notInstalled }.
  */
@@ -63,18 +86,25 @@ async function getCookieHeader(url) {
 }
 
 async function postDownload(cfg, payload) {
-  try {
-    return await fetch(`${bridgeBase(cfg)}/download`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Kestrem-Token': cfg.bridgeToken,
-      },
-      body: JSON.stringify(payload),
-    });
-  } catch {
-    throw new Error('KestremDM is not running');
+  return await bridgeCall('POST', '/download', payload);
+}
+
+/**
+ * The route this browser sends downloads on. `null` means "whatever KestremDM's
+ * Settings say", which is the default and the only value that follows the app's
+ * own configuration — the other two override it for everything sent from here.
+ */
+async function routeForDownloads() {
+  const { routeMode, routeUrl } = await chrome.storage.local.get({
+    routeMode: 'settings',
+    routeUrl: '',
+  });
+  if (routeMode === 'direct') return 'direct';
+  if (routeMode === 'custom') {
+    const url = String(routeUrl || '').trim();
+    return url || null;
   }
+  return null;
 }
 
 async function sendToKestrem({ url, filename, referer, stream }) {
@@ -86,7 +116,11 @@ async function sendToKestrem({ url, filename, referer, stream }) {
     userAgent: navigator.userAgent,
     referer: referer || undefined,
     segments: cfg.segments,
-    stream: Boolean(stream),
+    // Page-first hosts are pages, not files: fetching the URL would hand us the HTML.
+    // Deciding here means the popup's "send this tab" and the overlay agree without
+    // either caller having to know the host list.
+    stream: Boolean(stream) || isPageFirst(url),
+    proxy: (await routeForDownloads()) || undefined,
   };
   let resp = await postDownload(cfg, payload);
 
@@ -99,15 +133,12 @@ async function sendToKestrem({ url, filename, referer, stream }) {
     }
   }
 
-  if (!resp.ok) {
-    const text = await resp.text();
-    let msg = text;
-    try {
-      msg = JSON.parse(text).error || text;
-    } catch {}
-    throw new Error(msg || `HTTP ${resp.status}`);
+  if (resp.status >= 400) {
+    const parsed = resp.body;
+    const msg = (parsed && typeof parsed === 'object' && parsed.error) || `HTTP ${resp.status}`;
+    throw new Error(msg);
   }
-  return resp.json();
+  return resp.body;
 }
 
 // Pair as soon as the extension is installed or the browser starts.
@@ -127,10 +158,22 @@ chrome.runtime.onStartup.addListener(() => {
 // ---------------------------------------------------------------------------
 
 // Sites yt-dlp extracts best from the page URL itself (best quality, audio merged, real title).
+// Every site here is on the list because yt-dlp has a named extractor for it; a
+// page URL from these hosts is handed to yt-dlp instead of being fetched as a file.
 const PAGE_FIRST_HOSTS = [
+  // Video, long form
   'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'vimeo.com', 'twitch.tv',
-  'dailymotion.com', 'tiktok.com', 'twitter.com', 'x.com', 'instagram.com',
-  'facebook.com', 'reddit.com', 'soundcloud.com', 'bilibili.com', 'streamable.com',
+  'dailymotion.com', 'streamable.com', 'rumble.com', 'odysee.com', 'bitchute.com',
+  'kick.com', 'nicovideo.jp', 'youku.com', 'iqiyi.com', 'v.qq.com', 'ixigua.com',
+  'bilibili.com', 'b23.tv', 'acfun.cn',
+  // Short form / social
+  'tiktok.com', 'douyin.com', 'iesdouyin.com', 'kuaishou.com', 'twitter.com', 'x.com',
+  'threads.net', 'threads.com', 'instagram.com', 'facebook.com', 'fb.watch',
+  'reddit.com', 'redd.it', 'tumblr.com', 'pinterest.com', 'snapchat.com',
+  'linkedin.com', 'vk.com', 'ok.ru', 'weibo.com', 't.me', 'telegram.me',
+  'xiaohongshu.com', 'xhslink.com', 'zhihu.com',
+  // Audio
+  'soundcloud.com', 'bandcamp.com', 'mixcloud.com', 'audiomack.com',
 ];
 // CDN hosts whose raw media URLs are useless on their own (split audio/video, expiring ranges).
 const IGNORED_MEDIA_HOSTS = ['googlevideo.com', 'fbcdn.net', 'cdninstagram.com'];
@@ -390,8 +433,8 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   try {
     // Verify KestremDM is running before cancelling Chrome's download
-    const health = await fetch(`${bridgeBase(cfg)}/health`);
-    if (!health.ok) return;
+    const health = await bridgeCall('GET', '/health');
+    if (health.status !== 200) return;
 
     const filename = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
     await sendToKestrem({ url, filename, referer: item.referrer });
@@ -422,7 +465,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const cfg = await getConfig();
           let running = false;
           try {
-            running = (await fetch(`${bridgeBase(cfg)}/health`)).ok;
+            running = (await bridgeCall('GET', '/health')).status === 200;
           } catch {}
           return { paired: Boolean(cfg.bridgeToken), pairedVia: cfg.pairedVia, port: cfg.bridgePort, running };
         })(),
