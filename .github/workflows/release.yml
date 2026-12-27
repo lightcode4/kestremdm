@@ -436,6 +436,9 @@ jobs:
             }
             "$($f.Name), $hash, $signed" | Tee-Object -Append -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/checksums-windows.csv"
           }
+          # signtool leaves 1 behind for an unsigned file, and a pwsh step ends with
+          # the last exit code it saw. Unsigned is recorded above, not a failure.
+          exit 0
 
       - name: Upload checksums
         uses: actions/upload-artifact@v4
