@@ -141,6 +141,25 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }} ${{ steps.winsign.outputs.flag }} ${{ steps.macsign.outputs.flag }}
 
+      # tauri skips the Finder scripting that lays out its disk image when CI=true,
+      # so its .dmg opens as a bare folder. Repack the same app with our window
+      # (packaging/dmg) under the same name, and on a tag swap the draft's asset.
+      # With a real certificate the image tauri made was signed and stapled; this
+      # one is not, so keep tauri's then.
+      - name: Give the disk image its window
+        if: matrix.platform == 'macos-latest' && vars.APPLE_SIGNING != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          dmg=$(find target app/src-tauri/target -path '*/bundle/dmg/*.dmg' 2>/dev/null | head -1 || true)
+          [ -n "$dmg" ] || { echo '::error::tauri produced no .dmg'; exit 1; }
+          tools/dmg.sh "$(dirname "$dmg")/../macos/KestremDM.app" "$dmg"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber
+          fi
+
       # A bundle whose seal does not validate is what makes macOS say the app
       # "is damaged" instead of offering the right-click Open path, so this one
       # is a gate. spctl and stapler are recorded as evidence, not gates: while

@@ -78,5 +78,18 @@ if [ "${SKIP_SIDECARS:-0}" != "1" ]; then
   tools/fetch-sidecars.sh
 fi
 
-cd app
-exec npx tauri build --bundles "$bundles" $target_args
+# tauri builds the app; the disk image is ours (tools/dmg.sh), so its window has
+# the picture in packaging/dmg on every machine.
+want_dmg=0
+case ",$bundles," in *,dmg,*) want_dmg=1 ;; esac
+rest=$(printf '%s' "$bundles" | tr ',' '\n' | grep -vx -e dmg -e app | tr '\n' ',' || true)
+( cd app && npx tauri build --bundles "${rest}app" $target_args )
+[ "$want_dmg" -eq 1 ] || exit 0
+
+version=$(node -p 'require("./app/src-tauri/tauri.conf.json").version')
+case "${target:-$(uname -m)}" in
+  x86_64*) arch=x64 ;;
+  *) arch=aarch64 ;;
+esac
+bundle="target/${target:+$target/}release/bundle"
+tools/dmg.sh "$bundle/macos/KestremDM.app" "$bundle/dmg/KestremDM_${version}_${arch}.dmg"
