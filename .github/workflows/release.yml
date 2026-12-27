@@ -418,8 +418,9 @@ jobs:
       - name: Record artifact checksums
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Path app/src-tauri/target/release/bundle -Recurse -Include *.exe, *.msi -ErrorAction SilentlyContinue
-          if (-not $files) { Write-Host 'No Windows bundles found.'; exit 0 }
+          # The cargo target is at the repository root, as in the linux job.
+          $files = Get-ChildItem -Path target/release/bundle -Recurse -Include *.exe, *.msi -ErrorAction SilentlyContinue
+          if (-not $files) { Write-Host '::warning::No Windows bundles found, so no checksums.'; exit 0 }
           "Artifact, SHA256, Signature" | Out-File -FilePath "$env:GITHUB_WORKSPACE/app/src-tauri/checksums-windows.csv" -Encoding utf8
           $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory |
             Sort-Object Name -Descending |
