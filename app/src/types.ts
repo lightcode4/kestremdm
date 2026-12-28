@@ -92,6 +92,27 @@ export interface UpdateCheckResult {
   releaseUrl: string;
 }
 
+/**
+ * What "system" resolved to. Read from the OS when Settings opens: `url` is what
+ * will be used, `pac` is a setting we can see but cannot execute.
+ */
+export interface DetectedProxy {
+  url: string | null;
+  bypass: string | null;
+  pac: string | null;
+  /** Where the answer came from, e.g. "macOS network settings". */
+  source: string;
+}
+
+export interface DiskUsage {
+  /** Bytes the volume will still accept. */
+  free: number;
+  /** Bytes the volume holds in total. */
+  total: number;
+  /** The folder the numbers describe (the download root or a rule's destination). */
+  path: string;
+}
+
 export interface QueueConfig {
   maxConcurrentDownloads: number;
   maxPerHost: number;
@@ -100,6 +121,8 @@ export interface QueueConfig {
 }
 
 export interface DownloadTask {
+  /** This download's own route: absent = Settings, "direct" = no proxy at all. */
+  proxy?: string | null;
   id: string;
   url: string;
   mirrors: string[];
@@ -143,8 +166,33 @@ export interface StreamProbeResult {
 
 export interface SidecarStatus {
   ytDlpAvailable: boolean;
+  ytDlpPath?: string | null;
   ffmpegAvailable: boolean;
+  ffmpegPath?: string | null;
   torrentBackend: string | null;
+}
+
+/** One decision the throughput probe made on a host. `from` and `to` are
+ * connection counts; `engage` is the probe starting, `keep` the smaller pool
+ * winning, `revert` the larger pool winning. */
+export interface ProbeEventView {
+  kind: "engage" | "keep" | "revert";
+  from: number;
+  to: number;
+  bwBps: number;
+}
+
+/** What the throughput probe is doing on a host: it halves the socket count for
+ * 700 ms and keeps the smaller pool when the rate holds. */
+export interface ProbeView {
+  phase: "warm" | "baseline" | "probing" | "trusted";
+  yieldCap: number;
+  probes: number;
+  ceiling: number;
+  max: number;
+  bwBps: number;
+  /** Newest last, at most four. */
+  history: ProbeEventView[];
 }
 
 /** How many sockets the engine will open to one host right now, and how many are
@@ -152,6 +200,7 @@ export interface SidecarStatus {
 export interface HostBudgetView {
   limit: number;
   inFlight: number;
+  probe?: ProbeView;
 }
 
 export interface TelemetrySnapshot {
@@ -168,6 +217,14 @@ export interface TelemetrySnapshot {
   bridgeError: string | null;
   /** Saved settings could not be loaded at startup; the engine is on defaults. */
   settingsError?: string | null;
+  /** Stop Queue: queued downloads wait until released. Running ones carry on. */
+  queueHeld?: boolean;
+  /** null/"system" = follow the OS; otherwise the proxy URL every request uses. */
+  proxy?: string | null;
+  /** Browser yt-dlp borrows cookies from, or null for none. */
+  streamCookieBrowser?: string | null;
+  /** Playlist URLs mean the whole list. */
+  streamPlaylist?: boolean;
   bridgeToken: string;
   sidecars: SidecarStatus;
   queueConfig: QueueConfig;
@@ -176,4 +233,16 @@ export interface TelemetrySnapshot {
   downloads: DownloadTask[];
   diagnoses: Record<string, Diagnosis>;
   hostBudgets?: Record<string, HostBudgetView>;
+}
+
+/** Result of one real request through a route (`test_route`). */
+export interface RouteTest {
+  /** What the route resolved to; `system` has already been read from the OS. */
+  via: string;
+  /** The host that was contacted, so it is clear who saw the request. */
+  target: string;
+  ok: boolean;
+  status: number | null;
+  ms: number;
+  error: string | null;
 }

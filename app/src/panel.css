@@ -1,0 +1,264 @@
+/* The macOS menu bar drop-down. The window is transparent and larger than the card: the card's
+   shadow and the curve into the menu bar are drawn here. 340, 28 and 9 px are also in
+   src-tauri/src/panel.rs. Colours are the main view's tokens, which
+   are the icon's two. */
+
+html,
+body {
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  cursor: default;
+}
+
+.pn {
+  position: relative;
+  display: block;
+  height: auto;
+  width: 340px;
+  margin: 0 28px;
+  padding-top: 9px;
+  background: transparent;
+  --pn-ease: cubic-bezier(0.2, 0.9, 0.25, 1);
+}
+
+.pn-card {
+  position: relative;
+  border: 1px solid var(--pu-line-2);
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
+  background: var(--pu-bg-2);
+  box-shadow: 0 10px 22px -6px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+
+/* Along the top the two colours sit as in the icon, wing left and bolt right, and meet at the
+   peak of the curve. */
+.pn-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 -1px auto;
+  height: 1.5px;
+  background: linear-gradient(90deg, var(--pu-acc) var(--x), var(--pu-bolt) var(--x));
+}
+
+/* ---------- the curve ---------- */
+
+.pn-curve {
+  position: absolute;
+  top: 0;
+  left: calc(var(--x) - 38px);
+  transform-origin: 50% 100%;
+}
+.pn-curve-fill {
+  fill: var(--pu-bg-2);
+}
+.pn-curve-line {
+  fill: none;
+  stroke: var(--pu-acc);
+  stroke-width: 1.5;
+}
+.pn-curve-line--bolt {
+  stroke: var(--pu-bolt);
+}
+
+/* Opening: the card rolls down from the menu bar, then the curve reaches up to the icon. */
+.pn:not([data-open]) :is(.pn-card, .pn-curve) {
+  opacity: 0;
+}
+.pn[data-open] .pn-card {
+  animation: pn-roll 240ms var(--pn-ease) both;
+}
+.pn[data-open] .pn-curve {
+  animation: pn-rise 320ms 40ms cubic-bezier(0.3, 1.5, 0.5, 1) both;
+}
+@keyframes pn-roll {
+  from { clip-path: inset(0 -28px 100% -28px); }
+  to { clip-path: inset(0 -28px -28px -28px); }
+}
+@keyframes pn-rise {
+  from { transform: scaleY(0); }
+  to { transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pn[data-open] :is(.pn-card, .pn-curve) {
+    animation: none;
+  }
+}
+
+/* ---------- contents ---------- */
+
+.pn small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--pu-text-2);
+}
+
+.pn-head {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  padding: 14px 10px 12px 16px;
+}
+.pn-head p {
+  margin: 0;
+  grid-column: 1;
+}
+.pn-head .pn-btn {
+  grid-area: 1 / 2 / span 2;
+}
+.pn-speed {
+  font: 600 26px/1.1 var(--sans);
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--pu-text-2);
+}
+.pn-speed[data-live] {
+  color: var(--pu-acc-ink);
+}
+.pn-speed small {
+  margin-left: 5px;
+  letter-spacing: 0;
+}
+.pn-sum {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--pu-text-2);
+}
+
+.pn .pn-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--pu-r-md);
+  background: transparent;
+  font-size: 12px;
+  color: var(--pu-text-2);
+}
+.pn .pn-btn:hover {
+  background: var(--pu-select);
+  color: var(--pu-text);
+}
+
+.pn-add {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  padding: 0 6px 0 16px;
+  border-block: 1px solid var(--pu-line);
+}
+.pn-add input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--pu-text);
+  font: inherit;
+  user-select: text;
+  caret-color: var(--pu-bolt);
+}
+/* The row's own wash shows the focus. */
+.pn .pn-add input:focus-visible {
+  outline: 0;
+}
+.pn-add:focus-within {
+  background: var(--pu-select);
+}
+.pn-add input::placeholder {
+  color: var(--pu-text-2);
+}
+.pn-add button {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--pu-r-md);
+  background: var(--pu-action);
+  color: var(--pu-action-fg);
+  font-size: 12px;
+  font-weight: 500;
+}
+.pn-err {
+  margin: 0;
+  padding: 8px 16px;
+  font-size: 12px;
+  color: var(--pu-bad);
+  overflow-wrap: anywhere;
+}
+
+.pn-list {
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  border-bottom: 1px solid var(--pu-line);
+}
+/* .pu-row only lends the ribbon its paused and failed colours; the layout is this one. */
+.pn .pn-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0 6px;
+  min-height: 0;
+  padding: 7px 8px 9px 16px;
+  border: 0;
+  animation: none;
+  cursor: default;
+}
+.pn-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pn-state {
+  grid-column: 2;
+  font-size: 12px;
+  color: var(--pu-text-2);
+  font-variant-numeric: tabular-nums;
+}
+.pn-row:not(:has(.pn-btn)) .pn-state {
+  grid-column: 2 / -1;
+  margin-right: 8px;
+  line-height: 24px;
+}
+.pn-state[data-tone='bad'] {
+  color: var(--pu-bad);
+}
+.pn-row .pn-btn {
+  grid-column: 3;
+  min-width: 58px;
+}
+.pn-row .pu-ribbon {
+  grid-column: 1 / -1;
+  margin: 3px 8px 0 0;
+}
+
+.pn-call {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--pu-line);
+}
+.pn-call small {
+  display: block;
+}
+
+.pn-foot {
+  display: flex;
+  justify-content: space-between;
+  padding: 5px 8px;
+}
+.pn-foot button {
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--pu-r-md);
+  background: transparent;
+}
+.pn-foot button:hover {
+  background: var(--pu-select);
+}
+.pn-foot small {
+  margin-left: 8px;
+}

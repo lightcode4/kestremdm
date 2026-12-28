@@ -12,11 +12,13 @@ serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
+bytes.workspace = true
 hex.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 url.workspace = true
 futures-util.workspace = true
+fs2 = "0.4"
 tracing.workspace = true
 dirs.workspace = true
 

@@ -40,7 +40,8 @@ def make_block(seed: int = 20261210) -> bytes:
 
 class Origin:
     def __init__(self, size_bytes: int, per_conn_rate: int, latency_ms: int, straggler: bool,
-                 shared_rate: int = 0, penalty: float = 0.0):
+                 shared_rate: int = 0, penalty: float = 0.0, cutoff_bytes: int = 0,
+                 cutoff_secs: float = 0.0, cutoff_forever: bool = False):
         self.size_bytes = size_bytes
         self.per_conn_rate = per_conn_rate
         self.latency_ms = latency_ms
@@ -53,6 +54,15 @@ class Origin:
         # shared_rate / (1 + penalty * (n - 1)) and every connection splits it.
         self.shared_rate = shared_rate
         self.penalty = penalty
+        # A host that serves at full speed and then stops answering altogether.
+        # Measured on proof.ovh.net: sixteen sockets moved 12.2 MiB/s for eight
+        # seconds, then the address was ignored — no reset, no 5xx, no bytes —
+        # and the transfer died at 18.75%. This is the shape that hangs a client
+        # with no read timeout, so it is worth having on the bench.
+        self.cutoff_bytes = cutoff_bytes
+        self.cutoff_secs = cutoff_secs
+        self.cutoff_forever = cutoff_forever
+        self.silent_until = None
         self.straggler_slots = 4
         self.block = make_block()
         # Materialise the payload once. Slicing a prebuilt buffer keeps the
@@ -103,6 +113,27 @@ class Origin:
         if self.straggler and index < self.straggler_slots:
             return max(1, self.per_conn_rate // 8)
         return self.per_conn_rate
+
+    def gate(self) -> bool:
+        """Stall here if the address is in its silent window.
+
+        Returns True when the connection was held off, so callers can tell a
+        stall from an ordinary byte.
+        """
+        if not self.cutoff_bytes:
+            return False
+        with self.lock:
+            now = time.time()
+            if self.bytes_served < self.cutoff_bytes:
+                return False
+            if self.silent_until is None:
+                self.silent_until = float("inf") if self.cutoff_forever else now + self.cutoff_secs
+            until = self.silent_until
+        remaining = until - time.time()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.25, remaining))
+        return True
 
     def slice_at(self, offset: int, length: int) -> memoryview:
         return self.view[offset:offset + length]
@@ -181,6 +212,10 @@ def make_handler(origin: Origin):
             if self.path.startswith("/__reset"):
                 with origin.lock:
                     origin.bytes_served = 0
+                    # The silence window is part of the server's state: a second
+                    # tool measured against a window the first one already spent
+                    # would be measuring something else.
+                    origin.silent_until = None
                     origin.connections = 0
                     origin.range_requests = 0
                     origin.recent_ranges = []
@@ -273,6 +308,8 @@ def make_handler(origin: Origin):
             started = time.perf_counter()
             try:
                 while sent < length:
+                    if origin.gate():
+                        continue
                     take = min(CHUNK, length - sent)
                     # sendall on a memoryview: no Python-level copy per chunk,
                     # which is what keeps the origin from becoming the ceiling.
@@ -316,13 +353,21 @@ def main():
                     help="MiB/s for the whole address, split across open connections; 0 = per-connection only")
     ap.add_argument("--penalty", type=float, default=0.0,
                     help="how much the aggregate shrinks per extra connection (0.2 = -17%% at 16 open)")
+    ap.add_argument("--cutoff-after-mb", type=float, default=0.0,
+                    help="go silent once this many MB have been served")
+    ap.add_argument("--cutoff-secs", type=float, default=20.0,
+                    help="how long the silence lasts before service resumes")
+    ap.add_argument("--cutoff-forever", action="store_true",
+                    help="never answer again (the hostile-permanent case)")
     ap.add_argument("--max-conns", type=int, default=0,
                     help="concurrent connection ceiling per client, like a CDN's per-IP limit; 0 = unlimited")
     args = ap.parse_args()
 
     size_bytes = int(args.size_mb * (1 << 20))
     origin = Origin(size_bytes, int(args.per_conn_rate * (1 << 20)), args.latency_ms, args.straggler,
-                    shared_rate=int(args.shared_rate * (1 << 20)), penalty=args.penalty)
+                    shared_rate=int(args.shared_rate * (1 << 20)), penalty=args.penalty,
+                    cutoff_bytes=int(args.cutoff_after_mb * (1 << 20)),
+                    cutoff_secs=args.cutoff_secs, cutoff_forever=args.cutoff_forever)
     origin.keep_alive = not args.close
     origin.ranges_enabled = not args.no_range
     origin.max_conns = args.max_conns

@@ -294,6 +294,7 @@ mod tests {
             disk_ms: disk,
             throttle_ms: throttle,
             slow_ms: 0,
+            claimed_bytes: 0,
         }
     }
 
@@ -326,6 +327,7 @@ mod tests {
             headers: Default::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            proxy: None,
         }
     }
 

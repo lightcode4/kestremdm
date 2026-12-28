@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "vendor/yt-dlp.exe": "sidecars/yt-dlp.exe",
+      "vendor/ffmpeg.exe": "sidecars/ffmpeg.exe",
+      "vendor/ffprobe.exe": "sidecars/ffprobe.exe"
+    }
+  }
+}

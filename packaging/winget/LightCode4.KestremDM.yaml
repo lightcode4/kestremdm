@@ -6,10 +6,11 @@ PublisherUrl: https://github.com/lightcode4
 PackageName: KestremDM
 PackageUrl: https://lightcode4.github.io/kestremdm/
 License: MIT
-ShortDescription: Cross-platform Telemetry Pro Internet Download Manager built in Rust and Tauri v2.
+ShortDescription: Cross-platform download manager with segmented, resumable, verified transfers (Rust + Tauri v2).
 Installers:
   - Architecture: x64
     InstallerType: msi
     InstallerUrl: https://github.com/lightcode4/kestremdm/releases/download/v0.3.0/KestremDM_0.3.0_x64_en-US.msi
+    InstallerSha256: 82260bd2cc2649b801a3d4c357472d3a41c6a0df77a82e8aee8746c6a5ba89d1
 ManifestType: singleton
 ManifestVersion: 1.6.0

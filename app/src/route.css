@@ -1,0 +1,258 @@
+/* Per-download route, in the list itself.
+
+   Kept in its own file so the row can gain a control without reaching into
+   precision.css — that file is where the type scale and the rhythm live, and it
+   is edited far more often than this menu changes. Everything here is scoped to
+   .pu-route* and inherits the theme variables, so light and dark both work. */
+
+.pu-routewrap {
+  position: relative;
+  display: flex;
+}
+
+/* A download carrying its own route is the exception, so its button stays lit
+   even when the row is not hovered — otherwise the one row that behaves
+   differently looks exactly like every other one. */
+.pu-routewrap button[data-custom] {
+  color: var(--pu-text);
+}
+
+/* A row with its menu open has to outrank the rows below it, or the menu is
+   only painted on top while its clicks land on the next row. */
+.pu-row[data-menu] {
+  z-index: 30;
+}
+
+.pu-routemenu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: 236px;
+  padding: 6px;
+  border: 1px solid var(--pu-line-2);
+  border-radius: var(--pu-r-lg);
+  background: var(--pu-bg-2);
+  box-shadow: var(--pu-shadow), 0 18px 40px -18px rgba(0, 0, 0, 0.55);
+  text-align: left;
+  /* The row itself is a click target; nothing in here may bubble to it. */
+  cursor: default;
+}
+
+.pu-routemenu[data-flip] {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.pu-routemenu-head {
+  padding: 6px 8px 4px;
+  color: var(--pu-text-3);
+  font-size: 11px;
+  letter-spacing: 0;
+}
+
+.pu-routemenu > button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pu-text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+}
+
+.pu-routemenu > button:hover:not(:disabled) {
+  background: var(--pu-select);
+}
+
+.pu-routemenu > button:disabled {
+  color: var(--pu-text-3);
+  cursor: not-allowed;
+}
+
+.pu-routemenu > button b {
+  color: var(--pu-text-2);
+  font-weight: 400;
+}
+
+.pu-routemenu-custom {
+  display: flex;
+  gap: 4px;
+  padding: 4px 2px 2px;
+}
+
+.pu-routemenu-custom input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-md);
+  background: var(--pu-bg);
+  color: var(--pu-text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.pu-routemenu-custom input:focus {
+  outline: none;
+  border-color: var(--pu-line-2);
+  background: var(--pu-raised);
+}
+
+.pu-routemenu-custom button {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-md);
+  background: transparent;
+  color: var(--pu-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.pu-routemenu-custom button:hover:not(:disabled) {
+  background: var(--pu-select);
+}
+
+.pu-routemenu-custom button:disabled {
+  color: var(--pu-text-3);
+}
+
+.pu-routemenu-note {
+  margin: 4px 4px 2px;
+  color: var(--pu-text-3);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+/* Route test, in Settings: one button beside the address, one line of answer.
+
+   The point of the line is to be readable at a glance — "Works" or "Failed",
+   then the numbers. It only exists after a test, and disappears the moment the
+   address changes, because a result that belongs to the previous value is worse
+   than no result. */
+
+.st-proxy-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.st-proxy-row .st-cap {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The cap field right-aligns its number because "MB/s" sits at the end of it.
+   A proxy address is text and reads from the left. */
+.st-proxy-row .st-cap input {
+  text-align: left;
+}
+
+.st-route-test {
+  flex: none;
+  min-width: 58px;
+  padding: 0 12px;
+  border: 1px solid var(--pu-line-2);
+  border-radius: var(--pu-r-md);
+  background: transparent;
+  color: var(--pu-text);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.st-route-test:hover:not(:disabled) {
+  background: var(--pu-select);
+}
+
+.st-route-test:disabled {
+  color: var(--pu-text-3);
+}
+
+.st-route-result {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--pu-text-2);
+}
+
+.st-route-result b {
+  font-weight: 500;
+  color: var(--pu-text);
+}
+
+/* A failure is the one thing here that must not look like ordinary text. */
+.st-route-result:not([data-ok]) b {
+  color: var(--pu-bad);
+}
+
+.st-route-where {
+  color: var(--pu-text-3);
+}
+
+/* "Test this route" in the row menu.
+
+   It sits below a hairline, because it is a different kind of thing from the
+   three radio choices above it: they change where the download goes, this one
+   only asks whether that place answers. It stays enabled while a transfer runs
+   — a test does not touch the task, and the moment you most want an answer is
+   when something is stuck. */
+
+.pu-routemenu-test {
+  margin-top: 4px;
+  padding: 6px 2px 2px;
+  border-top: 1px solid var(--pu-line-2);
+}
+
+.pu-routemenu .pu-routemenu-testbtn {
+  display: block;
+  width: 100%;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: var(--pu-r-md);
+  background: transparent;
+  color: var(--pu-text-2);
+  font: inherit;
+  font-size: 12px;
+}
+
+.pu-routemenu-testbtn:hover:not(:disabled) {
+  background: var(--pu-select);
+  color: var(--pu-text);
+}
+
+.pu-routemenu-testbtn:disabled {
+  color: var(--pu-text-3);
+  cursor: default;
+}
+
+.pu-routetest {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--pu-text-2);
+  /* Long error chains are the norm; wrapping is better than a wider menu. */
+  overflow-wrap: anywhere;
+}
+
+.pu-routetest:not([data-ok]) {
+  color: var(--pu-bad);
+}
+
+.pu-routetest-where {
+  color: var(--pu-text-3);
+}
+
+.pu-routetest:not([data-ok]) .pu-routetest-where {
+  color: var(--pu-text-2);
+}

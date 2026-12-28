@@ -10,6 +10,9 @@ const pairBadge = document.getElementById('pairBadge');
 const pairHint = document.getElementById('pairHint');
 const pairBtn = document.getElementById('pairBtn');
 const manualPair = document.getElementById('manualPair');
+const routeMode = document.getElementById('routeMode');
+const routeUrl = document.getElementById('routeUrl');
+const routeHint = document.getElementById('routeHint');
 
 let activeTabId = null;
 
@@ -139,9 +142,15 @@ async function refreshPairing() {
 async function refreshStatus() {
   const { bridgePort } = await chrome.storage.local.get({ bridgePort: 9420 });
   try {
-    const resp = await fetch(`http://127.0.0.1:${bridgePort}/health`);
-    if (!resp.ok) throw new Error();
-    const data = await resp.json();
+    // Through the native host: Chrome refuses a direct fetch from an extension page to
+    // 127.0.0.1 (Local Network Access, "unknown address space").
+    const res = await chrome.runtime.sendNativeMessage('dev.kestremdm.host', {
+      type: 'bridge',
+      method: 'GET',
+      path: '/health',
+    });
+    if (!res?.ok || res.status !== 200) throw new Error(res?.error || 'offline');
+    const data = res.body || {};
     const mb = (data.totalSpeedBps / (1024 * 1024)).toFixed(1);
     statusBadge.textContent = `ONLINE · ${mb} MB/s`;
     statusBadge.className = 'badge ok';
@@ -151,10 +160,59 @@ async function refreshStatus() {
   }
 }
 
+/**
+ * Same rule the engine enforces, so a value that cannot be used is refused here
+ * rather than silently dropped and reported as a failed download later.
+ */
+const ROUTE_RE = /^(https?:\/\/|socks5h?:\/\/|socks4:\/\/)/i;
+
+function paintRoute() {
+  const custom = routeMode.value === 'custom';
+  routeUrl.style.display = custom ? 'block' : 'none';
+  const value = routeUrl.value.trim();
+  if (!custom) {
+    routeHint.textContent =
+      routeMode.value === 'direct'
+        ? 'These downloads ignore KestremDM\'s proxy, even when one is set.'
+        : 'Follows whatever KestremDM has in Settings.';
+    routeUrl.removeAttribute('aria-invalid');
+    return;
+  }
+  if (!value) {
+    routeHint.textContent = 'Needs a full address, e.g. socks5h://host:1080';
+  } else if (!ROUTE_RE.test(value)) {
+    routeHint.textContent = 'That is not a proxy address — use http://, socks5:// or socks5h://';
+    routeUrl.setAttribute('aria-invalid', 'true');
+  } else {
+    routeHint.textContent = 'Every download sent from this browser goes through it.';
+    routeUrl.removeAttribute('aria-invalid');
+  }
+}
+
+async function loadRoute() {
+  const cfg = await chrome.storage.local.get({ routeMode: 'settings', routeUrl: '' });
+  routeMode.value = cfg.routeMode;
+  routeUrl.value = cfg.routeUrl;
+  paintRoute();
+}
+
+routeMode.addEventListener('change', () => {
+  chrome.storage.local.set({ routeMode: routeMode.value });
+  paintRoute();
+});
+
+// Saved on blur rather than on every keystroke: a half-typed URL should not be
+// what the next download uses.
+routeUrl.addEventListener('blur', () => {
+  chrome.storage.local.set({ routeUrl: routeUrl.value.trim() });
+  paintRoute();
+});
+
 async function init() {
   const cfg = await chrome.storage.local.get({ interceptEnabled: true, overlayEnabled: true });
   interceptToggle.checked = cfg.interceptEnabled;
   overlayToggle.checked = cfg.overlayEnabled;
+  loadRoute();
 
   loadMedia();
   await refreshPairing();
