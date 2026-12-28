@@ -281,6 +281,7 @@ function snapshot(wander = 1): TelemetrySnapshot {
 
 export function installMockBridge() {
   const callbacks = new Map<number, (payload: unknown) => void>();
+  const telemetry = new Set<number>();
   let nextId = 1;
   let tick = 0;
 
@@ -301,7 +302,7 @@ export function installMockBridge() {
     // A little wander so the sparkline has a shape instead of a straight edge.
     const wander = 1 + Math.sin(tick / 6) * 0.15 + Math.sin(tick / 2.3) * 0.06;
     const snap = snapshot(wander);
-    callbacks.forEach((cb) => cb({ event: 'telemetry:update', id: 0, payload: snap }));
+    telemetry.forEach((id) => callbacks.get(id)?.({ event: 'telemetry:update', id: 0, payload: snap }));
     return snap;
   };
 
@@ -315,6 +316,11 @@ export function installMockBridge() {
     async invoke(cmd: string, args?: Record<string, unknown>) {
       if (cmd === 'get_snapshot') return snapshot();
       if (cmd === 'plugin:event|listen') {
+        const handler = Number(args?.handler);
+        // The menu bar drop-down (panel.html?mock=1) is shown open, its curve in the middle.
+        if (args?.event === 'panel:open') setTimeout(() => callbacks.get(handler)?.({ event: 'panel:open', id: 0, payload: 170 }), 50);
+        if (args?.event !== 'telemetry:update') return handler;
+        telemetry.add(handler);
         // Prime the sparkline with a full minute of samples before going live.
         for (let i = 0; i < 60; i += 1) step();
         setInterval(step, 700);
@@ -472,4 +478,7 @@ export function installMockBridge() {
   };
 
   (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = internals;
+  (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: (_event: string, id: number) => telemetry.delete(id),
+  };
 }

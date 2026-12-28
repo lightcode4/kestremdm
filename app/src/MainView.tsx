@@ -672,7 +672,7 @@ export default function MainView(p: Props) {
   );
 }
 
-function statusLine(d: DownloadTask, line?: string): { text: string; tone?: 'acc' | 'bad' | 'muted' } {
+export function statusLine(d: DownloadTask, line?: string): { text: string; tone?: 'acc' | 'bad' | 'muted' } {
   switch (d.status) {
     case 'active':
       return { text: formatSpeed(d.speedBps), tone: 'acc' };
@@ -1011,13 +1011,13 @@ function Row(props: {
 /* ---------- the signature: what the engine is actually doing ---------- */
 
 /** A download gets a segment map once it is split across connections and its size is known. */
-function hasRibbon(d: DownloadTask): boolean {
+export function hasRibbon(d: DownloadTask): boolean {
   return d.status !== 'completed' && !!d.totalBytes && d.segments.length > 1;
 }
 
 /** One cell per connection, as wide as its byte range, filling as it lands. Amber marks a
  * connection that split off to take work from a slower one: the engine's lightning. */
-function SegmentRibbon({ task }: { task: DownloadTask }) {
+export function SegmentRibbon({ task }: { task: DownloadTask }) {
   const segs = [...task.segments].sort((a, b) => a.startByte - b.startByte);
   const done = segs.filter((s) => s.completed).length;
   const stolen = segs.filter((s) => s.stolen).length;

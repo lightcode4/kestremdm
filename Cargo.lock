@@ -2074,6 +2074,7 @@ dependencies = [
  "dirs 5.0.1",
  "fs2",
  "kestrem-engine",
+ "objc2",
  "serde",
  "serde_json",
  "tauri",

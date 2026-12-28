@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability for KestremDM main window","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Default capability for the KestremDM main window and its menu bar drop-down","local":true,"windows":["main","panel"],"permissions":["core:default"]}}

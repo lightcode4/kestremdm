@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import MainView, { type Theme } from './MainView';
 import { HourStrip, Segmented, SplitPreview, Stepper, Switch } from './ui';
-import { MIB, formatBytes, formatEta, formatSpeed, progressPct } from './format';
+import { MIB, formatBytes, formatEta, formatSpeed, looksLikeStream, progressPct } from './format';
 import {
   KINDS,
   SORTS,
@@ -34,18 +34,6 @@ import type {
   UpdateCheckResult,
   UrlProbeResult,
 } from './types';
-
-function looksLikeStream(url: string): boolean {
-  const lower = url.toLowerCase();
-  return (
-    lower.includes('youtube.com') ||
-    lower.includes('youtu.be') ||
-    lower.includes('vimeo.com') ||
-    lower.includes('twitch.tv') ||
-    lower.includes('.m3u8') ||
-    lower.includes('.mpd')
-  );
-}
 
 const UNDO_WINDOW_MS = 6000;
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
@@ -463,6 +451,12 @@ export default function App() {
     return () => {
       if (unlisten) unlisten();
     };
+  }, []);
+
+  // The menu bar drop-down hands over links that need a decision first.
+  useEffect(() => {
+    const off = listen<string>('main:add', (e) => openAdd(e.payload));
+    return () => void off.then((fn) => fn());
   }, []);
 
   useEffect(() => {

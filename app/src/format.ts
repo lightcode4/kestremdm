@@ -29,3 +29,16 @@ export function progressPct(task: DownloadTask): number {
   if (!task.totalBytes || task.totalBytes === 0) return 0;
   return Math.min(100, (task.downloadedBytes / task.totalBytes) * 100);
 }
+
+/** Links that go to yt-dlp, so a quality has to be chosen first. */
+export function looksLikeStream(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('youtube.com') ||
+    lower.includes('youtu.be') ||
+    lower.includes('vimeo.com') ||
+    lower.includes('twitch.tv') ||
+    lower.includes('.m3u8') ||
+    lower.includes('.mpd')
+  );
+}

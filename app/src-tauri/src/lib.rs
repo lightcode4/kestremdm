@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod panel;
+
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
@@ -326,6 +329,42 @@ async fn poll_rss_feeds(state: State<'_, AppState>) -> Result<usize, String> {
     Ok(state.engine.poll_rss_feeds().await)
 }
 
+/// Close the menu bar drop-down (Escape, or after it handed over to something else).
+#[tauri::command]
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+fn panel_close(app: tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    panel::close(&app);
+}
+
+#[tauri::command]
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+fn panel_fit(app: tauri::AppHandle, height: f64) {
+    #[cfg(target_os = "macos")]
+    panel::fit(&app, height);
+}
+
+/// Show the main window from the drop-down. With a link, it opens the Add sheet on it:
+/// a video needs its quality chosen, which the drop-down has no room for.
+#[tauri::command]
+fn open_main(app: tauri::AppHandle, add_url: Option<String>) {
+    #[cfg(target_os = "macos")]
+    panel::close(&app);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        if let Some(url) = add_url {
+            let _ = app.emit_to("main", "main:add", url);
+        }
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 /// Bring the main window up the size a download manager is worth: a list you glance at,
 /// not a canvas you live in. Called on first launch and again whenever a second launch
 /// asks the running instance to show itself.
@@ -470,10 +509,14 @@ pub fn run() {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
+                        rect: _rect,
                         ..
                     } = event
                     {
                         let app_handle = tray.app_handle();
+                        #[cfg(target_os = "macos")]
+                        panel::toggle(app_handle, _rect);
+                        #[cfg(not(target_os = "macos"))]
                         if let Some(win) = app_handle.get_webview_window("main") {
                             if win.is_visible().unwrap_or(false) {
                                 let _ = win.hide();
@@ -499,9 +542,11 @@ pub fn run() {
             if let Some(icon) = tray_icon {
                 tray_builder = tray_builder.icon(icon);
             }
-            // A left click on a tray icon means "show me the window", not "open a menu"; the menu
-            // stays on right click. macOS keeps its own convention, where the menu is the click.
-            #[cfg(target_os = "windows")]
+            // A left click on a tray icon means "show me the window" on Windows and "show me the
+            // drop-down" on macOS, not "open a menu"; the menu stays on right click.
+            #[cfg(target_os = "macos")]
+            panel::create(app.handle())?;
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
                 tray_builder = tray_builder.show_menu_on_left_click(false);
             }
@@ -586,7 +631,11 @@ pub fn run() {
             grab_page_links,
             check_update,
             save_rss_feeds,
-            poll_rss_feeds
+            poll_rss_feeds,
+            panel_close,
+            panel_fit,
+            open_main,
+            quit_app
         ])
         .build(tauri::generate_context!())
         .expect("error while building KestremDM")
