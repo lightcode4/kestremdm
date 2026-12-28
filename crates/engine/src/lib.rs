@@ -638,6 +638,8 @@ impl DownloadEngine {
 
     pub fn start_background_loops(&self) {
         self.finish_missing_checksums();
+        #[cfg(target_os = "macos")]
+        stream::warm_up();
         self.spawn_telemetry_and_scheduler_loop();
         self.spawn_auto_call_monitor();
         self.spawn_rss_poller();

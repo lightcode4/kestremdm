@@ -3,6 +3,7 @@
   "bundle": {
     "resources": {
       "vendor/yt-dlp": "sidecars/yt-dlp",
+      "vendor/_internal/": "sidecars/_internal/",
       "vendor/ffmpeg": "sidecars/ffmpeg",
       "vendor/ffprobe": "sidecars/ffprobe"
     }

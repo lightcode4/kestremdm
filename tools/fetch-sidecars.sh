@@ -37,7 +37,7 @@ sha256_of() {
 yuname=$(uname -s)
 case "$yuname" in
   Darwin)
-    yturl=https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos
+    yturl=https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos.zip
     ffbase=${KESTREM_FFMPEG_BASE:-https://github.com/lightcode4/kestremdm/releases/download/sidecars-ffmpeg-lgpl-7.1.1}
     ;;
   Linux)
@@ -77,7 +77,44 @@ present() { # present <path> <floor-bytes>
   [ -f "$1" ] && [ "$(size_of "$1")" -ge "$2" ]
 }
 
-fetch "$yturl" "$vendor/yt-dlp" 20000000
+# macOS takes yt-dlp's unpacked build. The one-file build unpacks itself into a new
+# temporary folder on every launch and macOS scans each copy again: 14.6-19.9 s per
+# launch, against 0.3 s for this one once it has been scanned.
+fetch_ytdlp_macos() {
+  if [ "$force" != "--force" ] && present "$vendor/yt-dlp" 10000000 && present "$vendor/_internal/Python" 10000000; then
+    echo "have    yt-dlp + _internal  $(size_of "$vendor/yt-dlp") B"
+    return 0
+  fi
+  yttmp=$(mktemp -d)
+  echo "fetch   $yturl"
+  if ! curl -fL --retry 3 --progress-bar -o "$yttmp/yt-dlp_macos.zip" "$yturl" ||
+     ! curl -fsSL --retry 3 -o "$yttmp/sums" "${yturl%/*}/SHA2-256SUMS"; then
+    rm -rf "$yttmp"
+    return 1
+  fi
+  want=$(awk '$2 == "yt-dlp_macos.zip" { print $1 }' "$yttmp/sums")
+  got=$(shasum -a 256 "$yttmp/yt-dlp_macos.zip" | awk '{ print $1 }')
+  if [ -z "$want" ] || [ "$want" != "$got" ]; then
+    echo "error   yt-dlp_macos.zip is $got, yt-dlp published ${want:-nothing}" >&2
+    rm -rf "$yttmp"
+    return 1
+  fi
+  unzip -q "$yttmp/yt-dlp_macos.zip" -d "$yttmp/x"
+  # The zip holds the same 16 MB Python library five times; only _internal/Python is loaded.
+  rm -rf "$yttmp/x/_internal/Python.framework"
+  rm -rf "$vendor/_internal" "$vendor/yt-dlp"
+  mv "$yttmp/x/_internal" "$vendor/_internal"
+  mv "$yttmp/x/yt-dlp_macos" "$vendor/yt-dlp"
+  chmod +x "$vendor/yt-dlp"
+  rm -rf "$yttmp"
+  echo "ok      yt-dlp + _internal  sha256 $got"
+}
+
+if [ "$yuname" = "Darwin" ]; then
+  fetch_ytdlp_macos
+else
+  fetch "$yturl" "$vendor/yt-dlp" 20000000
+fi
 
 if [ "$force" = "--force" ] || ! present "$vendor/ffmpeg" 15000000 || ! present "$vendor/ffprobe" 15000000; then
   if [ -n "${KESTREM_FFMPEG_DIR:-}" ] && present "$KESTREM_FFMPEG_DIR/ffmpeg" 15000000; then

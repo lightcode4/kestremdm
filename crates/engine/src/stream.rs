@@ -139,6 +139,23 @@ fn missing_tool(name: &str) -> String {
     )
 }
 
+/// Run the media tool once in the background. macOS scans a program's files the first
+/// time it starts after an install, which took 14 s for yt-dlp; this way nobody waits
+/// for it on their first video.
+#[cfg(target_os = "macos")]
+pub fn warm_up() {
+    let Some(yt_dlp) = find_binary("yt-dlp") else { return };
+    tokio::spawn(async move {
+        let _ = Command::new(yt_dlp)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    });
+}
+
 pub fn detect_sidecars() -> SidecarStatus {
     let yt_dlp = find_binary("yt-dlp");
     let ffmpeg = find_binary("ffmpeg");
