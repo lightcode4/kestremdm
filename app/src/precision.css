@@ -1,6 +1,6 @@
 /* Precision Utility — the main view.
-   Charcoal (or paper) canvas, 1px hairlines, one electric-cyan accent that
-   only ever means "this is moving" or "this has focus". Everything is scoped
+   Charcoal (or paper) canvas, 1px hairlines and the icon's two colours (theme.css):
+   blue means "this is moving", orange is what you press or have switched on. Everything is scoped
    under .pu so the telemetry view keeps its own system. */
 
 .pu {
@@ -14,18 +14,19 @@
   --pu-text: #ebedf0;
   --pu-text-2: #9198a3; /* 6.6:1 on bg */
   --pu-text-3: #5d636d; /* 3.2:1 — labels, status words, secondary figures */
-  --pu-acc: #1fd6f2;
-  --pu-acc-ink: #1fd6f2;
-  --pu-acc-soft: rgba(31, 214, 242, 0.14);
+  --pu-acc: var(--brand-wing);
+  --pu-acc-ink: var(--brand-wing);
+  --pu-acc-soft: color-mix(in srgb, var(--brand-wing) 14%, transparent);
   --pu-acc-glow: transparent;
-  /* focus + the one filled action; the accent is state only (live, progress) */
+  /* the filled action is the icon's bolt; the wing is state only (live, progress) */
   --pu-focus: #ebedf0;
   --pu-focus-ring: rgba(255, 255, 255, 0.14);
-  --pu-action: #ebedf0;
-  --pu-action-fg: #0b0c0f;
+  --pu-action: var(--brand-bolt);
+  --pu-action-fg: var(--brand-on-bolt);
   --pu-bad: #ff6b6b;
-  /* the icon's lightning bolt: used only where a fast connection took over work */
-  --pu-bolt: #f5a524;
+  /* also where a fast connection took over work */
+  --pu-bolt: var(--brand-bolt);
+  --pu-bolt-ink: var(--brand-bolt);
   --pu-track: rgba(255, 255, 255, 0.07);
   --pu-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 8px 24px -12px rgba(0, 0, 0, 0.6);
   --pu-wash: none;
@@ -52,16 +53,17 @@
      step. At #a2a8b1 it measured 2.23:1 on #f6f7f9 — a third weaker than the
      same step in dark (3.24:1) and under the 3:1 floor for 12px text. */
   --pu-text-3: #848a94;
-  --pu-acc: #06b6d4;
-  --pu-acc-ink: #0e7490; /* accent as text needs the darker step: 5.4:1 */
-  --pu-acc-soft: rgba(6, 182, 212, 0.12);
+  --pu-acc: var(--brand-wing);
+  --pu-acc-ink: var(--brand-wing-ink);
+  --pu-acc-soft: color-mix(in srgb, var(--brand-wing) 12%, transparent);
   --pu-acc-glow: transparent;
   --pu-focus: #0e1116;
   --pu-focus-ring: rgba(14, 17, 22, 0.10);
-  --pu-action: #12151a;
-  --pu-action-fg: #ffffff;
+  --pu-action: var(--brand-bolt);
+  --pu-action-fg: var(--brand-on-bolt);
   --pu-bad: #d92d2d;
-  --pu-bolt: #c27803; /* 3.4:1 on white, enough for a mark that is never text */
+  --pu-bolt: var(--brand-bolt);
+  --pu-bolt-ink: var(--brand-bolt-ink);
   --pu-track: rgba(15, 18, 24, 0.08);
   --pu-shadow: 0 1px 2px rgba(15, 18, 24, 0.06);
   --pu-wash: none;
@@ -217,7 +219,7 @@
   background: var(--pu-select);
 }
 .pu-switch[data-on] {
-  color: var(--pu-text);
+  color: var(--pu-bolt-ink);
 }
 /* Add: the one filled control in the bar, so the way in is never hidden */
 .pu-add {
@@ -336,12 +338,11 @@
   flex: 1 1 0;
   min-width: 3px;
   border-radius: 2px;
-  background: var(--pu-text-3);
-  opacity: 0.55;
-  transition: background 120ms, opacity 120ms;
+  background: var(--pu-acc);
+  opacity: 0.45;
+  transition: opacity 120ms;
 }
 .pu-strip i[data-on] {
-  background: var(--pu-text);
   opacity: 1;
 }
 
@@ -612,6 +613,7 @@
   font-weight: 500;
   letter-spacing: 0;
   color: var(--pu-text-3);
+  background: var(--pu-bg); /* sticky: rows scroll under it, not through it */
 }
 .pu-day small {
   font: 500 11px var(--mono);
@@ -735,7 +737,7 @@
 }
 .pu-hover-line {
   fill: none;
-  stroke: var(--pu-acc);
+  stroke: var(--pu-acc-ink);
   stroke-width: 1.5;
   stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
@@ -1231,14 +1233,14 @@
    ========================================================================== */
 
 .pu-layer {
-  --pu-acc: #1fd6f2;
-  --pu-acc-ink: #1fd6f2;
-  --pu-acc-soft: rgba(31, 214, 242, 0.16);
+  --pu-acc: var(--brand-wing);
+  --pu-acc-ink: var(--brand-wing);
+  --pu-acc-soft: color-mix(in srgb, var(--brand-wing) 16%, transparent);
   --pu-on-acc: #031418;
   --pu-focus: #ebedf0;
   --pu-focus-ring: rgba(255, 255, 255, 0.14);
-  --pu-action: #ebedf0;
-  --pu-action-fg: #0b0c0f;
+  --pu-action: var(--brand-bolt);
+  --pu-action-fg: var(--brand-on-bolt);
   --pu-sheet: #131418;
   --pu-well: #0d0e11;
   /* Sheets had no selection step: the palette fell back to --pu-line, and
@@ -1257,14 +1259,14 @@
 }
 
 .pu-layer[data-theme="light"] {
-  --pu-acc: #0891b2;
-  --pu-acc-ink: #0e7490; /* 5.4:1 on white for accent text */
-  --pu-acc-soft: rgba(8, 145, 178, 0.14);
+  --pu-acc: var(--brand-wing);
+  --pu-acc-ink: var(--brand-wing-ink);
+  --pu-acc-soft: color-mix(in srgb, var(--brand-wing) 14%, transparent);
   --pu-on-acc: #ffffff;
   --pu-focus: #0e1116;
   --pu-focus-ring: rgba(14, 17, 22, 0.10);
-  --pu-action: #12151a;
-  --pu-action-fg: #ffffff;
+  --pu-action: var(--brand-bolt);
+  --pu-action-fg: var(--brand-on-bolt);
   --pu-sheet: #ffffff;
   --pu-well: #f6f7f9;
   --pu-select: rgba(15, 18, 24, 0.055);

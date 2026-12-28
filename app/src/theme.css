@@ -1,7 +1,16 @@
 /* KestremDM — visual system.
-   One accent, deep canvas, hairlines instead of boxes inside boxes. */
+   The icon's two colours, deep canvas, hairlines instead of boxes inside boxes. */
 
 :root {
+  /* The icon's two colours, and the only place they are written down. Blue, the wing: what
+     moves (progress, speed, charts). Orange, the bolt: what you press and what is switched on
+     or needs a look. Red is for errors only. The ink steps are the same hues, dark enough to
+     read as text on white. */
+  --brand-wing: #4ab3cd;
+  --brand-bolt: #f49f17;
+  --brand-wing-ink: #1b7489;
+  --brand-bolt-ink: #955a00;
+  --brand-on-bolt: #0b0c0f;
   --ink-0: #07080b;
   --ink-1: #0b0d12;
   --ink-2: #10131a;
@@ -21,12 +30,11 @@
      canvas, under the 3:1 floor the spec sets for secondary ink; #5f6779 reads
      3.43:1 on ink-1 and 3.28:1 on ink-2 and still sits below --text-2 (4.15). */
   --text-3: #5f6779;
-  --acc: #1fd6f2;
-  --acc-2: #4d8dff;
-  --acc-glow: rgba(31, 214, 242, 0.35);
-  --warn: #f5b14c;
+  --acc: var(--brand-wing);
+  --acc-2: color-mix(in oklab, var(--brand-wing) 58%, var(--ink-0)); /* the wing, receding */
+  --warn: var(--brand-bolt);
   --bad: #ff6b81;
-  --good: #57e39b;
+  --good: color-mix(in oklab, var(--brand-wing) 55%, var(--text-0)); /* the wing, paler */
   /* one radius scale, shared with precision.css:
      sm = chips/kbd/icon buttons, md = controls + rows, lg = cards/sheets */
   --r-sm: 4px;
@@ -72,6 +80,22 @@ body {
 
 .k-app[data-theme="light"] {
   color-scheme: light;
+}
+
+/* The mark, see-through, in the middle of the window in both views. It lies over the panes, not
+   under them: the sticky headings are opaque and would cut stripes through it. Clicks pass
+   through, and dialogs, menus and messages sit above it. */
+:is(.pu, .k-app)::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  background: url("/kestrel-mark.png") center / auto min(52vh, 460px) no-repeat;
+  opacity: 0.1;
+}
+:is(.pu, .k-app)[data-theme="light"]::after {
+  opacity: 0.14;
 }
 
 .k-top {
@@ -130,9 +154,9 @@ body {
 }
 
 .k-search:focus-within {
-  border-color: rgba(31, 214, 242, 0.5);
-  background: rgba(31, 214, 242, 0.05);
-  box-shadow: 0 0 0 3px rgba(31, 214, 242, 0.08);
+  border-color: color-mix(in srgb, var(--brand-wing) 50%, transparent);
+  background: color-mix(in srgb, var(--brand-wing) 5%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand-wing) 8%, transparent);
 }
 
 .k-search input {
@@ -204,18 +228,18 @@ body {
 }
 
 .k-btn--accent {
-  color: var(--ink-0);
+  color: var(--brand-on-bolt);
   font-weight: 600;
   font-family: var(--sans);
   font-size: 12px;
   letter-spacing: 0;
   border-color: transparent;
-  background: var(--text-0);
+  background: var(--brand-bolt);
 }
 
 .k-btn--accent:hover {
-  background: var(--text-0);
-  color: var(--ink-0);
+  background: var(--brand-bolt);
+  color: var(--brand-on-bolt);
   filter: brightness(0.94);
 }
 
@@ -510,9 +534,9 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Kind colours: the same tones the status list uses, one per type of file */
+/* Kind colours: tints of the two, one per type of file */
 [data-k="video"] { --k: var(--acc); }
-[data-k="music"] { --k: #a78bfa; }
+[data-k="music"] { --k: color-mix(in oklab, var(--brand-bolt) 50%, var(--text-0)); }
 [data-k="archives"] { --k: var(--warn); }
 [data-k="apps"] { --k: var(--acc-2); }
 [data-k="documents"] { --k: #a9b2c6; }
@@ -532,7 +556,7 @@ body {
   /* One tone. Seven category colours with no legend to read them by was a
      rainbow, not data; the bar says how the library splits, the list says into
      what. The type you filtered to stays solid, the rest recede. */
-  background: var(--text-3);
+  background: var(--brand-wing);
   transition: opacity 0.15s;
 }
 .k-strip span[data-dim] {
@@ -589,9 +613,9 @@ body {
 .k-listbar__chip {
   height: 20px;
   padding: 0 7px;
-  border: 1px solid rgba(31, 214, 242, 0.35);
+  border: 1px solid color-mix(in srgb, var(--brand-wing) 35%, transparent);
   border-radius: var(--r-sm);
-  background: rgba(31, 214, 242, 0.1);
+  background: color-mix(in srgb, var(--brand-wing) 10%, transparent);
   color: var(--acc);
   font: inherit;
   letter-spacing: 0;
@@ -803,7 +827,7 @@ body {
   display: block;
   height: 100%;
   border-radius: 0;
-  background: var(--acc);
+  background: var(--brand-wing);
   transition: width 0.35s ease;
 }
 
@@ -813,7 +837,7 @@ body {
 }
 
 .k-bar__fill[data-s="stolen"] {
-  background: var(--warn);
+  background: var(--brand-bolt);
 }
 
 .k-bar__fill[data-s="retried"] {
@@ -821,7 +845,7 @@ body {
 }
 
 .k-bar[data-live="true"] .k-bar__fill[data-s="live"] {
-  background: var(--acc);
+  background: var(--brand-wing);
 }
 
 @keyframes sheen {
@@ -931,7 +955,7 @@ body {
 }
 
 .k-card--warn {
-  border-color: rgba(245, 177, 76, 0.35);
+  border-color: color-mix(in srgb, var(--brand-bolt) 35%, transparent);
 }
 
 .k-pill {
@@ -1072,18 +1096,14 @@ body {
   --text-1: #3c4350;
   --text-2: #666d7a;
   --text-3: #7b8290;
-  --acc: #0b8fa8;
-  --acc-2: #2f6bdc;
-  --warn: #9a6200;
+  --acc: var(--brand-wing-ink);
+  --acc-2: color-mix(in oklab, var(--brand-wing) 58%, var(--ink-0));
+  --warn: var(--brand-bolt-ink);
   --bad: #c22a3a;
-  --good: #137a46;
+  --good: color-mix(in oklab, var(--brand-wing-ink) 65%, var(--text-0));
   --wash-1: rgba(16, 19, 26, 0.035);
   --wash-2: rgba(16, 19, 26, 0.06);
   --track: rgba(16, 19, 26, 0.07);
-}
-
-.k-app[data-theme="light"] [data-k="music"] {
-  --k: #6d4fd0;
 }
 
 .k-app[data-theme="light"] .k-scrim {
@@ -1222,8 +1242,8 @@ body {
 
 .bg-t2 { background: var(--text-2); }
 .bg-bad { background: var(--bad); }
-.bg-warn { background: var(--warn); }
-.bg-acc { background: var(--acc); }
+.bg-warn { background: var(--brand-bolt); }
+.bg-acc { background: var(--brand-wing); }
 .bg-wash1 { background: var(--wash-1); }
 
 .bd-line { border-color: var(--line); }

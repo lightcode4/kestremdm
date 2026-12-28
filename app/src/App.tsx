@@ -483,10 +483,11 @@ export default function App() {
     const step = w / (history.length - 1);
     // No traffic means no colour: an idle screen should not glow at zero.
     const live = Math.max(0, ...history) > 0.02;
+    const ink = (name: string) => getComputedStyle(canvas.closest('.k-app') ?? canvas).getPropertyValue(name).trim();
     const stroke = snapshot.callMode
-      ? light ? '#9a6200' : '#f5b14c'
+      ? ink('--warn')
       : live
-        ? light ? '#0b8fa8' : '#38e1d0'
+        ? ink('--acc')
         : light ? 'rgba(16,19,26,0.25)' : 'rgba(255,255,255,0.2)';
 
     // An idle window draws a floor and nothing else. The grid and the zero
@@ -519,10 +520,10 @@ export default function App() {
       });
       ctx.lineTo(w, h);
       ctx.closePath();
-      ctx.fillStyle = snapshot.callMode
-        ? light ? 'rgba(154,98,0,0.10)' : 'rgba(245,177,76,0.1)'
-        : light ? 'rgba(11,143,168,0.09)' : 'rgba(56,225,208,0.09)';
+      ctx.globalAlpha = 0.1;
+      ctx.fillStyle = stroke;
       ctx.fill();
+      ctx.globalAlpha = 1;
     }
 
     // The line itself — only when something actually moved.
@@ -1420,10 +1421,10 @@ export default function App() {
                 [
                   { key: 'all', label: 'All', tone: '#8b93a7' },
                   { key: 'active', label: 'Active', tone: 'var(--acc)' },
-                  { key: 'verifying', label: 'Verifying', tone: '#a78bfa' },
+                  { key: 'verifying', label: 'Verifying', tone: 'var(--good)' },
                   { key: 'queued', label: 'Queued', tone: '#a9b2c6' },
                   { key: 'paused', label: 'Paused', tone: 'var(--warn)' },
-                  { key: 'completed', label: 'Completed', tone: 'var(--good)' },
+                  { key: 'completed', label: 'Completed', tone: 'var(--acc-2)' },
                   { key: 'failed', label: 'Failed', tone: 'var(--bad)' },
                 ] as const
               ).map((entry) => (

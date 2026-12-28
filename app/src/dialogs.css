@@ -8,9 +8,9 @@
 
 .pu-layer {
   --pu-text-3: #5d636d;
-  --pu-warn: #f5b14c;
+  --pu-warn: var(--brand-bolt);
   --pu-bad: #ff6b6b;
-  --pu-good: #4ade80;
+  --pu-good: var(--brand-wing);
   --pu-ease: cubic-bezier(0.2, 0.9, 0.25, 1);
   --pu-thumb: #1d1f25;
   --pu-placeholder: #6c727d;
@@ -22,9 +22,9 @@
 }
 .pu-layer[data-theme="light"] {
   --pu-text-3: #a2a8b1;
-  --pu-warn: #b45309;
+  --pu-warn: var(--brand-bolt-ink);
   --pu-bad: #c62828;
-  --pu-good: #15803d;
+  --pu-good: var(--brand-wing-ink);
   --pu-thumb: #ffffff;
   --pu-placeholder: #8a9099;
 }
@@ -745,7 +745,7 @@
   min-width: 0;
   margin-right: 0;
   border-radius: 2px;
-  background: var(--pu-text-2);
+  background: var(--pu-acc);
   opacity: 0;
   transition:
     flex-grow 380ms var(--pu-ease),
@@ -832,7 +832,7 @@
   background: var(--pu-line-2);
 }
 .ui-hours__cells span[data-on] {
-  background: var(--pu-text-2);
+  background: var(--pu-acc);
 }
 .ui-hours[data-any] .ui-hours__cells span {
   background: var(--pu-line-2);
@@ -845,7 +845,7 @@
   width: 3px;
   height: 3px;
   border-radius: 50%;
-  background: var(--pu-text);
+  background: var(--pu-bolt, var(--pu-action));
   transform: translateX(-50%);
 }
 .ui-hours[data-invalid] .ui-hours__cells {
@@ -970,7 +970,7 @@
   transition: background 200ms, box-shadow 200ms, transform 200ms var(--pu-ease);
 }
 .st-dots i[data-on] {
-  background: var(--pu-text);
+  background: var(--pu-acc);
 }
 
 .st-cap {
@@ -1189,11 +1189,11 @@
   transition: transform 220ms var(--pu-ease), background 180ms;
 }
 .ui-switch[aria-checked="true"] {
-  background: var(--pu-text);
+  background: var(--pu-action);
 }
 .ui-switch[aria-checked="true"] i {
   transform: translateX(12px);
-  background: var(--pu-bg);
+  background: var(--pu-action-fg);
 }
 .ui-switch:focus-visible {
   outline: 1px solid var(--pu-focus);
@@ -1301,7 +1301,7 @@
 .pl-bar i {
   display: block;
   height: 100%;
-  background: var(--pu-text-2);
+  background: var(--pu-acc);
   transition: width 600ms linear;
 }
 .pl-dot {
@@ -1313,7 +1313,7 @@
   background: var(--pu-text-3);
 }
 .pl-dot[data-s="active"] {
-  background: var(--pu-text);
+  background: var(--pu-acc);
 }
 .pl-dot[data-s="completed"] {
   background: var(--pu-good);
@@ -1387,7 +1387,7 @@
   height: 7px;
   margin-top: 6px;
   border-radius: 50%;
-  background: var(--pu-text);
+  background: var(--pu-acc);
   box-shadow: 0 0 0 3px var(--pu-focus-ring);
 }
 .tt[data-tone="error"] {
@@ -1445,7 +1445,7 @@
   right: 0;
   bottom: 0;
   height: 2px;
-  background: var(--pu-text-2);
+  background: var(--pu-acc);
   opacity: 0.4;
   transform-origin: left;
   animation: tt-drain var(--tt-ms, 3500ms) linear forwards;
