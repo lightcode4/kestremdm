@@ -594,3 +594,18 @@ processes younger than itself, so the script always samples the second iteration
 and WebKit helpers are attributed by PID diff, which misattributes a helper if
 another WebKit app launches in the same 12 seconds. Close other browsers first if
 you want a clean number.
+
+## Big files
+
+`run.py` throttles its server, so it answers "who uses the connections well". It cannot
+show what a client costs per byte, or what happens on a file that takes minutes.
+`big.py` does, against `fast_origin.py`, which hands a file straight to the kernel:
+
+```sh
+python3 bench/big.py --file big.bin --bin target/release/kestrem --aria2
+python3 bench/big.py --file big.bin --bin target/release/kestrem --aria2 --rate 16 --spread 0.45
+```
+
+`--bin` can be given twice to compare two builds. The second line gives every connection
+its own steady speed, the slowest 45% below the fastest. "ready" is when the file can be
+used, "exit" is when its checksum was known as well.

@@ -38,7 +38,7 @@
 //! is the ceiling. The count is the answer, so the budget is now set to what the
 //! host accepted rather than cut by a ratio and hoped over.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -314,6 +314,24 @@ pub struct HostBudget {
     answered: AtomicBool,
     /// True while the ceiling a silence lowered is climbing back.
     climbing: AtomicBool,
+    /// Workers waiting in `acquire`.
+    queued: AtomicU32,
+}
+
+/// Counts a worker as queued until it is served or gives up waiting.
+struct Queued<'a>(&'a AtomicU32);
+
+impl<'a> Queued<'a> {
+    fn new(count: &'a AtomicU32) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Logs the state changes that decide how fast a host gets hammered. Off unless
@@ -365,11 +383,23 @@ impl HostBudget {
             probing: AtomicBool::new(false),
             answered: AtomicBool::new(true),
             climbing: AtomicBool::new(false),
+            queued: AtomicU32::new(0),
         }
     }
 
     pub fn limit(&self) -> u32 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).limit
+    }
+
+    /// Is there a connection to spare: one that is allowed, not open, and not
+    /// already promised to a worker in the queue?
+    pub fn has_room(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = match state.yield_cap {
+            0 => state.limit,
+            cap => state.limit.min(cap),
+        };
+        state.in_flight + self.queued.load(Ordering::Relaxed) < limit
     }
 
     pub fn in_flight(&self) -> u32 {
@@ -454,6 +484,7 @@ impl HostBudget {
     /// suppressed entirely for `HOLD` after a reset, so a burst of queued workers
     /// cannot jump the limit in one go.
     pub async fn acquire(self: &std::sync::Arc<Self>) -> BudgetPermit {
+        let _queued = Queued::new(&self.queued);
         loop {
             // Register interest before looking at the state, so a release that
             // lands between the check and the await is not missed.
@@ -1603,5 +1634,25 @@ mod tests {
         budget.on_rejection();
         assert_eq!(budget.yield_cap(), 0, "the probe survived a refusal");
         assert!(!budget.should_yield(16));
+    }
+
+    #[tokio::test]
+    async fn a_queued_worker_has_first_claim_on_a_free_connection() {
+        let budget = std::sync::Arc::new(HostBudget::with_limits(2, 2));
+        assert!(budget.has_room());
+        let first = budget.acquire().await;
+        assert!(budget.has_room(), "one of two in use");
+        let _second = budget.acquire().await;
+        assert!(!budget.has_room(), "both in use");
+        let waiting = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(first);
+        assert!(!budget.has_room(), "free, but somebody is in line for it");
+        let served = waiting.await.unwrap();
+        drop(served);
+        assert!(budget.has_room());
     }
 }

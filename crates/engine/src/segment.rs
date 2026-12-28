@@ -14,7 +14,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::{AsyncSeekExt, SeekFrom};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +28,18 @@ const MIN_SEGMENT_SIZE: u64 = 512 * 1024; // 512 KiB minimum per segment
 /// still buys something.
 const MIN_STEAL_CHUNK: u64 = 128 * 1024; // 128 KiB per side
 const MIN_STEAL_REMAINING: u64 = MIN_STEAL_CHUNK * 2; // 256 KiB before splitting
+/// How much one connection gathers before it goes to disk.
+///
+/// The socket hands over 16-400 KiB at a time, and each piece used to cost a
+/// thread hop for the write, a hash call on the network thread and two locks
+/// shared by every worker. One hop per MiB does the same work.
+const FLUSH_BYTES: usize = 1024 * 1024;
+/// A slow connection does not wait for a full block: progress on screen, and what
+/// a crash can lose, are both bounded by this.
+const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+/// A connection that will need this much longer to finish alone gets help from an
+/// idle worker. Below it, the new request costs about what it saves.
+const HELP_IF_LEFT_SECS: f64 = 1.0;
 /// How long a segment must stay behind before it counts as congested.
 const SLOW_MS_BEFORE_STEAL: u32 = 1000;
 const MAX_TOTAL_SEGMENTS: usize = 64;
@@ -101,6 +113,30 @@ fn wait_for(round: u32) -> std::time::Duration {
 pub struct SilenceWatch {
     rounds: std::sync::atomic::AtomicU32,
     next_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Workers that hold a segment. When none is left there is nobody to help, also
+    /// when the last one gave up and its segment will never complete.
+    busy: std::sync::atomic::AtomicUsize,
+    /// Woken when a worker puts its segment down, so one that is waiting to help
+    /// leaves with the last byte instead of on its next look around.
+    put_down: tokio::sync::Notify,
+}
+
+/// Held by a worker for as long as it has a segment. Released on every way out,
+/// a panic included: whoever waits to help must never wait for a worker that is gone.
+struct Busy(Arc<SilenceWatch>);
+
+impl Busy {
+    fn new(watch: &Arc<SilenceWatch>) -> Self {
+        watch.busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(watch.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.put_down.notify_waiters();
+    }
 }
 
 impl SilenceWatch {
@@ -258,21 +294,26 @@ pub fn plan_segments(total_bytes: u64, requested_segments: usize) -> Vec<Segment
     segments
 }
 
-/// Dynamic work-stealing: bisect the remaining bytes of a segment that is
-/// demonstrably falling behind, and append a `stolen: true` segment for the idle
-/// worker.
+/// Dynamic work-stealing: split the remaining bytes of the segment that will
+/// finish last, and append a `stolen: true` segment for the idle worker.
 ///
-/// Stealing is only worth it when the victim is actually slower than its peers.
-/// Splitting a healthy stream costs twice: the victim abandons the bytes already
-/// in flight, and the new connection has to re-establish itself against the same
-/// per-connection cap. Splitting every large segment — which is what "largest
-/// remaining range" does — turned a clean 16-way download into a stream of
-/// half-finished fragments, wasting ~7% of the transfer for no gain.
+/// Splitting is not free: the victim abandons the bytes already in flight, and the
+/// new connection has to be opened. Splitting every large segment turned a clean
+/// 16-way download into half-finished fragments and wasted ~7% of a transfer that
+/// was about to end anyway. So a segment is split for one of two reasons:
 ///
-/// A victim now has to be under half the speed of the fastest active segment, or
-/// have a retry history. Before any segment reports a speed nothing is stolen:
-/// at startup every speed is zero, and that is not evidence of anything.
-pub fn try_steal_segment(segments: &mut Vec<SegmentState>) -> Option<usize> {
+/// * it has been under half the speed of the fastest one for a full second, or
+/// * at its own speed it still needs more than `HELP_IF_LEFT_SECS`.
+///
+/// The second is what big files need. Sixteen healthy connections are never equally
+/// fast, and on a 4 GiB file at 9-16 MiB/s each the quick ones used to finish, find
+/// nobody "slow", and leave: 28.0 s where every connection busy to the end takes 20.
+///
+/// `thief_bps` is what the idle worker's last segment ran at. The cut is placed so
+/// both sides end together, which takes one split where halving takes several.
+///
+/// At startup every speed is zero, and that is not evidence of anything.
+pub fn try_steal_segment(segments: &mut Vec<SegmentState>, thief_bps: u64) -> Option<usize> {
     if segments.len() >= MAX_TOTAL_SEGMENTS {
         return None;
     }
@@ -283,7 +324,7 @@ pub fn try_steal_segment(segments: &mut Vec<SegmentState>) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, s)| {
-            if s.completed || s.remaining_bytes() < MIN_STEAL_REMAINING {
+            if s.completed || unclaimed(s) < MIN_STEAL_REMAINING {
                 return false;
             }
             // Jitter alone must not trigger a split: a healthy link swings by 3x
@@ -291,39 +332,55 @@ pub fn try_steal_segment(segments: &mut Vec<SegmentState>) -> Option<usize> {
             let behind = fastest > 0
                 && s.speed_bps.saturating_mul(2) < fastest
                 && s.slow_ms >= SLOW_MS_BEFORE_STEAL;
-            behind
+            behind || (s.speed_bps > 0 && secs_left(s) > HELP_IF_LEFT_SECS)
         })
-        .max_by_key(|(_, s)| s.remaining_bytes())
+        .max_by(|(_, a), (_, b)| secs_left(a).total_cmp(&secs_left(b)))
         .map(|(idx, _)| idx)?;
 
     let victim = &mut segments[victim_idx];
-    let current_pos = victim.start_byte + victim.downloaded_bytes;
-    let remaining = victim.end_byte.saturating_sub(current_pos) + 1;
-    if remaining < MIN_STEAL_REMAINING {
-        return None;
-    }
-
-    let half = remaining / 2;
-    let new_victim_end = current_pos + half - 1;
-    let stolen_start = new_victim_end + 1;
+    let remaining = unclaimed(victim);
+    let victim_share = if thief_bps == 0 {
+        0.5
+    } else {
+        victim.speed_bps as f64 / (victim.speed_bps as f64 + thief_bps as f64)
+    };
+    let keep = ((remaining as f64 * victim_share) as u64)
+        .clamp(MIN_STEAL_CHUNK, remaining - MIN_STEAL_CHUNK);
     let stolen_end = victim.end_byte;
-
-    victim.end_byte = new_victim_end;
+    let stolen_start = stolen_end + 1 - (remaining - keep);
+    victim.end_byte = stolen_start - 1;
 
     let new_index = segments.len();
     segments.push(SegmentState {
         index: new_index,
         start_byte: stolen_start,
         end_byte: stolen_end,
-        downloaded_bytes: 0,
-        speed_bps: 0,
-        completed: false,
-        retries: 0,
         stolen: true,
         ..Default::default()
     });
 
     Some(new_index)
+}
+
+/// Bytes of a segment that are neither on disk nor being written right now.
+fn unclaimed(s: &SegmentState) -> u64 {
+    s.total_bytes()
+        .saturating_sub(s.downloaded_bytes.max(s.claimed_bytes))
+}
+
+fn secs_left(s: &SegmentState) -> f64 {
+    unclaimed(s) as f64 / s.speed_bps.max(1) as f64
+}
+
+/// Could a segment that cannot be split now become worth splitting later? True
+/// while one is still connecting, retrying or waiting for a slot, because its speed
+/// is unknown, and while the host has no `room` for the connection a helper needs.
+/// A worker that leaves now is a connection the end of the file does not have.
+fn may_need_help(segments: &[SegmentState], room: bool) -> bool {
+    segments.len() < MAX_TOTAL_SEGMENTS
+        && segments.iter().any(|s| {
+            !s.completed && (s.speed_bps == 0 || !room) && unclaimed(s) >= MIN_STEAL_REMAINING
+        })
 }
 
 pub fn build_header_map(headers: &HashMap<String, String>) -> HeaderMap {
@@ -612,6 +669,8 @@ pub async fn run_segment_worker(
     let mut urls_tried: u32 = 0;
     let mut congestions: u32 = 0;
     let mut reroutes: u32 = 0;
+    let mut running: Option<RunningHash> = None;
+    let mut busy = Some(Busy::new(&silence));
 
     seg_trace(|| format!("worker {initial_index} up"));
 
@@ -664,6 +723,7 @@ pub async fn run_segment_worker(
             health.clone(),
             url_index,
             reroutes < MAX_REROUTES,
+            &mut running,
         )
         .await;
         drop(permit);
@@ -673,6 +733,7 @@ pub async fn run_segment_worker(
             // No reset of urls_tried here: the only place the loop can go next is
             // the steal branch below, which resets it when it takes new work.
             Ok(()) => {
+                drop(busy.take());
                 {
                     let guard = segments_state.read().await;
                     let seg = &guard[seg_index];
@@ -777,31 +838,108 @@ pub async fn run_segment_worker(
             return Ok(());
         }
 
-        // Dynamic work-stealing: grab half of the largest remaining active segment.
+        // Dynamic work-stealing: take part of the segment that will finish last.
         // Over HTTP/2 that only pays if the thief gets its own connection. Putting
         // the stolen half on a socket already carrying a capped stream just splits
         // that socket's bandwidth in two, so the same bytes arrive at the same time
         // plus a handshake. On a per-connection-metered origin splitting is
         // measurably negative, so it needs a free socket to be worth doing.
-        if let Some(p) = pool.as_ref() {
-            if !p.has_idle_connection() {
+        let stolen = loop {
+            if pool.as_ref().is_some_and(|p| !p.has_idle_connection()) {
                 return Ok(());
             }
-        }
-        let stolen = {
-            let mut guard = segments_state.write().await;
-            try_steal_segment(&mut guard)
+            let put_down = silence.put_down.notified();
+            tokio::pin!(put_down);
+            // Listening starts before the look, or a segment finishing in between
+            // is a wake-up nobody hears.
+            put_down.as_mut().enable();
+            {
+                let mut guard = segments_state.write().await;
+                // Splitting a segment when the host is at its limit only parks the
+                // stolen part behind the connection it was taken from: 10.1 s
+                // instead of 8.0 on a server that allows eight.
+                let room = budget.has_room();
+                if room {
+                    let my_bps = guard[seg_index].speed_bps;
+                    if let Some(next) = try_steal_segment(&mut guard, my_bps) {
+                        busy = Some(Busy::new(&silence));
+                        break next;
+                    }
+                }
+                if silence.busy.load(std::sync::atomic::Ordering::SeqCst) == 0
+                    || !may_need_help(&guard, room)
+                {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = put_down => {}
+                _ = tokio::time::sleep(FLUSH_EVERY) => {}
+            }
         };
 
-        match stolen {
-            Some(next_idx) => {
-                seg_index = next_idx;
-                url_cursor = next_idx;
-                urls_tried = 0;
-            }
-            None => return Ok(()),
-        }
+        seg_index = stolen;
+        url_cursor = stolen;
+        urls_tried = 0;
     }
+}
+
+/// The digest of a segment's bytes so far, kept across attempts.
+///
+/// A dropped connection, a yield or a reroute continues the same segment in the
+/// same worker. Reading the prefix back from disk each time was invisible on a
+/// 2 MiB segment and is gigabytes on a 100 GB file.
+struct RunningHash {
+    seg: usize,
+    bytes: u64,
+    sha: Sha256,
+}
+
+/// Received bytes on their way to disk, with the file and digest they belong to.
+struct Block {
+    file: std::fs::File,
+    sha: Sha256,
+    chunks: Vec<bytes::Bytes>,
+}
+
+impl Block {
+    /// Write and hash the first `len` gathered bytes, off the network threads.
+    async fn write(mut self, len: usize) -> Result<Self, String> {
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut left = len;
+            for chunk in self.chunks.drain(..) {
+                let part = &chunk[..chunk.len().min(left)];
+                self.file.write_all(part)?;
+                self.sha.update(part);
+                left -= part.len();
+            }
+            Ok(self)
+        })
+        .await
+        .map_err(|e| format!("Disk writer stopped: {e}"))?
+        .map_err(|e: std::io::Error| {
+            // A volume that filled up is not a network fault and must not be retried
+            // as one: retrying writes the same bytes to the same full disk. Say what
+            // happened and stop.
+            if e.raw_os_error() == Some(28) || e.raw_os_error() == Some(112) {
+                "Not enough disk space: the volume filled while writing".to_string()
+            } else {
+                format!("Disk write error: {e}")
+            }
+        })
+    }
+}
+
+/// Why the receive loop stopped.
+enum Stop {
+    Finished,
+    Dropped,
+    Cancelled,
+    Silent,
+    Yield,
+    Reroute,
 }
 
 /// Download a single byte-range segment to its exact offset in `dest_path`, honoring dynamic
@@ -824,17 +962,24 @@ async fn download_segment(
     health: Arc<MirrorHealth>,
     url_index: usize,
     may_reroute: bool,
+    running: &mut Option<RunningHash>,
 ) -> Result<(), String> {
     loop {
         if cancel.is_cancelled() {
             return Ok(());
         }
 
-        let (start_byte, start_offset, end_byte, already_done) = {
-            let guard = segments_state.read().await;
-            let seg = &guard[seg_index];
+        let (start_byte, mut start_offset, end_byte, mut already_done) = {
+            let mut guard = segments_state.write().await;
+            let seg = &mut guard[seg_index];
             if seg.completed {
                 return Ok(());
+            }
+            // Without ranges every answer starts at byte zero, so there is nothing
+            // to continue. Appending it to what a dropped attempt left behind made
+            // a file of the right length with the wrong contents.
+            if !use_range {
+                restart(seg);
             }
             (
                 seg.start_byte,
@@ -850,6 +995,45 @@ async fn download_segment(
             guard[seg_index].completed = true;
             return Ok(());
         }
+
+        // The digest has to start from the bytes already written. Usually this worker
+        // still holds it; after a restart it comes from disk, and that happens before
+        // the request, because a server does not wait while gigabytes are read back.
+        let mut sha = match running.take() {
+            Some(r) if r.seg == seg_index && r.bytes == already_done => r.sha,
+            _ if already_done == 0 => Sha256::new(),
+            _ => {
+                let expected = {
+                    let guard = segments_state.read().await;
+                    guard[seg_index]
+                        .hash
+                        .clone()
+                        .filter(|_| guard[seg_index].hash_bytes == already_done)
+                };
+                match crate::hash::hash_prefix(dest_path, start_byte, already_done).await {
+                    Ok(h) if expected.is_none_or(|e| hex::encode(h.clone().finalize()) == e) => h,
+                    Ok(_) => {
+                        // The bytes we were about to build on are not the ones we
+                        // wrote. Drop them and start this segment over.
+                        let _ = record_retry(
+                            &segments_state,
+                            seg_index,
+                            "on-disk bytes did not match the recorded hash".into(),
+                            retry_budget,
+                        )
+                        .await;
+                        restart(&mut segments_state.write().await[seg_index]);
+                        continue;
+                    }
+                    Err(e) => {
+                        // Cannot read what we supposedly wrote: treat it as absent.
+                        tracing::warn!("segment {seg_index}: {e}");
+                        restart(&mut segments_state.write().await[seg_index]);
+                        continue;
+                    }
+                }
+            }
+        };
 
         // Byte offsets only line up with uncompressed bodies, so never negotiate compression.
         let mut req = client
@@ -945,6 +1129,27 @@ async fn download_segment(
             }
         };
 
+        // Asked for the middle, given the whole file: some servers do this once a
+        // cached copy expires. The body is only usable by the segment that starts
+        // where it starts.
+        if use_range && start_offset > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            if start_byte > 0 {
+                let why = "server ignored the byte range".to_string();
+                let Some(attempt) =
+                    record_retry(&segments_state, seg_index, why.clone(), retry_budget).await
+                else {
+                    return Err(format!("Segment {seg_index}: {why}"));
+                };
+                let wait = retry_delay_ms(attempt).max(250);
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                continue;
+            }
+            restart(&mut segments_state.write().await[seg_index]);
+            start_offset = 0;
+            already_done = 0;
+            sha = Sha256::new();
+        }
+
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -957,56 +1162,6 @@ async fn download_segment(
             .await
             .map_err(|e| format!("Failed to seek segment offset: {e}"))?;
 
-        // A retry resumes mid-segment, so the running digest has to start from the
-        // bytes that are already on disk. Reading them back is also the cheapest
-        // way to be sure they are what the offset claims.
-        let mut hasher = Sha256::new();
-        if already_done > 0 {
-            let expected_prefix = {
-                let guard = segments_state.read().await;
-                guard[seg_index]
-                    .hash
-                    .clone()
-                    .filter(|_| guard[seg_index].hash_bytes == already_done)
-            };
-            match seed_hasher(dest_path, start_byte, already_done).await {
-                Ok(h) => {
-                    if let Some(expected) = expected_prefix {
-                        if hex::encode(h.clone().finalize()) != expected {
-                            // The bytes we were about to build on are not the ones
-                            // we wrote. Drop them and start this segment over.
-                            let _ = record_retry(
-                                &segments_state,
-                                seg_index,
-                                "on-disk bytes did not match the recorded hash".into(),
-                                retry_budget,
-                            )
-                            .await;
-                            let mut guard = segments_state.write().await;
-                            let seg = &mut guard[seg_index];
-                            seg.downloaded_bytes = 0;
-                            seg.hash = None;
-                            seg.hash_bytes = 0;
-                            drop(guard);
-                            continue;
-                        }
-                    }
-                    hasher = h;
-                }
-                Err(e) => {
-                    // Cannot read what we supposedly wrote: treat it as absent.
-                    tracing::warn!("segment {seg_index}: {e}");
-                    let mut guard = segments_state.write().await;
-                    let seg = &mut guard[seg_index];
-                    seg.downloaded_bytes = 0;
-                    seg.hash = None;
-                    seg.hash_bytes = 0;
-                    drop(guard);
-                    continue;
-                }
-            }
-        }
-
         let mut stream = resp.bytes_stream();
         let mut window_bytes: u64 = 0;
         let mut window_start = Instant::now();
@@ -1014,225 +1169,215 @@ async fn download_segment(
         // Where this window's time went: network wait / disk write / bandwidth-cap wait
         let (mut win_net, mut win_disk, mut win_throttle) = (0u128, 0u128, 0u128);
 
-        let mut stream_failed = false;
-        loop {
+        let mut block = Block {
+            file: file.into_std().await,
+            sha,
+            chunks: Vec::new(),
+        };
+        let mut gathered = 0usize;
+        // Where this segment ended when it was last looked up. A thief can only move
+        // it closer, and every flush looks again.
+        let mut known_end = end_byte;
+
+        let stop = loop {
             let wait_start = Instant::now();
-            let chunk_opt = tokio::select! {
-                _ = cancel.cancelled() => {
-                    let _ = file.flush().await;
-                    let mut guard = segments_state.write().await;
-                    guard[seg_index].speed_bps = 0;
-                    return Ok(());
-                }
+            let next = tokio::select! {
+                _ = cancel.cancelled() => Err(Stop::Cancelled),
                 next = tokio::time::timeout(IDLE_READ, stream.next()) => match next {
-                    Ok(inner) => inner,
-                    Err(_) => {
-                        // The socket is open and has gone quiet. Everything
-                        // written so far is on disk and hashed, so the segment
-                        // resumes from here rather than restarting.
-                        let _ = file.flush().await;
-                        {
-                            let mut guard = segments_state.write().await;
-                            guard[seg_index].downloaded_bytes = local_downloaded;
-                            guard[seg_index].speed_bps = 0;
-                        }
-                        budget.on_silence();
-                        return Err(format!("{SILENCE_MARK}{seg_index}"));
-                    }
+                    Ok(Some(Ok(chunk))) => Ok(chunk),
+                    Ok(Some(Err(_))) => Err(Stop::Dropped),
+                    Ok(None) => Err(Stop::Finished),
+                    // The socket is open and has gone quiet. The segment resumes from
+                    // here rather than restarting.
+                    Err(_) => Err(Stop::Silent),
                 },
             };
+            win_net += wait_start.elapsed().as_micros();
 
-            match chunk_opt {
-                Some(Ok(chunk)) => {
-                    win_net += wait_start.elapsed().as_micros();
+            let ended = match next {
+                Ok(chunk) => {
                     let cap_start = Instant::now();
                     limiter.acquire(chunk.len()).await;
                     win_throttle += cap_start.elapsed().as_micros();
-
-                    // Re-check dynamic end_byte in case a work-stealer shortened our tail
-                    let write_slice = if use_range {
-                        let current_end = segments_state.read().await[seg_index].end_byte;
-                        let current_pos = start_byte + local_downloaded;
-                        if current_pos > current_end {
-                            break;
-                        }
-                        let allowed = (current_end - current_pos + 1) as usize;
-                        &chunk[..chunk.len().min(allowed)]
-                    } else {
-                        &chunk[..]
-                    };
-
-                    if write_slice.is_empty() {
-                        break;
-                    }
-
-                    let disk_start = Instant::now();
-                    file.write_all(write_slice).await.map_err(|e| {
-                        // A volume that filled up is not a network fault and must not
-                        // be retried as one: retrying writes the same bytes to the
-                        // same full disk. Say what happened and stop.
-                        if e.raw_os_error() == Some(28) || e.raw_os_error() == Some(112) {
-                            "Not enough disk space: the volume filled while writing".to_string()
-                        } else {
-                            format!("Disk write error: {e}")
-                        }
-                    })?;
-                    win_disk += disk_start.elapsed().as_micros();
-
-                    hasher.update(write_slice);
-
-                    let n = write_slice.len() as u64;
-                    if local_downloaded == 0 {
-                        // First bytes of this attempt: whatever silence was being
-                        // waited out is over.
-                        silence.answered();
-                    }
-                    local_downloaded += n;
-                    window_bytes += n;
-                    budget.note_bytes(n);
-
-                    // A throughput probe decided this address is sharing one bucket
-                    // and fewer sockets would carry the same bytes. Leave now, at a
-                    // chunk boundary, rather than spending a whole segment proving
-                    // it. The mirror gave us the bytes, so this is not a failure and
-                    // must not touch the route's health.
-                    if budget.should_yield(rank) {
-                        let _ = file.flush().await;
-                        let mut guard = segments_state.write().await;
-                        guard[seg_index].downloaded_bytes = local_downloaded;
-                        guard[seg_index].speed_bps = 0;
-                        return Err(format!("{YIELD_MARK}{seg_index}"));
-                    }
-
-                    let elapsed = window_start.elapsed().as_secs_f64();
-                    let mut sampled_bps: u64 = 0;
-                    let finished_early = {
-                        let mut guard = segments_state.write().await;
-                        guard[seg_index].downloaded_bytes = local_downloaded;
-                        if elapsed >= 0.25 {
-                            let seg = &mut guard[seg_index];
-                            // Smoothed on purpose. A raw 250 ms sample swings by 3x
-                            // on a perfectly healthy link (bursts, scheduler jitter),
-                            // and work-stealing compares speeds across segments — one
-                            // noisy sample would make a fast connection look like a
-                            // straggler and get a healthy download chopped in half.
-                            let instant = (window_bytes as f64 / elapsed) as u64;
-                            seg.speed_bps = if seg.speed_bps == 0 {
-                                instant
-                            } else {
-                                (seg.speed_bps * 3 + instant) / 4
-                            };
-                            sampled_bps = seg.speed_bps;
-                            let fastest = guard.iter().map(|s| s.speed_bps).max().unwrap_or(0);
-                            let seg = &mut guard[seg_index];
-                            if fastest > 0 && seg.speed_bps.saturating_mul(2) < fastest {
-                                seg.slow_ms = seg.slow_ms.saturating_add((elapsed * 1000.0) as u32);
-                            } else {
-                                seg.slow_ms = 0;
-                            }
-                            // Offset and digest are written in the same breath, so
-                            // resume always compares a hash against the exact prefix
-                            // it was taken from.
-                            seg.hash = Some(hex::encode(hasher.clone().finalize()));
-                            seg.hash_bytes = local_downloaded;
-                            seg.net_ms = (win_net / 1000).min(u32::MAX as u128) as u32;
-                            seg.disk_ms = (win_disk / 1000).min(u32::MAX as u128) as u32;
-                            seg.throttle_ms = (win_throttle / 1000).min(u32::MAX as u128) as u32;
-                            (win_net, win_disk, win_throttle) = (0, 0, 0);
-                            window_bytes = 0;
-                            window_start = Instant::now();
-                        }
-                        use_range && (start_byte + local_downloaded) > guard[seg_index].end_byte
-                    };
-
-                    // The same window that feeds work-stealing also tells the
-                    // mirror table what this host is worth. Leaving is worth it
-                    // only when a peer was measured twice as fast, and only twice
-                    // per worker: a third move is a download that cannot decide.
-                    if sampled_bps > 0 {
-                        health.record_rate(url_index, sampled_bps);
-                        if may_reroute && health.switch_target(url_index).is_some() {
-                            let _ = file.flush().await;
-                            let mut guard = segments_state.write().await;
-                            guard[seg_index].downloaded_bytes = local_downloaded;
-                            guard[seg_index].speed_bps = 0;
-                            return Err(format!("{REROUTE_MARK}{seg_index}"));
-                        }
-                    }
-
-                    if finished_early {
-                        break;
-                    }
+                    budget.note_bytes(chunk.len() as u64);
+                    gathered += chunk.len();
+                    block.chunks.push(chunk);
+                    None
                 }
-                Some(Err(_)) => {
-                    stream_failed = true;
-                    break;
-                }
-                None => break,
-            }
-        }
-
-        let _ = file.flush().await;
-
-        if stream_failed {
-            let Some(attempt) = record_retry(
-                &segments_state,
-                seg_index,
-                "connection dropped mid-transfer".into(),
-                retry_budget,
-            )
-            .await
-            else {
-                return Err(format!("Segment {seg_index} stream interrupted"));
+                Err(stop) => Some(stop),
             };
-            // This one happened after bytes were written, so the origin did see the
-            // request; back off from the first attempt.
-            let wait = retry_delay_ms(attempt).max(250);
-            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-            continue;
+
+            let at_end =
+                use_range && start_byte + local_downloaded + gathered as u64 > known_end;
+            if ended.is_none()
+                && !at_end
+                && gathered < FLUSH_BYTES
+                && window_start.elapsed() < FLUSH_EVERY
+            {
+                continue;
+            }
+
+            if gathered > 0 {
+                // Look at the end again, and claim what is about to be written in the
+                // same breath: a thief may shorten this segment, but never below
+                // bytes that are already on their way to disk.
+                let take = {
+                    let mut guard = segments_state.write().await;
+                    let seg = &mut guard[seg_index];
+                    let take = if use_range {
+                        known_end = seg.end_byte;
+                        (gathered as u64).min(seg.total_bytes().saturating_sub(local_downloaded))
+                    } else {
+                        gathered as u64
+                    };
+                    seg.claimed_bytes = local_downloaded + take;
+                    take
+                };
+                gathered = 0;
+                let disk_start = Instant::now();
+                block = block.write(take as usize).await?;
+                win_disk += disk_start.elapsed().as_micros();
+                if local_downloaded == already_done && take > 0 {
+                    // First bytes of this attempt: whatever silence was being waited
+                    // out is over.
+                    silence.answered();
+                }
+                local_downloaded += take;
+                window_bytes += take;
+            }
+
+            let elapsed = window_start.elapsed().as_secs_f64();
+            let mut sampled_bps: u64 = 0;
+            {
+                let mut guard = segments_state.write().await;
+                guard[seg_index].downloaded_bytes = local_downloaded;
+                if elapsed >= FLUSH_EVERY.as_secs_f64() {
+                    let seg = &mut guard[seg_index];
+                    // Smoothed on purpose. A raw 250 ms sample swings by 3x
+                    // on a perfectly healthy link (bursts, scheduler jitter),
+                    // and work-stealing compares speeds across segments — one
+                    // noisy sample would make a fast connection look like a
+                    // straggler and get a healthy download chopped in half.
+                    let instant = (window_bytes as f64 / elapsed) as u64;
+                    seg.speed_bps = if seg.speed_bps == 0 {
+                        instant
+                    } else {
+                        (seg.speed_bps * 3 + instant) / 4
+                    };
+                    sampled_bps = seg.speed_bps;
+                    let fastest = guard.iter().map(|s| s.speed_bps).max().unwrap_or(0);
+                    let seg = &mut guard[seg_index];
+                    if fastest > 0 && seg.speed_bps.saturating_mul(2) < fastest {
+                        seg.slow_ms = seg.slow_ms.saturating_add((elapsed * 1000.0) as u32);
+                    } else {
+                        seg.slow_ms = 0;
+                    }
+                    // Offset and digest are written in the same breath, so
+                    // resume always compares a hash against the exact prefix
+                    // it was taken from.
+                    seg.hash = Some(hex::encode(block.sha.clone().finalize()));
+                    seg.hash_bytes = local_downloaded;
+                    seg.net_ms = (win_net / 1000).min(u32::MAX as u128) as u32;
+                    seg.disk_ms = (win_disk / 1000).min(u32::MAX as u128) as u32;
+                    seg.throttle_ms = (win_throttle / 1000).min(u32::MAX as u128) as u32;
+                    (win_net, win_disk, win_throttle) = (0, 0, 0);
+                    window_bytes = 0;
+                    window_start = Instant::now();
+                }
+            }
+
+            if use_range && start_byte + local_downloaded > known_end {
+                break Stop::Finished;
+            }
+            if let Some(stop) = ended {
+                // The body ended cleanly but short of the range that was asked for.
+                // Calling that finished would leave a hole in the file.
+                if use_range && matches!(stop, Stop::Finished) {
+                    break Stop::Dropped;
+                }
+                break stop;
+            }
+
+            // A throughput probe decided this address is sharing one bucket
+            // and fewer sockets would carry the same bytes. Leave now, rather than
+            // spending a whole segment proving it. The mirror gave us the bytes, so
+            // this is not a failure and must not touch the route's health.
+            if budget.should_yield(rank) {
+                break Stop::Yield;
+            }
+
+            // The same window that feeds work-stealing also tells the
+            // mirror table what this host is worth. Leaving is worth it
+            // only when a peer was measured twice as fast, and only twice
+            // per worker: a third move is a download that cannot decide.
+            if sampled_bps > 0 {
+                health.record_rate(url_index, sampled_bps);
+                if may_reroute && health.switch_target(url_index).is_some() {
+                    break Stop::Reroute;
+                }
+            }
+        };
+
+        // Everything received is on disk and counted by now, whatever the reason for
+        // stopping. The speed of a finished segment stays: it is the only record of
+        // what a healthy connection achieved, and try_steal_segment needs it.
+        if !matches!(stop, Stop::Finished) {
+            {
+                let mut guard = segments_state.write().await;
+                let seg = &mut guard[seg_index];
+                seg.speed_bps = 0;
+                seg.hash = Some(hex::encode(block.sha.clone().finalize()));
+                seg.hash_bytes = local_downloaded;
+            }
+            *running = Some(RunningHash {
+                seg: seg_index,
+                bytes: local_downloaded,
+                sha: block.sha.clone(),
+            });
+        }
+        match stop {
+            Stop::Cancelled => return Ok(()),
+            Stop::Silent => {
+                budget.on_silence();
+                return Err(format!("{SILENCE_MARK}{seg_index}"));
+            }
+            Stop::Yield => return Err(format!("{YIELD_MARK}{seg_index}")),
+            Stop::Reroute => return Err(format!("{REROUTE_MARK}{seg_index}")),
+            Stop::Dropped => {
+                let Some(attempt) = record_retry(
+                    &segments_state,
+                    seg_index,
+                    "connection dropped mid-transfer".into(),
+                    retry_budget,
+                )
+                .await
+                else {
+                    return Err(format!("Segment {seg_index} stream interrupted"));
+                };
+                // This one happened after bytes were written, so the origin did see the
+                // request; back off from the first attempt.
+                let wait = retry_delay_ms(attempt).max(250);
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                continue;
+            }
+            Stop::Finished => {}
         }
 
         let mut guard = segments_state.write().await;
         // Final digest, now covering the whole segment.
-        guard[seg_index].hash = Some(hex::encode(hasher.clone().finalize()));
+        guard[seg_index].hash = Some(hex::encode(block.sha.finalize()));
         guard[seg_index].hash_bytes = local_downloaded;
-        guard[seg_index].downloaded_bytes = local_downloaded;
-        // Deliberately keep speed_bps: a finished segment is the only record of
-        // what a healthy connection achieved, and try_steal_segment needs that
-        // reference point to tell a slow connection from a normal one. The UI
-        // renders "done" instead of a number for completed segments.
         guard[seg_index].completed = true;
         return Ok(());
     }
 }
 
-/// Digest of the first `len` bytes of a segment, read from disk.
-async fn seed_hasher(path: &Path, start: u64, len: u64) -> Result<Sha256, String> {
-    use tokio::io::AsyncReadExt;
-
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("open failed: {e}"))?;
-    file.seek(SeekFrom::Start(start))
-        .await
-        .map_err(|e| format!("seek failed: {e}"))?;
-
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut remaining = len;
-    while remaining > 0 {
-        let want = remaining.min(buf.len() as u64) as usize;
-        let n = file
-            .read(&mut buf[..want])
-            .await
-            .map_err(|e| format!("read failed: {e}"))?;
-        if n == 0 {
-            return Err("file ended inside the segment".to_string());
-        }
-        hasher.update(&buf[..n]);
-        remaining -= n as u64;
-    }
-    Ok(hasher)
+/// Forget what a segment has, so the next attempt fetches it from its first byte.
+fn restart(seg: &mut SegmentState) {
+    seg.downloaded_bytes = 0;
+    seg.claimed_bytes = 0;
+    seg.hash = None;
+    seg.hash_bytes = 0;
 }
 
 async fn record_retry(
@@ -1310,17 +1455,18 @@ mod tests {
         // evidence that any segment is slow, and stealing here just fragments the
         // transfer.
         let mut segs = vec![seg(0, 8 << 20, 0, 0), seg(8 << 20, 16 << 20, 0, 0)];
-        assert_eq!(try_steal_segment(&mut segs), None);
+        assert_eq!(try_steal_segment(&mut segs, 0), None);
     }
 
     #[test]
     fn does_not_steal_from_healthy_peers() {
-        // Equal speeds: nothing is falling behind, so splitting helps nobody.
+        // Equal speeds and under a second from done: by the time a new connection is
+        // up there is nothing left for it, so splitting helps nobody.
         let mut segs = vec![
-            seg(0, 8 << 20, 1 << 20, 4 << 20),
-            seg(8 << 20, 16 << 20, 1 << 20, 4 << 20),
+            seg(0, 8 << 20, 5 << 20, 4 << 20),
+            seg(8 << 20, 16 << 20, 5 << 20, 4 << 20),
         ];
-        assert_eq!(try_steal_segment(&mut segs), None);
+        assert_eq!(try_steal_segment(&mut segs, 0), None);
     }
 
     #[test]
@@ -1331,7 +1477,7 @@ mod tests {
             seg(0, 4 << 20, 1 << 20, 8 << 20),
             seg(4 << 20, 8 << 20, 0, 1 << 20),
         ];
-        let idx = try_steal_segment(&mut segs).expect("a crawling segment should be stolen from");
+        let idx = try_steal_segment(&mut segs, 0).expect("a crawling segment should be stolen from");
         assert_eq!(idx, 2);
         assert!(segs[idx].stolen);
         // The tail is appended at the victim's old end, and the victim is cut back
@@ -1345,22 +1491,23 @@ mod tests {
         // Behind, but under the minimum split size: a steal would create a
         // fragment too small to be worth a new connection.
         let mut segs = vec![
-            seg(0, 8 << 20, 0, 8 << 20),
+            seg(0, 8 << 20, 4 << 20, 8 << 20),
             seg(8 << 20, (8 << 20) + 1024, 0, 1024),
         ];
-        assert_eq!(try_steal_segment(&mut segs), None);
+        assert_eq!(try_steal_segment(&mut segs, 0), None);
     }
 
     #[test]
     fn ignores_a_single_noisy_sample() {
         // Every healthy link swings by 3x between 250 ms windows. One bad window is
-        // not a congested connection, and splitting on it wastes bytes.
+        // not a congested connection, and splitting on it wastes bytes when the
+        // segment is about to finish by itself.
         let mut segs = vec![
-            seg(0, 8 << 20, 0, 8 << 20),
-            seg(8 << 20, 16 << 20, 0, 1 << 20),
+            seg(0, 8 << 20, 4 << 20, 8 << 20),
+            seg(8 << 20, (8 << 20) + (900 << 10), 0, 1 << 20),
         ];
         segs[1].slow_ms = SLOW_MS_BEFORE_STEAL - 1;
-        assert_eq!(try_steal_segment(&mut segs), None);
+        assert_eq!(try_steal_segment(&mut segs, 0), None);
     }
 
     #[test]
@@ -1372,7 +1519,7 @@ mod tests {
             seg(0, 8 << 20, 0, 8 << 20),
             seg(8 << 20, (8 << 20) + (700 * 1024) - 1, 0, 60 * 1024),
         ];
-        let idx = try_steal_segment(&mut segs).expect("a 700 KiB tail is still worth splitting");
+        let idx = try_steal_segment(&mut segs, 0).expect("a 700 KiB tail is still worth splitting");
         assert_eq!(idx, 2);
         let stolen = segs[idx].total_bytes();
         assert!(
@@ -1381,5 +1528,37 @@ mod tests {
         );
         assert_eq!(segs[1].end_byte + 1, segs[idx].start_byte);
         assert_eq!(segs[1].total_bytes() + stolen, 700 * 1024);
+    }
+
+    #[test]
+    fn helps_the_connection_that_would_finish_last() {
+        // Three healthy connections, none under half the speed of another. On a big
+        // file the slowest still has 40 s to go when the first one is done.
+        const MB: u64 = 1 << 20;
+        let mut segs = vec![
+            seg(0, 1000 * MB - 1, 1000 * MB, 16 * MB),
+            seg(1000 * MB, 2000 * MB - 1, 800 * MB, 12 * MB),
+            seg(2000 * MB, 3000 * MB - 1, 600 * MB, 10 * MB),
+        ];
+        segs[0].completed = true;
+        for s in &mut segs {
+            s.slow_ms = 0;
+        }
+        let idx = try_steal_segment(&mut segs, 16 * MB).expect("40 s left is worth a hand");
+        assert_eq!(segs[2].end_byte + 1, segs[idx].start_byte, "taken from the last one");
+        assert_eq!(segs[idx].end_byte, 3000 * MB - 1);
+        // Cut by speed, so both sides end within a second of each other.
+        let victim = secs_left(&segs[2]);
+        let thief = segs[idx].total_bytes() as f64 / (16 * MB) as f64;
+        assert!((victim - thief).abs() < 1.0, "victim {victim:.1} s, thief {thief:.1} s");
+    }
+
+    #[test]
+    fn never_takes_bytes_that_are_being_written() {
+        const MB: u64 = 1 << 20;
+        let mut segs = vec![seg(0, 10 * MB - 1, MB, MB / 2)];
+        segs[0].claimed_bytes = 9 * MB;
+        let idx = try_steal_segment(&mut segs, 1000 * MB).expect("1 MiB is unclaimed");
+        assert!(segs[idx].start_byte >= 9 * MB, "starts at {}", segs[idx].start_byte);
     }
 }

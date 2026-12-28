@@ -124,6 +124,8 @@ pub struct DownloadEngine {
     /// against another. Those keys are held out of persistence until a transfer
     /// on that host actually serves bytes itself.
     unattributable: Arc<RwLock<HashSet<String>>>,
+    /// Finished downloads whose checksum is still being worked out.
+    checksums_pending: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// A per-task route, normalized once at the door: a value the engine cannot use
@@ -339,20 +341,28 @@ async fn verify_resumed_segments(task: &mut DownloadTask) {
     let dest = task.destination.clone();
     let mut reset = Vec::new();
 
-    for seg in task.segments.iter_mut() {
-        if seg.downloaded_bytes == 0 {
-            continue;
-        }
-        let Some(expected) = seg.hash.clone() else {
-            continue;
-        };
-        // Compare the prefix the digest actually describes, not the whole range:
-        // a segment interrupted mid-flight is the normal case, not the exception.
-        let len = seg.hash_bytes;
-        if len == 0 {
-            continue;
-        }
-        match hash::sha256_range(&dest, seg.start_byte, len).await {
+    // Compare the prefix the digest actually describes, not the whole range: a segment
+    // interrupted mid-flight is the normal case, not the exception. Four at a time,
+    // because one core reads back a half-finished 100 GB file for half a minute.
+    let checks = task
+        .segments
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.downloaded_bytes > 0 && s.hash_bytes > 0)
+        .filter_map(|(i, s)| Some((i, s.start_byte, s.hash_bytes, s.hash.clone()?)))
+        .map(|(i, start, len, expected)| {
+            let dest = &dest;
+            async move { (i, expected, hash::sha256_range(dest, start, len).await) }
+        })
+        .collect::<Vec<_>>();
+    let results: Vec<_> = {
+        use futures_util::StreamExt;
+        futures_util::stream::iter(checks).buffer_unordered(4).collect().await
+    };
+
+    for (i, expected, actual) in results {
+        let seg = &mut task.segments[i];
+        match actual {
             Ok(actual) if actual == expected => {}
             Ok(_) => {
                 seg.downloaded_bytes = 0;
@@ -616,6 +626,7 @@ impl DownloadEngine {
             host_budgets: Arc::new(RwLock::new(HashMap::new())),
             host_profiles_saved: Arc::new(RwLock::new(HashMap::new())),
             unattributable: Arc::new(RwLock::new(HashSet::new())),
+            checksums_pending: Default::default(),
             host_profiles: Arc::new(RwLock::new(host_profiles)),
         };
 
@@ -626,6 +637,7 @@ impl DownloadEngine {
     }
 
     pub fn start_background_loops(&self) {
+        self.finish_missing_checksums();
         self.spawn_telemetry_and_scheduler_loop();
         self.spawn_auto_call_monitor();
         self.spawn_rss_poller();
@@ -2230,6 +2242,29 @@ impl DownloadEngine {
             return;
         }
 
+        // With no published hash to compare against and no rule waiting for one, the
+        // checksum is a detail to look up later, not a condition for using the file.
+        // Reading 4 GiB back takes 2.6 s here and 100 GB would take a minute, all of
+        // it after the last byte arrived.
+        if task.expected_sha256.is_none() && task.matched_rule_id.is_none() {
+            self.mark_checksum_pending(&task.id, true);
+            {
+                let mut guard = self.tasks.write().await;
+                if let Some(t) = guard.get_mut(&task.id) {
+                    t.status = DownloadStatus::Completed;
+                    t.speed_bps = 0;
+                    t.segments = final_segs;
+                    t.downloaded_bytes = downloaded;
+                    t.updated_at = Utc::now();
+                    let _ = self.store.upsert(t);
+                }
+            }
+            self.push_telemetry().await;
+            let engine = self.clone();
+            tokio::spawn(async move { engine.fill_in_checksum(&task.id, &task.destination).await });
+            return;
+        }
+
         {
             let mut guard = self.tasks.write().await;
             if let Some(t) = guard.get_mut(&task.id) {
@@ -2299,6 +2334,75 @@ impl DownloadEngine {
         // second: the UI shows "downloading" while the file is done, and the CLI
         // holds the process open. Terminal states are pushed immediately.
         self.push_telemetry().await;
+    }
+
+    fn mark_checksum_pending(&self, id: &str, pending: bool) {
+        let mut ids = self.checksums_pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending {
+            ids.insert(id.to_string());
+        } else {
+            ids.remove(id);
+        }
+    }
+
+    /// Work out the checksum of a file that is already in use.
+    async fn fill_in_checksum(&self, id: &str, path: &Path) {
+        let computed = hash::compute_sha256(path).await;
+        {
+            let mut guard = self.tasks.write().await;
+            match (guard.get_mut(id), computed) {
+                // Still the finished download it was: a file fetched again meanwhile
+                // is not the one that was just read.
+                (Some(t), Ok(sha)) if t.status == DownloadStatus::Completed => {
+                    t.sha256 = Some(sha);
+                    let _ = self.store.upsert(t);
+                }
+                (_, Err(e)) => tracing::warn!("checksum of {} not available: {e}", path.display()),
+                _ => {}
+            }
+            self.mark_checksum_pending(id, false);
+        }
+        self.push_telemetry().await;
+    }
+
+    /// The checksum of a finished download, waiting for it if it is being worked out.
+    pub async fn final_checksum(&self, id: &str) -> Option<String> {
+        loop {
+            let pending = self
+                .checksums_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(id);
+            if !pending {
+                return self.tasks.read().await.get(id).and_then(|t| t.sha256.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Checksums that were cut off by closing the app, one file at a time.
+    fn finish_missing_checksums(&self) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let missing: Vec<(String, PathBuf)> = engine
+                .tasks
+                .read()
+                .await
+                .values()
+                .filter(|t| {
+                    t.kind == DownloadKind::Http
+                        && t.status == DownloadStatus::Completed
+                        && t.sha256.is_none()
+                        && std::fs::metadata(&t.destination)
+                            .is_ok_and(|m| m.len() == t.downloaded_bytes)
+                })
+                .map(|t| (t.id.clone(), t.destination.clone()))
+                .collect();
+            for (id, path) in missing {
+                engine.mark_checksum_pending(&id, true);
+                engine.fill_in_checksum(&id, &path).await;
+            }
+        });
     }
 
     /// Send a snapshot now, if anyone is listening.
@@ -2475,7 +2579,7 @@ mod tests {
         segs[1].downloaded_bytes = 1024 * 1024;
         segs[1].slow_ms = 1000;
 
-        let stolen_idx = try_steal_segment(&mut segs).expect("should steal from seg 1");
+        let stolen_idx = try_steal_segment(&mut segs, 0).expect("should steal from seg 1");
         assert_eq!(stolen_idx, 2);
         assert!(segs[2].stolen);
         assert_eq!(segs[1].end_byte + 1, segs[2].start_byte);
@@ -3217,5 +3321,156 @@ mod tests {
         verify_resumed_segments(&mut task).await;
         assert!(task.segments.iter().all(|s| s.downloaded_bytes > 0 && s.completed));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Server {
+        /// No ranges; the first answer is cut in half.
+        NoRanges,
+        /// Honours the first range, cuts it in half, then sends the whole file
+        /// whatever is asked.
+        ForgetsRanges,
+        /// Answers every range except the one that ends the file.
+        LosesTheEnd,
+    }
+
+    async fn odd_server(body: Arc<Vec<u8>>, kind: Server) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/f.bin", listener.local_addr().unwrap());
+        let gets = Arc::new(AtomicU64::new(0));
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (body, gets) = (body.clone(), gets.clone());
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0u8; 1];
+                        if sock.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        req.push(byte[0]);
+                    }
+                    let req = String::from_utf8_lossy(&req).to_string();
+                    let accept = if kind != Server::NoRanges { "Accept-Ranges: bytes\r\n" } else { "" };
+                    let end = "Connection: close\r\n\r\n";
+                    if !req.contains(" /f.bin ") {
+                        let _ = sock
+                            .write_all(format!("HTTP/1.1 404 No\r\nContent-Length: 0\r\n{end}").as_bytes())
+                            .await;
+                        return;
+                    }
+                    let len = body.len();
+                    if kind == Server::LosesTheEnd && !req.starts_with("HEAD") {
+                        let range = req
+                            .lines()
+                            .find_map(|l| l.to_lowercase().strip_prefix("range: bytes=").map(str::to_string))
+                            .expect("a ranged request");
+                        let (from, to) = range.split_once('-').unwrap();
+                        let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
+                        let head = if to == len - 1 {
+                            format!("HTTP/1.1 500 No\r\nContent-Length: 0\r\n{end}")
+                        } else {
+                            format!(
+                                "HTTP/1.1 206 Partial\r\nContent-Range: bytes {from}-{to}/{len}\r\nContent-Length: {}\r\n{end}",
+                                to - from + 1
+                            )
+                        };
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        if to != len - 1 {
+                            let _ = sock.write_all(&body[from..=to]).await;
+                        }
+                        return;
+                    }
+                    let first = !req.starts_with("HEAD") && gets.fetch_add(1, Ordering::SeqCst) == 0;
+                    let head = if first && kind == Server::ForgetsRanges {
+                        format!(
+                            "HTTP/1.1 206 Partial\r\nContent-Range: bytes 0-{}/{len}\r\nContent-Length: {len}\r\n{end}",
+                            len - 1
+                        )
+                    } else {
+                        format!("HTTP/1.1 200 OK\r\n{accept}Content-Length: {len}\r\n{end}")
+                    };
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    if !req.starts_with("HEAD") {
+                        let _ = sock.write_all(&body[..if first { len / 2 } else { len }]).await;
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    async fn download_from(kind: Server, segments: usize) -> (DownloadEngine, DownloadTask, Arc<Vec<u8>>) {
+        let body: Arc<Vec<u8>> =
+            Arc::new((0..4u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect());
+        let url = odd_server(body.clone(), kind).await;
+        let dir = std::env::temp_dir().join(format!("kestrem-cut-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = DownloadEngine::new(None, Some(dir.clone())).expect("engine");
+        let task = engine
+            .add_download(AddDownloadRequest {
+                url,
+                mirrors: Vec::new(),
+                destination_dir: Some(dir.clone()),
+                filename: None,
+                segments: Some(segments),
+                expected_sha256: None,
+                headers: HashMap::new(),
+                format_id: None,
+                proxy: Some("direct".into()),
+                stream: false,
+            })
+            .await
+            .expect("added");
+        let done = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let t = engine.tasks.read().await[&task.id].clone();
+                if matches!(t.status, DownloadStatus::Completed | DownloadStatus::Failed) {
+                    return t;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("must end, one way or the other");
+        (engine, done, body)
+    }
+
+    async fn assert_intact(kind: Server) {
+        let (engine, done, body) = download_from(kind, 1).await;
+        assert_eq!(done.status, DownloadStatus::Completed, "{:?}", done.error);
+        let on_disk = std::fs::read(&done.destination).unwrap();
+        assert!(on_disk == *body, "the file on disk is not the file the server has");
+        // The checksum may arrive after the file is ready, and is that of the file.
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            engine.final_checksum(&done.id).await,
+            Some(hex::encode(Sha256::digest(&*body)))
+        );
+        let _ = std::fs::remove_dir_all(done.destination.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_drop_without_range_support_starts_the_file_over() {
+        // The retry gets the file from byte zero. It used to be written after the half
+        // already on disk: right length, wrong contents, reported as Completed.
+        assert_intact(Server::NoRanges).await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_honouring_ranges_does_not_corrupt_the_file() {
+        assert_intact(Server::ForgetsRanges).await;
+    }
+
+    #[tokio::test]
+    async fn a_segment_that_fails_for_good_ends_the_download() {
+        // Idle workers wait to help the ones still connecting. A segment whose worker
+        // gave up looks just like that, and must not be waited for.
+        let (_, done, _) = download_from(Server::LosesTheEnd, 4).await;
+        assert_eq!(done.status, DownloadStatus::Failed);
+        assert!(done.error.unwrap_or_default().contains("500"));
+        let _ = std::fs::remove_dir_all(done.destination.parent().unwrap());
     }
 }

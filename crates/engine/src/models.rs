@@ -71,6 +71,11 @@ pub struct SegmentState {
     /// exactly where it matters most.
     #[serde(default)]
     pub slow_ms: u32,
+    /// Bytes on disk plus bytes being written this moment. Work-stealing splits
+    /// after this point, so two workers never own the same byte. Only meaningful
+    /// while the transfer runs, so it is not stored.
+    #[serde(skip)]
+    pub claimed_bytes: u64,
 }
 
 impl SegmentState {

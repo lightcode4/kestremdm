@@ -294,6 +294,7 @@ mod tests {
             disk_ms: disk,
             throttle_ms: throttle,
             slow_ms: 0,
+            claimed_bytes: 0,
         }
     }
 

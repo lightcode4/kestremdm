@@ -812,14 +812,19 @@ async fn main() {
 
         match t.status {
             DownloadStatus::Completed => {
-                let sha = t.sha256.as_deref().unwrap_or("n/a");
+                // The file is ready before its checksum is; this process prints both.
+                let sha256 = match &t.sha256 {
+                    Some(s) => Some(s.clone()),
+                    None => engine.final_checksum(&t.id).await,
+                };
+                let sha = sha256.as_deref().unwrap_or("n/a");
                 if json_out {
                     outln!(
                         "{}",
                         json!({
                             "event": "completed",
                             "path": t.destination.display().to_string(),
-                            "sha256": t.sha256,
+                            "sha256": sha256,
                         })
                     );
                 } else {
